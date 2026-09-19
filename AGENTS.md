@@ -56,6 +56,30 @@ xGovernor 是异构 Agent Session 的 Rust 控制面，负责 `SessionApplicatio
 
 该入口依次执行 `cargo fmt --all --check` 和 `cargo test --workspace -j "${CARGO_BUILD_JOBS:-2}"`，默认并发数为 2，可通过 `CARGO_BUILD_JOBS` 覆盖。开发期间应补充针对 package 或 test target 的聚焦验证，但完成前不能以聚焦测试替代全 workspace 测试。`apps/runtime-*/demo/` 下的真实 E2B/runtime 验证需要额外凭据和二进制，仅在 Task 验收要求集成证据时执行。
 
+### 开发期聚焦验证
+
+- 开发循环应按实际变更范围运行 `cargo test -p <package> -j "${CARGO_BUILD_JOBS:-2}"`，避免每次修改都触发全 workspace 编译。
+- 聚焦测试不能替代完成前的统一验证；最终仍须运行 `/root/code/atomgit/xGovernor/scripts/verify.sh`。
+
+### 全量验证资源与串行约束
+
+- xGovernor 与 xiaoO 的全量 Rust 验证不得并行运行；两仓统一使用 `/tmp/xiaoo-rust-full-verify.lock` 互斥。
+- 默认限制 Cargo 编译并发和测试线程为 2，并降低 CPU 与 I/O 优先级。除非 Task 有明确不同要求，使用：
+
+  ```bash
+  flock /tmp/xiaoo-rust-full-verify.lock \
+    env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+        RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}" \
+    nice -n 10 ionice -c2 -n7 \
+    /root/code/atomgit/xGovernor/scripts/verify.sh
+  ```
+
+### 持久构建缓存与磁盘安全线
+
+- 所有常规 Cargo 编译和测试使用持久目录 `/root/code/atomgit/xGovernor/target`；不得将 `CARGO_TARGET_DIR` 指向 `/tmp` 或其他任务临时目录。
+- `/root/code/atomgit/xGovernor/target` 是用户管理的跨任务构建缓存。禁止执行 `cargo clean`，禁止删除、清空、移动或用临时目录替换该目录，也不得将其登记为任务结束时要清理的产物；只有用户再次明确授权时才可处理。
+- 开始预期会显著扩充缓存的冷构建或全量构建前，检查 `df -h /` 和 `du -sh /root/code/atomgit/xGovernor/target`。根分区可用空间低于 15 GiB 或使用率达到 75% 时，不得启动新的冷构建；应报告容量状态并等待人工决定，不能通过删除持久 `target` 释放空间。
+
 项目工具链未建立 Clippy baseline，`cargo clippy --workspace --all-targets` 不作为全仓强制门禁。不得为通过当前 Task 而格式化无关文件、自动修复格式或压制 warning。
 
 ## 跨仓规则
