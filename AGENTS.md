@@ -11,6 +11,7 @@ xGovernor 是异构 Agent Session 的 Rust 控制面，负责 `SessionApplicatio
 - 默认开发分支：`master`。
 - 开发必须绑定明确的 Task ID，并遵守该 Task 的验收标准。
 - `/root/code/atomgit/xiaoO-plan` 是跨仓设计基线。涉及 Run、plugin、ownership、checkpoint、cancel、recovery、Host scoring 或 production readiness 时，必须先阅读对应 Task、Gate、Repository Change Map 和架构决策。
+- 任何提交如需推送，只允许推送到名为 `github` 且 URL 指向 `github.com` 的远端；推送前必须核对 remote URL，禁止向 `origin`、`upstream` 或其他非 GitHub 远端推送。
 
 ## 修改前必读
 
@@ -47,15 +48,15 @@ xGovernor 是异构 Agent Session 的 Rust 控制面，负责 `SessionApplicatio
 
 ## 验证
 
-使用 `README.md` 规定的 Rust 工具链。在仓库根目录、能够访问锁定 registry 和 Git 依赖的环境中运行：
+使用 `README.md` 规定的 Rust 工具链。在仓库根目录、能够访问锁定 registry 和 Git 依赖的环境中运行统一验证入口：
 
 ```bash
-cargo test --workspace
+./scripts/verify.sh
 ```
 
-开发期间应补充针对 package 或 test target 的聚焦验证，但完成前不能以聚焦测试替代全 workspace 测试。`apps/runtime-*/demo/` 下的真实 E2B/runtime 验证需要额外凭据和二进制，仅在 Task 验收要求集成证据时执行。
+该入口依次执行 `cargo fmt --all --check` 和 `cargo test --workspace -j "${CARGO_BUILD_JOBS:-2}"`，默认并发数为 2，可通过 `CARGO_BUILD_JOBS` 覆盖。开发期间应补充针对 package 或 test target 的聚焦验证，但完成前不能以聚焦测试替代全 workspace 测试。`apps/runtime-*/demo/` 下的真实 E2B/runtime 验证需要额外凭据和二进制，仅在 Task 验收要求集成证据时执行。
 
-在已提交格式基线未清理、项目工具链未提供 Clippy 前，`cargo fmt --all --check` 和 `cargo clippy --workspace --all-targets` 不作为全仓强制门禁。不得为通过当前 Task 而格式化无关文件或压制 warning。
+项目工具链未建立 Clippy baseline，`cargo clippy --workspace --all-targets` 不作为全仓强制门禁。不得为通过当前 Task 而格式化无关文件、自动修复格式或压制 warning。
 
 ## 跨仓规则
 
