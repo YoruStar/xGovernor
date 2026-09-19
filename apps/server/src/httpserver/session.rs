@@ -450,3 +450,6 @@ fn session_event_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Extension { .. } => "extension",
     }
 }
+
+#[cfg(test)]
+mod tests;
