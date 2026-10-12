@@ -2792,3 +2792,6 @@ async fn active_turn_blocks_external_operations_and_checkpoint() {
         Err(SessionDomainError::Conflict { .. })
     ));
 }
+
+#[path = "application_test/session_contract.rs"]
+mod session_contract;
