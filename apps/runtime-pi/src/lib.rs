@@ -269,8 +269,33 @@ async fn probe_llm_endpoint(
     api_key: Option<&str>,
     model: &str,
 ) -> Result<(), SessionDomainError> {
+    let configured = std::env::var("XGOVERNOR_LLM_PROBE_TIMEOUT_SECS").ok();
+    let timeout = llm_probe_timeout(configured.as_deref())?;
+    probe_llm_endpoint_with_timeout(api_base, api_key, model, timeout).await
+}
+
+fn llm_probe_timeout(value: Option<&str>) -> Result<std::time::Duration, SessionDomainError> {
+    let seconds = match value {
+        None => 10,
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|v| (1..=120).contains(v))
+            .ok_or_else(|| SessionDomainError::InvalidRequest {
+                message: "XGOVERNOR_LLM_PROBE_TIMEOUT_SECS must be an integer from 1 to 120".into(),
+            })?,
+    };
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+async fn probe_llm_endpoint_with_timeout(
+    api_base: &str,
+    api_key: Option<&str>,
+    model: &str,
+    timeout: std::time::Duration,
+) -> Result<(), SessionDomainError> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(timeout)
         .build()
         .map_err(|e| SessionDomainError::InvalidRequest {
             message: format!("LLM probe: failed to build HTTP client: {e}"),
@@ -284,12 +309,21 @@ async fn probe_llm_endpoint(
     if let Some(key) = api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| SessionDomainError::InvalidRequest {
-            message: format!("LLM probe to '{url}': {e}"),
-        })?;
+    let resp = req.send().await.map_err(|e| {
+        let reason = if e.is_timeout() {
+            "timed out"
+        } else if e.is_connect() {
+            "connection failed"
+        } else {
+            "transport failed"
+        };
+        SessionDomainError::InvalidRequest {
+            message: format!(
+                "LLM probe to '{url}' {reason} (budget {}s)",
+                timeout.as_secs()
+            ),
+        }
+    })?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -2045,5 +2079,107 @@ mod tests {
             matches!(result, Err(SessionDomainError::Internal { .. })),
             "state tagged for a different runtime_kind must not be interpreted as pi's"
         );
+    }
+}
+
+#[cfg(test)]
+mod llm_probe_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn probe_budget_keeps_default_and_accepts_bounded_override() {
+        for (value, seconds) in [
+            (None, 10),
+            (Some("1"), 1),
+            (Some("60"), 60),
+            (Some("120"), 120),
+        ] {
+            assert_eq!(llm_probe_timeout(value).unwrap().as_secs(), seconds);
+        }
+    }
+
+    #[test]
+    fn invalid_probe_budget_fails_without_echoing_value() {
+        for value in ["", "0", "121", "-1", "1.5", "secret-value"] {
+            let error = llm_probe_timeout(Some(value)).unwrap_err().to_string();
+            assert!(error.contains("must be an integer from 1 to 120"));
+            assert!(!error.contains("secret-value"));
+        }
+    }
+
+    async fn endpoint(delay_ms: u64, status: &str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_owned();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 4096];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+        (format!("http://{address}/v1"), task)
+    }
+
+    #[tokio::test]
+    async fn longer_probe_budget_accepts_a_delayed_valid_response() {
+        let (base, task) = endpoint(50, "200 OK").await;
+        probe_llm_endpoint_with_timeout(&base, None, "model", std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exhausted_probe_budget_is_a_timeout_not_a_connection_failure() {
+        let (base, task) = endpoint(100, "200 OK").await;
+        let error = probe_llm_endpoint_with_timeout(
+            &base,
+            None,
+            "model",
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        task.await.unwrap();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(!error.contains("connection failed"));
+    }
+
+    #[tokio::test]
+    async fn invalid_credentials_are_rejected_even_with_a_longer_budget() {
+        let (base, task) = endpoint(0, "401 Unauthorized").await;
+        let error = probe_llm_endpoint_with_timeout(
+            &base,
+            None,
+            "model",
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        task.await.unwrap();
+        assert!(error.contains("401"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn unreachable_endpoint_is_reported_as_a_connection_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let error = probe_llm_endpoint_with_timeout(
+            &base,
+            None,
+            "model",
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("connection failed"), "{error}");
     }
 }
