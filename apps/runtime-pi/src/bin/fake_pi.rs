@@ -43,7 +43,9 @@ fn record_command(command: &serde_json::Value) {
     else {
         return;
     };
-    let path = std::path::Path::new(session_dir).join("fake_pi_commands.jsonl");
+    // Pi restores the newest *.jsonl session file; command traces must not
+    // enter that candidate set.
+    let path = std::path::Path::new(session_dir).join("fake_pi_commands.ndjson");
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
