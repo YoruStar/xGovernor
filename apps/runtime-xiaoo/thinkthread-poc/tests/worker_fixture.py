@@ -5,6 +5,7 @@ No model calls or tool execution; it does not implement a production worker.
 """
 import json
 import sys
+import time
 
 def emit(value):
     print(json.dumps(value, ensure_ascii=False), flush=True)
@@ -19,6 +20,8 @@ for line in sys.stdin:
     if request['kind'] != 'submit_turn':
         continue
     scenario = request['text']
+    if scenario == 'idle':
+        time.sleep(6)
     text = '界' * 30000 if scenario == 'long_utf8' else 'x' * 65536 if scenario == 'exact_limit' else 'fixture reply'
     emit({'kind': 'event', 'event': {'kind': 'output_delta', 'stream_id': 'assistant', 'sequence': 1, 'delta': text}})
     state['turn_count'] += 1
