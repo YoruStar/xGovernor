@@ -1,0 +1,17 @@
+[package]
+name = "thinkthread-xiaoo-poc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+thinkthread-agent-extension = { git = "https://gitcode.com/aideveloper/capsule_public.git", rev = "378fd41df1773e00dc01e4ddb5b28ac1df987719" }
+agent-runtime-protocol = { path = "../../../crates/protocol/runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
