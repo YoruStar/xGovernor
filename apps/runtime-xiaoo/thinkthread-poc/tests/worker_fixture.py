@@ -32,6 +32,13 @@ for line in sys.stdin:
     if scenario != 'missing_usage':
         event['usage'] = {} if scenario == 'empty_usage' else {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0}
     terminal = {'kind': 'event', 'event': event}
-    emit(terminal)
-    if scenario == 'duplicate':
+    if scenario == 'duplicate_batch':
+        sys.stdout.write((json.dumps(terminal) + '\n') * 2)
+        sys.stdout.flush()
+    else:
         emit(terminal)
+        if scenario == 'duplicate_delayed':
+            time.sleep(.5)
+            emit(terminal)
+        elif scenario == 'duplicate':
+            emit(terminal)
