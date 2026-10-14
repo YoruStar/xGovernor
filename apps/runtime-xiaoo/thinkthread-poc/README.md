@@ -16,7 +16,10 @@ and platform model binding are rejected.
 The launcher forwards the existing WorkerRequest/WorkerResponse NDJSON protocol
 through the PTY, durably saves a versioned worker state before forwarding State,
 and records terminal usage against the original Message/turn ID. The Extension
-requires matching persisted State before accepting a terminal result. Capture
+requires matching persisted State before accepting a terminal result. Identical
+terminal retransmissions while idle are accepted only when the persisted State
+is unchanged, and never publish a second TurnResult. A new delivery invalidates
+that receipt; deduplication does not infer cross-turn identity. Capture
 revalidates the state digest; materialization accepts only its own Session format
 and does not overwrite an existing artifact. Interrupted and incomplete outcomes
 are distinguished from a complete reply. Native fork/capture/restore still belong

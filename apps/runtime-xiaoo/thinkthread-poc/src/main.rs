@@ -69,6 +69,7 @@ struct Adapter {
     active: Option<MessageId>,
     output: String,
     state_seen: bool,
+    last_terminal: Option<([u8; 32], [u8; 32])>,
 }
 impl Adapter {
     fn path(&self) -> ProviderResult<PathBuf> {
@@ -191,7 +192,16 @@ impl Adapter {
                     self.output.push_str(&delta);
                 }
                 WorkerResponse::Event { event } if event.is_terminal() => {
-                    if terminal.is_some() || !self.state_seen {
+                    let event_hash: [u8; 32] = Sha256::digest(line.trim().as_bytes()).into();
+                    let state_hash: [u8; 32] = Sha256::digest(validated(&self.path()?)?).into();
+                    if self.active.is_none() {
+                        // Retransmission is idempotent only within the unchanged committed boundary.
+                        if self.last_terminal == Some((event_hash, state_hash)) {
+                            continue;
+                        }
+                        return Err(fail("duplicate_terminal"));
+                    }
+                    if !self.state_seen {
                         return Err(fail("uncommitted_terminal"));
                     }
                     let id = self
@@ -216,6 +226,7 @@ impl Adapter {
                     };
                     result.enforce_size_limit();
                     terminal = Some(result);
+                    self.last_terminal = Some((event_hash, state_hash));
                     self.ready = true;
                 }
                 WorkerResponse::Error { .. }
@@ -338,6 +349,7 @@ impl AgentExtension for Adapter {
         }))
         .map_err(|_| fail("worker_protocol"))?;
         self.active = Some(d.message_id);
+        self.last_terminal = None;
         self.ready = false;
         self.state_seen = false;
         self.output.clear();
@@ -594,16 +606,18 @@ mod tests {
         assert!(!result.truncated);
     }
     #[test]
-    fn duplicate_terminals_in_one_chunk_are_rejected() {
+    fn identical_terminals_in_one_chunk_publish_one_result() {
         let (_d, mut a) = adapter();
         delivery(&mut a);
         commit_turn_state(&mut a);
         let mut bytes = completed("complete");
         bytes.extend_from_slice(&completed("complete"));
-        assert_eq!(
-            a.ingest(&bytes).unwrap_err().code(),
-            "provider.xiaoo_poc.uncommitted_terminal"
-        );
+        let original = a.active.clone().unwrap();
+        let result = a.ingest(&bytes).unwrap().unwrap();
+        assert_eq!(result.message_id, original);
+        assert_eq!(result.outcome, TurnOutcome::Completed);
+        assert!(a.ingest(b"").unwrap().is_none());
+        assert_eq!(a.boundary().unwrap().kind, CheckpointBoundaryKind::Terminal);
     }
     #[test]
     fn duplicate_terminal_in_later_chunk_cannot_create_another_result() {
@@ -611,8 +625,60 @@ mod tests {
         delivery(&mut a);
         commit_turn_state(&mut a);
         assert!(a.ingest(&completed("complete")).unwrap().is_some());
+        let boundary = a.boundary().unwrap();
+        assert!(a.ingest(&completed("complete")).unwrap().is_none());
+        assert_eq!(a.boundary().unwrap(), boundary);
+    }
+    #[test]
+    fn fragmented_duplicate_preserves_the_committed_boundary() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        a.ingest(&completed("complete")).unwrap().unwrap();
+        let boundary = a.boundary().unwrap();
+        let bytes = completed("complete");
+        assert!(a.ingest(&bytes[..bytes.len() - 1]).unwrap().is_none());
+        assert_eq!(a.boundary().unwrap_err().code(), "provider.xiaoo_poc.busy");
+        assert!(a.ingest(&bytes[bytes.len() - 1..]).unwrap().is_none());
+        assert_eq!(a.boundary().unwrap(), boundary);
+    }
+    #[test]
+    fn conflicting_terminal_is_not_an_idempotent_duplicate() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        a.ingest(&completed("complete")).unwrap().unwrap();
+        assert_eq!(
+            a.ingest(&completed("cancelled")).unwrap_err().code(),
+            "provider.xiaoo_poc.duplicate_terminal"
+        );
+    }
+    #[test]
+    fn changed_record_cannot_reuse_a_previous_terminal() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        a.ingest(&completed("complete")).unwrap().unwrap();
+        let mut record: Record =
+            serde_json::from_slice(&validated(&a.path().unwrap()).unwrap()).unwrap();
+        record.worker_state.state["turn_count"] = json!(2);
+        fs::write(a.path().unwrap(), serde_json::to_vec(&record).unwrap()).unwrap();
         assert_eq!(
             a.ingest(&completed("complete")).unwrap_err().code(),
+            "provider.xiaoo_poc.duplicate_terminal"
+        );
+    }
+    #[test]
+    fn extra_fields_are_not_silently_deduplicated() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        a.ingest(&completed("complete")).unwrap().unwrap();
+        let changed = wire(
+            json!({"kind":"event","event":{"kind":"completed","outcome":"complete","usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5},"extra":true}}),
+        );
+        assert_eq!(
+            a.ingest(&changed).unwrap_err().code(),
             "provider.xiaoo_poc.duplicate_terminal"
         );
     }
