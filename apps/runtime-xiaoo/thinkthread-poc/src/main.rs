@@ -556,4 +556,208 @@ mod tests {
             "provider.xiaoo_poc.worker_output_limit"
         );
     }
+
+    fn wire(value: serde_json::Value) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&value).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+    fn commit_turn_state(a: &mut Adapter) {
+        let mut record: Record =
+            serde_json::from_slice(&validated(&a.path().unwrap()).unwrap()).unwrap();
+        record.worker_state.state["turn_count"] = json!(1);
+        fs::write(a.path().unwrap(), serde_json::to_vec(&record).unwrap()).unwrap();
+        a.ingest(&wire(json!({"kind":"state","state":record.worker_state})))
+            .unwrap();
+    }
+    fn completed(outcome: &str) -> Vec<u8> {
+        wire(
+            json!({"kind":"event","event":{"kind":"completed","outcome":outcome,"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}),
+        )
+    }
+    fn delta(text: &str) -> Vec<u8> {
+        wire(
+            json!({"kind":"event","event":{"kind":"output_delta","stream_id":"assistant","sequence":1,"delta":text}}),
+        )
+    }
+    #[test]
+    fn committed_terminal_matches_the_original_delivery() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        let original = a.active.clone().unwrap();
+        a.ingest(&delta("hello")).unwrap();
+        commit_turn_state(&mut a);
+        let result = a.ingest(&completed("complete")).unwrap().unwrap();
+        assert_eq!(result.message_id, original);
+        assert_eq!(result.outcome, TurnOutcome::Completed);
+        assert_eq!(result.text, "hello");
+        assert!(!result.truncated);
+    }
+    #[test]
+    fn duplicate_terminals_in_one_chunk_are_rejected() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        let mut bytes = completed("complete");
+        bytes.extend_from_slice(&completed("complete"));
+        assert_eq!(
+            a.ingest(&bytes).unwrap_err().code(),
+            "provider.xiaoo_poc.uncommitted_terminal"
+        );
+    }
+    #[test]
+    fn duplicate_terminal_in_later_chunk_cannot_create_another_result() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        assert!(a.ingest(&completed("complete")).unwrap().is_some());
+        assert_eq!(
+            a.ingest(&completed("complete")).unwrap_err().code(),
+            "provider.xiaoo_poc.duplicate_terminal"
+        );
+    }
+    #[test]
+    fn incomplete_and_cancelled_outcomes_are_not_complete_replies() {
+        for (outcome, expected) in [
+            ("max_turns", TurnOutcome::Failed),
+            ("budget_exhausted", TurnOutcome::Failed),
+            ("cancelled", TurnOutcome::Interrupted),
+        ] {
+            let (_d, mut a) = adapter();
+            delivery(&mut a);
+            commit_turn_state(&mut a);
+            assert_eq!(
+                a.ingest(&completed(outcome)).unwrap().unwrap().outcome,
+                expected
+            );
+        }
+    }
+    #[test]
+    fn runtime_failure_is_not_a_successful_reply() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        let event = wire(
+            json!({"kind":"event","event":{"kind":"failed","error":{"code":"worker_unavailable","message":"worker exited","retryable":false},"usage":{}}}),
+        );
+        assert_eq!(
+            a.ingest(&event).unwrap().unwrap().outcome,
+            TurnOutcome::Failed
+        );
+    }
+    #[test]
+    fn multibyte_reply_truncation_preserves_utf8_and_sets_the_flag() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        a.ingest(&delta(&"界".repeat(30000))).unwrap();
+        commit_turn_state(&mut a);
+        let result = a.ingest(&completed("complete")).unwrap().unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.text.len(), 65535);
+        assert!(result.text.chars().all(|c| c == '界'));
+    }
+    #[test]
+    fn reply_at_the_public_sdk_limit_is_not_marked_truncated() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        a.ingest(&delta(&"x".repeat(65536))).unwrap();
+        commit_turn_state(&mut a);
+        let result = a.ingest(&completed("complete")).unwrap().unwrap();
+        assert_eq!(result.text.len(), 65536);
+        assert!(!result.truncated);
+    }
+    #[test]
+    fn partial_terminal_frame_cannot_publish_a_checkpoint_boundary() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        let mut bytes = completed("complete");
+        bytes.pop();
+        assert!(a.ingest(&bytes).unwrap().is_none());
+        assert_eq!(a.boundary().unwrap_err().code(), "provider.xiaoo_poc.busy");
+    }
+    #[test]
+    fn output_and_committed_state_without_terminal_remain_busy() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        assert!(a.ingest(&delta("partial reply")).unwrap().is_none());
+        commit_turn_state(&mut a);
+        assert!(a.ingest(b"").unwrap().is_none());
+        assert_eq!(a.boundary().unwrap_err().code(), "provider.xiaoo_poc.busy");
+    }
+    #[test]
+    fn the_next_delivery_requires_its_own_committed_state() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        a.ingest(&completed("complete")).unwrap().unwrap();
+        delivery(&mut a);
+        assert_eq!(
+            a.ingest(&completed("complete")).unwrap_err().code(),
+            "provider.xiaoo_poc.uncommitted_terminal"
+        );
+    }
+    #[test]
+    fn state_different_from_the_saved_record_is_rejected() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        let record: Record =
+            serde_json::from_slice(&validated(&a.path().unwrap()).unwrap()).unwrap();
+        let mut state = record.worker_state;
+        state.state["turn_count"] = json!(2);
+        assert_eq!(
+            a.ingest(&wire(json!({"kind":"state","state":state})))
+                .unwrap_err()
+                .code(),
+            "provider.xiaoo_poc.state_mismatch"
+        );
+    }
+    #[test]
+    fn unknown_worker_event_is_rejected_before_completion() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        assert_eq!(
+            a.ingest(&wire(
+                json!({"kind":"event","event":{"kind":"future_event"}})
+            ))
+            .unwrap_err()
+            .code(),
+            "provider.xiaoo_poc.worker_failure"
+        );
+    }
+    #[test]
+    fn absent_usage_envelope_is_a_worker_protocol_error() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        assert_eq!(
+            a.ingest(&wire(
+                json!({"kind":"event","event":{"kind":"completed","outcome":"complete"}})
+            ))
+            .unwrap_err()
+            .code(),
+            "provider.xiaoo_poc.worker_protocol"
+        );
+    }
+    #[test]
+    fn empty_usage_fields_are_indistinguishable_from_explicit_zero_on_decode() {
+        let empty = wire(
+            json!({"kind":"event","event":{"kind":"completed","outcome":"complete","usage":{}}}),
+        );
+        let zero = wire(
+            json!({"kind":"event","event":{"kind":"completed","outcome":"complete","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}),
+        );
+        assert_eq!(
+            decode_worker_response(std::str::from_utf8(&empty).unwrap()).unwrap(),
+            decode_worker_response(std::str::from_utf8(&zero).unwrap()).unwrap()
+        );
+    }
+    #[test]
+    fn native_turn_result_contains_no_usage_proof() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        commit_turn_state(&mut a);
+        let result = a.ingest(&completed("complete")).unwrap().unwrap();
+        assert!(serde_json::to_value(result).unwrap().get("usage").is_none());
+    }
 }
