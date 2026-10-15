@@ -8,13 +8,27 @@ import hashlib
 import hmac
 import http.server
 import json
+import os
+import stat
 from pathlib import Path
 import secrets
 import tempfile
 import threading
 import sys
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from launcher import Sandbox, resolve
+from launcher import Sandbox, resolve, SANDBOX_UID, SANDBOX_GID
+
+def prepare_workspace(workspace):
+    """Map only an owned exported copy to the isolated tool's fixed identity."""
+    workspace=Path(workspace)
+    if workspace.is_symlink() or not workspace.is_dir():raise ValueError('fixture directory required')
+    paths=list(workspace.iterdir())
+    for path in paths:
+        mode=path.lstat().st_mode
+        if not stat.S_ISREG(mode) or mode&0o7000:raise ValueError('unsupported fixture copy')
+    for path in paths:os.chown(path,SANDBOX_UID,SANDBOX_GID,follow_symlinks=False)
+    os.chown(workspace,SANDBOX_UID,SANDBOX_GID,follow_symlinks=False)
+    workspace.chmod(0o700)
 
 class FileFixtureBridge:
     def __init__(self, scratch, sdk_factory, files):
@@ -97,6 +111,7 @@ class FileFixtureBridge:
                 data=self.read(target,n)
                 if hashlib.sha256(data).hexdigest()!=v['sha256']:raise ValueError('fixture source changed')
                 p=workspace/n;p.write_bytes(data);p.chmod(v['mode'])
+            prepare_workspace(workspace)
             result=Sandbox(workspace,self.scratch).run('exec',body)
             after={};contents={}
             for p in workspace.iterdir():

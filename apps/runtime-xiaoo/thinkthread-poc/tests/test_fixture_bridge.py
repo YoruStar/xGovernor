@@ -10,6 +10,11 @@ def metadata(data, mode=0o640):
     return {'sha256': hashlib.sha256(data).hexdigest(), 'mode': mode, 'size': len(data)}
 
 class FixtureImportTests(unittest.TestCase):
+    def setUp(self):
+        mapping=patch('fixture_bridge.prepare_workspace')
+        mapping.start()
+        self.addCleanup(mapping.stop)
+
     def fixture(self, scratch):
         bridge = FileFixtureBridge.__new__(FileFixtureBridge)
         bridge.scratch = Path(scratch)

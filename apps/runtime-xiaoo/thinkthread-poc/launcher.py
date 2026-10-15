@@ -23,6 +23,8 @@ import tty
 
 MAX_RECORD = 8 * 1024 * 1024
 MAX_OUTPUT = 65536
+SANDBOX_UID = 65534
+SANDBOX_GID = 65534
 
 def save(path, value):
     data = json.dumps(value, separators=(",", ":")).encode()
@@ -81,7 +83,8 @@ status=pathlib.Path('/proc/self/status').read_text()
 assert os.getcwd()=='/workspace', 'sandbox cwd proof failed'
 assert all(os.readlink('/proc/self/ns/'+key)!=value for key,value in host.items()), 'sandbox namespace proof failed'
 fields=dict(line.split(':',1) for line in status.splitlines() if ':' in line)
-assert fields['CapEff'].strip()=='0000000000000000' and fields['CapBnd'].strip()=='0000000000000000' and fields['NoNewPrivs'].strip()=='1', 'sandbox privilege proof failed'
+assert os.getresuid()==(65534,)*3 and os.getresgid()==(65534,)*3 and os.getgroups()==[], 'sandbox identity proof failed'
+assert all(fields[name].strip()=='0000000000000000' for name in ['CapInh','CapPrm','CapEff','CapBnd','CapAmb']) and fields['NoNewPrivs'].strip()=='1', 'sandbox privilege proof failed'
 p=r.get('path');method=r.pop('_method')
 if method=='exec':
  env={'PATH':'/usr/bin:/bin','HOME':'/tmp','LANG':'C.UTF-8'}
@@ -117,6 +120,9 @@ print(json.dumps(result))
 
 def namespace_setup(root, workspace, request):
     """Runs as a trusted setup child; no untrusted code until exec of setpriv."""
+    # Before mounting a private procfs, self resolves in the parent's PID view.
+    save(root / 'namespace-owner.json', {'pid': int(os.readlink('/proc/self')),
+         'start_time': Path('/proc/self/stat').read_text().split()[21]})
     subprocess.run(["mount", "--make-rprivate", "/"], check=True)
     for name in ["usr", "workspace", "proc", "tmp", "dev"]:
         (root / name).mkdir()
@@ -131,11 +137,35 @@ def namespace_setup(root, workspace, request):
     for name in ["null", "zero", "random", "urandom"]:
         (root / "dev" / name).touch()
         subprocess.run(["mount", "--bind", "/dev/" + name, str(root / "dev" / name)], check=True)
+    root.chmod(0o755)
     os.chroot(root)
     os.chdir("/workspace")
     if os.getcwd() != '/workspace' or not Path('/proc/self/status').is_file():
         raise RuntimeError('sandbox setup proof failed')
-    os.execve("/usr/bin/setpriv", ["setpriv", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "/usr/bin/python3", "-c", INNER], {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    os.execve("/usr/bin/setpriv", ["setpriv", "--reuid="+str(SANDBOX_UID), "--regid="+str(SANDBOX_GID), "--clear-groups", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "/usr/bin/python3", "-c", INNER], {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+
+def wait_namespace_exit(root):
+    proof = root / 'namespace-owner.json'
+    if not proof.exists():
+        return  # Setup did not reach untrusted execution.
+    owner = json.loads(proof.read_text())
+    try:
+        descriptor = os.pidfd_open(owner['pid'])
+    except ProcessLookupError:
+        return
+    try:
+        try:
+            started = Path('/proc/{}/stat'.format(owner['pid'])).read_text().split()[21]
+        except FileNotFoundError:
+            return
+        if started != owner['start_time']:
+            return
+        with selectors.DefaultSelector() as selector:
+            selector.register(descriptor, selectors.EVENT_READ)
+            if not selector.select(5):
+                raise ValueError('sandbox cleanup unverified')
+    finally:
+        os.close(descriptor)
 
 class Sandbox:
     def __init__(self, workspace, scratch):
@@ -183,6 +213,7 @@ class Sandbox:
                     os.killpg(child.pid,signal.SIGKILL)
                 child.wait(timeout=5)
                 child.stdout.close();child.stderr.close()
+                wait_namespace_exit(Path(directory))
             stdout,stderr=streams.values()
             if reason == 'output_limit':raise ValueError('output limit')
             if method == 'exec':

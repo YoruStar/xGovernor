@@ -41,8 +41,14 @@ write, grep, temp allocation, export, arbitrary exec extensions, ordinary active
 cancel, event-store ingestion, and production admission are unsupported. Exec
 accepts 1–300000 ms with a fixed combined 65536-byte output bound. Larger requested
 limits must be rejected; they are not an equivalent implementation of default
-scoring. The runner currently uses UID 0 with no capabilities inside its chroot;
-unprivileged deployment and the full production security boundary are unreviewed.
+scoring. The runner uses fixed UID/GID 65534 with no supplementary groups, no capabilities
+and no-new-privileges inside its chroot. Setup verifies all real/effective/saved
+IDs and capability sets before executing a requested command. After termination,
+the controller waits for its recorded namespace init identity through a pidfd,
+so detached descendants finish exiting before a result is returned. The external fixture
+maps ownership only on its exported workspace copy, preserving file modes and
+native source ownership. Runtime/worker control processes remain trusted host
+processes. The full production security boundary is unreviewed.
 
 `--external-bridge <protected-json>` explicitly delegates the unchanged operation
 bridge protocol to a test-owner service. The JSON contains `bridge_url` and
