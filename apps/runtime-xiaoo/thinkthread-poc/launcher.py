@@ -122,7 +122,7 @@ def namespace_setup(root, workspace, request):
     """Runs as a trusted setup child; no untrusted code until exec of setpriv."""
     # Before mounting a private procfs, self resolves in the parent's PID view.
     save(root / 'namespace-owner.json', {'pid': int(os.readlink('/proc/self')),
-         'start_time': Path('/proc/self/stat').read_text().split()[21]})
+         'start_time': Path('/proc/self/stat').read_text().rpartition(')')[2].split()[19]})
     subprocess.run(["mount", "--make-rprivate", "/"], check=True)
     for name in ["usr", "workspace", "proc", "tmp", "dev"]:
         (root / name).mkdir()
@@ -155,7 +155,7 @@ def wait_namespace_exit(root):
         return
     try:
         try:
-            started = Path('/proc/{}/stat'.format(owner['pid'])).read_text().split()[21]
+            started = Path('/proc/{}/stat'.format(owner['pid'])).read_text().rpartition(')')[2].split()[19]
         except FileNotFoundError:
             return
         if started != owner['start_time']:

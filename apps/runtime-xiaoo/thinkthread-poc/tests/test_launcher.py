@@ -1,4 +1,7 @@
 import importlib.util
+import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -43,5 +46,22 @@ class LauncherTests(unittest.TestCase):
     def test_credentials_cannot_be_requested_in_tool_environment(self):
         s=launcher.Sandbox('/workspace','/unused')
         with self.assertRaises(ValueError):s.run('exec',{'command':'true','args':[],'env':{'MODEL_API_KEY':'value'}})
+
+    def test_namespace_exit_wait_handles_spaces_and_parentheses_in_process_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            code="import ctypes,os,time,json;ctypes.CDLL(None).prctl(15,b'odd ) name',0,0,0);" + \
+                 "s=open('/proc/self/stat').read().rpartition(')')[2].split()[19];" + \
+                 "print(json.dumps({'pid':os.getpid(),'start_time':s}),flush=True);time.sleep(.3)"
+            child=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,text=True)
+            try:
+                owner=json.loads(child.stdout.readline())
+                (root/'namespace-owner.json').write_text(json.dumps(owner))
+                launcher.wait_namespace_exit(root)
+                self.assertIsNotNone(child.poll(), 'wait returned before named process exited')
+            finally:
+                if child.poll() is None:child.kill()
+                child.wait(timeout=5)
+                child.stdout.close()
 
 if __name__=='__main__':unittest.main()
