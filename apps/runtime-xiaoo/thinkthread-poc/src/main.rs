@@ -1,7 +1,7 @@
 //! Experimental public-SDK adapter; never registered with SessionApplication.
 use agent_runtime_protocol::{
-    decode_worker_response, encode_worker_request, RuntimeEvent, RuntimeStateSnapshot,
-    RuntimeTurnRequest, WorkerRequest, WorkerResponse,
+    decode_worker_response, encode_worker_request, RuntimeCancelRequest, RuntimeEvent,
+    RuntimeStateSnapshot, RuntimeTurnRequest, WorkerRequest, WorkerResponse,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,6 +45,23 @@ fn fail(code: &str) -> ExtensionError {
 struct Record {
     version: u32,
     worker_state: RuntimeStateSnapshot,
+    #[serde(default)]
+    policy_binding: Option<PolicyBinding>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RolePolicy {
+    system_prompt: String,
+    max_turns: u32,
+    tools_enabled: bool,
+    allow_interaction: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyBinding {
+    initial: RolePolicy,
+    step: RolePolicy,
+    completed_turns: u64,
 }
 fn validated(path: &Path) -> ProviderResult<Vec<u8>> {
     let m = fs::symlink_metadata(path).map_err(|_| fail("state_missing"))?;
@@ -55,6 +72,19 @@ fn validated(path: &Path) -> ProviderResult<Vec<u8>> {
     let r: Record = serde_json::from_slice(&bytes).map_err(|_| fail("state_invalid"))?;
     if r.version != 1 {
         return Err(fail("state_version"));
+    }
+    if let Some(p) = &r.policy_binding {
+        for role in [&p.initial, &p.step] {
+            if role.system_prompt.len() > 65536
+                || !(1..=1000).contains(&role.max_turns)
+                || role.allow_interaction
+            {
+                return Err(fail("policy_invalid"));
+            }
+        }
+        if (p.step.tools_enabled && !p.initial.tools_enabled) || p.completed_turns == u64::MAX {
+            return Err(fail("policy_invalid"));
+        }
     }
     r.worker_state
         .validate("xiaoo", 1)
@@ -253,7 +283,7 @@ impl AgentExtension for Adapter {
             child_tui: true,
             model_binding: false,
             turn_results: true,
-            interrupt_turn: false,
+            interrupt_turn: true,
             session_format: format(),
             refresh_observation: false,
             session_fork: Some(SessionForkSupport { format: format() }),
@@ -360,6 +390,18 @@ impl AgentExtension for Adapter {
             )],
         })
     }
+    fn interrupt(&mut self, epoch: JsonSafeU64) -> ProviderResult<Vec<TerminalAction>> {
+        let Some(id) = &self.active else {
+            return Ok(vec![]);
+        };
+        let line = encode_worker_request(&WorkerRequest::Cancel(RuntimeCancelRequest {
+            runtime_id: "thinkthread-poc".into(),
+            turn_id: Some(id.to_string()),
+        }))
+        .map_err(|_| fail("worker_protocol"))?;
+        // The action requests interruption; only committed terminal observation ends the turn.
+        Ok(vec![TerminalAction::write(line.as_bytes(), epoch.get())])
+    }
     fn seal_session(&mut self, r: SealSessionRequest) -> ProviderResult<SealedSession> {
         Ok(SealedSession {
             format: self.seal(&r.checkpoint_dir)?,
@@ -445,6 +487,50 @@ mod tests {
     #[test]
     fn advertised_capabilities_validate_with_public_sdk() {
         Adapter::default().describe().unwrap().validate().unwrap();
+    }
+    #[test]
+    fn interrupt_preserves_busy_boundary_until_worker_commits() {
+        let (_d, mut a) = adapter();
+        delivery(&mut a);
+        let actions = a.interrupt(JsonSafeU64::new(1).unwrap()).unwrap();
+        let line = actions[0].decode_write().unwrap().unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(request["kind"], "cancel");
+        assert_eq!(request["turn_id"], a.active.as_ref().unwrap().to_string());
+        assert_eq!(a.boundary().unwrap_err().code(), "provider.xiaoo_poc.busy");
+        assert_eq!(actions, a.interrupt(JsonSafeU64::new(1).unwrap()).unwrap());
+    }
+    #[test]
+    fn idle_interrupt_does_not_create_an_action() {
+        let (_d, mut a) = adapter();
+        assert!(a
+            .interrupt(JsonSafeU64::new(1).unwrap())
+            .unwrap()
+            .is_empty());
+        assert!(a.boundary().is_ok());
+    }
+    #[test]
+    fn checkpoint_policy_rejects_unknown_fields_and_authority_expansion() {
+        let (d, a) = adapter();
+        let path = d.path().join("session.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let role = json!({"system_prompt":"init", "max_turns":1, "tools_enabled":false,"allow_interaction":false});
+        record["policy_binding"] = json!({"initial":role,"step":role,"completed_turns":0});
+        fs::write(&path, record.to_string()).unwrap();
+        assert!(a.boundary().is_ok());
+        record["policy_binding"]["step"]["tools_enabled"] = json!(true);
+        fs::write(&path, record.to_string()).unwrap();
+        assert_eq!(
+            a.boundary().unwrap_err().code(),
+            "provider.xiaoo_poc.policy_invalid"
+        );
+        record["policy_binding"]["step"]["extra"] = json!(true);
+        fs::write(&path, record.to_string()).unwrap();
+        assert_eq!(
+            a.boundary().unwrap_err().code(),
+            "provider.xiaoo_poc.state_invalid"
+        );
     }
     fn launch_context(version: u32) -> AgentLaunchContext {
         serde_json::from_value(json!({"thinkthreadId":"tt-00000000-0000-4000-8000-000000000001","parentId":null,"fs":"/workspace","sessionDir":"/session","args":[],"executable":"/launcher.py","models":null,"resources":[{"kind":"instruction","id":"rules","version":version,"required":true,"path":"/readonly/rules"}]})).unwrap()

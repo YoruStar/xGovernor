@@ -10,7 +10,7 @@ Extension override. The executable is `launcher.py`; the appended Agent argument
 are `--worker <xiaoo-worker> --config <protected-json> --scratch <owned-directory>`.
 The protected JSON contains the existing worker's `llm` descriptor (credential
 **environment name**, never a key value) and `role_settings`. Required version-1
-instruction resources are read into the system prompt. Other required resources
+instruction resources are read into the system prompt at each launch. Other required resources
 and platform model binding are rejected.
 
 The launcher forwards the existing WorkerRequest/WorkerResponse NDJSON protocol
@@ -26,6 +26,25 @@ are distinguished from a complete reply. Native fork/capture/restore still belon
 to ThinkThread, and production ownership/publication still belong to the future
 xGovernor integration owner.
 
+The launch JSON may also contain `step_role_settings`. Both role objects require
+`system_prompt`, a positive `max_turns` up to 1000, `tools_enabled`, and
+`allow_interaction: false`. Unknown fields, interactive roles, and a step that
+expands initial tool authority are rejected before worker startup. The first
+committed turn uses the initial policy; subsequent turns use the step policy.
+The sealed Session record preserves both policies and the committed-turn cursor
+across fork and restore. Changed launch policy and historical nonempty records
+without a policy binding are rejected. Platform instruction resources are
+integrated separately, since a Child may receive different resources from its
+Root. This fixed sequence is experimental; it is not a caller-controlled policy
+channel in the public Session API.
+
+The Extension's interrupt action writes the existing worker Cancel request for
+the active Message. It remains Busy until a matching durable State and terminal
+are observed. This Agent-authority hook does not add a Management Host active
+cancel entry point or establish that an external tool runner has stopped.
+Execution invalidation and recovery must wait for independently confirmed tool
+exit before reloading a prior checkpoint.
+
 The tool bridge is a per-launch authenticated loopback HTTP server using the
 existing operation bridge routes. Its Linux-only runner creates fresh PID,
 mount, network, IPC and UTS namespaces, binds the supplied workspace, mounts a
@@ -37,8 +56,8 @@ or management credentials. Timeout and combined-output limits cover setup and
 all descendants; termination of the PID namespace also kills detached children.
 
 Supported operation routes are resolve/stat/read/write/mkdir/glob/exec. Atomic
-write, grep, temp allocation, export, arbitrary exec extensions, ordinary active
-cancel, event-store ingestion, and production admission are unsupported. Exec
+write, grep, temp allocation, export, arbitrary exec extensions, Host-facing ordinary
+active cancel, event-store ingestion, and production admission are unsupported. Exec
 accepts 1–300000 ms with a fixed combined 65536-byte output bound. Larger requested
 limits must be rejected; they are not an equivalent implementation of default
 scoring. The runner uses fixed UID/GID 65534 with no supplementary groups, no capabilities
@@ -67,10 +86,13 @@ user commands unless its cwd, procfs and privilege checks succeed.
 The external small-file fixture supports native tool execution, private Child
 workspaces, post-tool capture and original-target restore through public APIs.
 General workspace export/import, shared writer admission, recovery, quota and
-production ownership remain required before admitting a workload. Positive worker usage samples do not establish a policy for missing
-provider usage; the production token fuse remains blocked on trustworthy unknown
-handling. Static role settings do not prove immutable policy binding or per-turn
-Author init/step transitions.
+production ownership remain required before admitting a workload. Terminal journal
+rows retain the original Message ID and raw worker usage. Missing, empty, null,
+inconsistent, and all-zero numeric usage remain explicitly unknown; positive
+numeric samples are labeled reported rather than independently verified. The
+worker's numeric decoder loses provider presence information, so its zeros cannot
+prove zero consumption and these samples cannot enable a production token fuse.
+Structured events are not advertised; output remains terminal-only.
 
 Build the standalone manifest with the exact public SDK revision. An exported
 SDK may substitute that single dependency with a verified local SDK path; record

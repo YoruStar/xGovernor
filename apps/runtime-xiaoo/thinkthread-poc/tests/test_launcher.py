@@ -5,12 +5,27 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location('launcher', Path(__file__).parents[1] / 'launcher.py')
 launcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher)
 
 class LauncherTests(unittest.TestCase):
+    def test_launch_rejects_unsupported_policy_before_state_or_worker_side_effects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            config=root/'config.json'
+            config.write_text(json.dumps({'llm':{},'role_settings':{
+                'system_prompt':'role','max_turns':1,'tools_enabled':False,
+                'allow_interaction':True}}))
+            args=SimpleNamespace(session=str(root/'session'), config=str(config), instruction=[])
+            with patch.object(launcher.tty,'setraw'), patch.object(launcher.subprocess,'Popen') as spawn:
+                with self.assertRaises(ValueError):launcher.launch(args)
+                spawn.assert_not_called()
+            self.assertFalse((root/'session').exists())
+
     def test_workspace_relative_path(self):
         self.assertEqual(launcher.resolve('a/../b'), '/workspace/b')
     def test_absolute_outside_path_rejected(self):

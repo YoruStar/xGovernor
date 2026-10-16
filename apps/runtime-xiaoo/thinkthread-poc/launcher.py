@@ -20,6 +20,7 @@ import termios
 import threading
 import time
 import tty
+from policy import bind_policy, for_turn, usage_evidence
 
 MAX_RECORD = 8 * 1024 * 1024
 MAX_OUTPUT = 65536
@@ -59,7 +60,8 @@ def read_state(path):
     if path.is_symlink() or path.stat().st_size > MAX_RECORD:
         raise ValueError("invalid state")
     value = json.loads(path.read_bytes())
-    if set(value) != {"version", "worker_state"} or value["version"] != 1:
+    if (set(value) - {"version", "worker_state", "policy_binding"}
+            or value["version"] != 1):
         raise ValueError("invalid state version")
     state = value["worker_state"]
     if state["runtime_kind"] != "xiaoo" or state["schema_version"] != 1:
@@ -248,12 +250,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def launch(args):
     tty.setraw(sys.stdin.fileno())
     session=Path(args.session); state_path=session/'session.json'
-    snapshot=read_state(state_path)
     config=json.loads(Path(args.config).read_text())
+    instructions=''
     for instruction in args.instruction:
         data=Path(instruction).read_bytes()
         if len(data)>65536:raise ValueError('instruction resource limit')
-        config['role_settings']['system_prompt']+='\n'+data.decode('utf-8')
+        instructions+='\n'+data.decode('utf-8')
+    # Validate before creating state, opening a tool bridge, or spawning a worker.
+    bind_policy({'worker_state': blank()}, config)
+    snapshot=read_state(state_path)
+    record=json.loads(state_path.read_bytes())
+    binding=bind_policy(record,config)
+    save(state_path,record)
+    config.pop('step_role_settings',None)
+    config['role_settings']=for_turn(binding)
+    config['role_settings']['system_prompt']+=instructions
     trace_path=Path(args.scratch)/('worker-'+hashlib.sha256(str(session).encode()).hexdigest()[:16]+'.ndjson')
     trace=os.fdopen(os.open(trace_path,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600),'w')
     server=None
@@ -279,8 +290,14 @@ def launch(args):
             if not line or len(line)>MAX_RECORD:break
             request=json.loads(line)
             if request.get('kind')=='submit_turn':
-                with active_lock:active_turn['id']=request['turn_id']
-            worker.stdin.write(line);worker.stdin.flush()
+                with active_lock:
+                    active_turn['id']=request['turn_id']
+                    role=for_turn(binding)
+                    role['system_prompt']+=instructions
+                    request['ext']={'xiaoo':role}
+                    trace.write(json.dumps({'turn_id':request['turn_id'],'policy':role,
+                        'policy_index':binding['completed_turns']})+'\n');trace.flush();os.fsync(trace.fileno())
+            worker.stdin.write(json.dumps(request).encode()+b'\n');worker.stdin.flush()
         worker.stdin.close()
     threading.Thread(target=forward_input,daemon=True).start()
     try:
@@ -289,10 +306,20 @@ def launch(args):
             if not line:break
             if len(line)>MAX_RECORD:raise ValueError('worker record size limit')
             response=json.loads(line)
-            if response['kind']=='state':save(state_path,{'version':1,'worker_state':response['state']})
+            if response['kind']=='state':
+                record['worker_state']=response['state']
+                save(state_path,record)
             if response['kind']=='event' and response['event']['kind'] in ['completed','failed','tool_activity']:
-                with active_lock:turn_id=active_turn['id']
-                trace.write(json.dumps({'turn_id':turn_id,'response':response})+'\n');trace.flush();os.fsync(trace.fileno())
+                with active_lock:
+                    turn_id=active_turn['id']
+                    terminal=response['event']['kind'] in ['completed','failed']
+                    if terminal and turn_id is not None:
+                        binding['completed_turns']+=1
+                        save(state_path,record)
+                        active_turn['id']=None
+                    row={'turn_id':turn_id,'response':response}
+                    if terminal:row['usage_evidence']=usage_evidence(response)
+                    trace.write(json.dumps(row)+'\n');trace.flush();os.fsync(trace.fileno())
             sys.stdout.buffer.write(line);sys.stdout.buffer.flush()
     finally:
         if worker.poll() is None:worker.terminate()
@@ -309,4 +336,11 @@ if __name__=='__main__':
             print('Experimental sandbox setup rejected',file=sys.stderr);sys.exit(78)
     else:
         p=argparse.ArgumentParser();p.add_argument('--session',required=True);p.add_argument('--workspace',required=True);p.add_argument('--worker',required=True);p.add_argument('--config',required=True);p.add_argument('--scratch',required=True);p.add_argument('--instruction',action='append',default=[]);p.add_argument('--external-bridge');p.add_argument('--identity')
-        sys.exit(launch(p.parse_args()))
+        try:
+            sys.exit(launch(p.parse_args()))
+        except ValueError as error:
+            directory=os.environ.get('XGOVERNOR_TT_POC_TRACE_DIR')
+            if directory:
+                save(Path(directory)/('launcher-error-'+str(os.getpid())+'.json'),
+                     {'code':str(error)})
+            raise
