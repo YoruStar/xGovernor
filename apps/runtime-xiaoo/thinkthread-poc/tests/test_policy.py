@@ -51,6 +51,12 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bind_policy(self.record, self.config)
 
+    def test_pending_turn_cannot_resume_an_uncommitted_cursor(self):
+        self.record['pending_turn'] = 'original-message'
+        with self.assertRaises(ValueError):
+            bind_policy(self.record, self.config)
+        self.assertNotIn('policy_binding', self.record)
+
     def test_usage_missing_empty_null_and_zero_remain_unknown(self):
         for event in [{}, {'usage': {}}, {'usage': None},
                       {'usage': dict(input_tokens=0, output_tokens=0, total_tokens=0)},

@@ -47,6 +47,8 @@ struct Record {
     worker_state: RuntimeStateSnapshot,
     #[serde(default)]
     policy_binding: Option<PolicyBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_turn: Option<MessageId>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +116,9 @@ impl Adapter {
         }
         let bytes = validated(&self.path()?)?;
         let r: Record = serde_json::from_slice(&bytes).map_err(|_| fail("state_invalid"))?;
+        if r.pending_turn.is_some() || self.path()?.with_file_name("session.failed").exists() {
+            return Err(fail("uncommitted_terminal"));
+        }
         let kind = if r
             .worker_state
             .state
@@ -175,6 +180,56 @@ impl Adapter {
         Ok(format())
     }
     fn ingest(&mut self, bytes: &[u8]) -> ProviderResult<Option<TurnResult>> {
+        if self.path()?.with_file_name("session.failed").exists() {
+            return Err(fail("worker_failure"));
+        }
+        let result = self.ingest_inner(bytes);
+        if result.is_err() {
+            fs::write(
+                self.path()?.with_file_name("session.failed"),
+                b"protocol failure\n",
+            )
+            .map_err(|_| fail("state_write"))?;
+            self.ready = false;
+        }
+        result
+    }
+    fn commit_policy(&self, id: &MessageId) -> ProviderResult<()> {
+        let path = self.path()?;
+        let mut record: Record =
+            serde_json::from_slice(&validated(&path)?).map_err(|_| fail("state_invalid"))?;
+        if let Some(binding) = &mut record.policy_binding {
+            if record.pending_turn.as_ref() != Some(id) {
+                return Err(fail("turn_mismatch"));
+            }
+            binding.completed_turns = binding
+                .completed_turns
+                .checked_add(1)
+                .filter(|v| *v < u64::MAX)
+                .ok_or_else(|| fail("policy_invalid"))?;
+            record.pending_turn = None;
+            let bytes = serde_json::to_vec(&record).map_err(|_| fail("state_invalid"))?;
+            let pending = path.with_file_name(format!(".commit-{}", std::process::id()));
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pending)
+                .map_err(|_| fail("state_write"))?;
+            let result = file
+                .write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .and_then(|_| fs::rename(&pending, &path))
+                .and_then(|_| fs::File::open(path.parent().unwrap())?.sync_all());
+            if result.is_err() {
+                let _ = fs::remove_file(&pending);
+                return Err(fail("state_write"));
+            }
+        }
+        Ok(())
+    }
+    fn ingest_inner(&mut self, bytes: &[u8]) -> ProviderResult<Option<TurnResult>> {
         if self.buffer.len() + bytes.len() > MAX_BUFFER {
             return Err(fail("worker_output_limit"));
         }
@@ -187,6 +242,31 @@ impl Adapter {
                 continue;
             }
             let response = decode_worker_response(line).map_err(|_| fail("worker_protocol"))?;
+            let record: Record = serde_json::from_slice(&validated(&self.path()?)?)
+                .map_err(|_| fail("state_invalid"))?;
+            if record.policy_binding.is_some()
+                && matches!(
+                    &response,
+                    WorkerResponse::State { .. } | WorkerResponse::Event { .. }
+                )
+            {
+                let frame: serde_json::Value =
+                    serde_json::from_str(line).map_err(|_| fail("worker_protocol"))?;
+                let identity = frame
+                    .get("bridge_turn_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| fail("turn_mismatch"))?;
+                if let Some(active) = &self.active {
+                    if active.to_string() != identity
+                        || record.pending_turn.as_ref() != Some(active)
+                    {
+                        return Err(fail("turn_mismatch"));
+                    }
+                } else if !matches!(&response, WorkerResponse::Event { event } if event.is_terminal())
+                {
+                    return Err(fail("turn_mismatch"));
+                }
+            }
             match response {
                 WorkerResponse::Ready => {
                     if self.active.is_some() {
@@ -236,7 +316,7 @@ impl Adapter {
                     }
                     let id = self
                         .active
-                        .take()
+                        .clone()
                         .ok_or_else(|| fail("duplicate_terminal"))?;
                     let outcome = match serde_json::to_value(&event)
                         .map_err(|_| fail("worker_protocol"))?
@@ -255,8 +335,11 @@ impl Adapter {
                         truncated: false,
                     };
                     result.enforce_size_limit();
+                    self.commit_policy(&result.message_id)?;
+                    self.active = None;
                     terminal = Some(result);
-                    self.last_terminal = Some((event_hash, state_hash));
+                    let committed_hash = Sha256::digest(validated(&self.path()?)?).into();
+                    self.last_terminal = Some((event_hash, committed_hash));
                     self.ready = true;
                 }
                 WorkerResponse::Error { .. }
@@ -672,6 +755,104 @@ mod tests {
         wire(
             json!({"kind":"event","event":{"kind":"completed","outcome":outcome,"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}),
         )
+    }
+    fn bound_adapter() -> (tempfile::TempDir, Adapter) {
+        let (dir, mut adapter) = adapter();
+        delivery(&mut adapter);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(adapter.path().unwrap()).unwrap()).unwrap();
+        let policy = json!({"system_prompt":"initial","max_turns":2,"tools_enabled":false,"allow_interaction":false});
+        record["policy_binding"] = json!({"initial":policy,"step":policy,"completed_turns":0});
+        record["pending_turn"] = json!(adapter.active.as_ref().unwrap());
+        fs::write(adapter.path().unwrap(), record.to_string()).unwrap();
+        (dir, adapter)
+    }
+    fn scoped(a: &Adapter, mut value: serde_json::Value) -> Vec<u8> {
+        value["bridge_turn_id"] = json!(a.active.as_ref().unwrap());
+        wire(value)
+    }
+    fn bound_state(a: &mut Adapter) {
+        let record: Record =
+            serde_json::from_slice(&validated(&a.path().unwrap()).unwrap()).unwrap();
+        a.ingest(&scoped(
+            a,
+            json!({"kind":"state","state":record.worker_state}),
+        ))
+        .unwrap();
+    }
+    fn cursor(a: &Adapter) -> u64 {
+        let record: Record =
+            serde_json::from_slice(&validated(&a.path().unwrap()).unwrap()).unwrap();
+        record.policy_binding.unwrap().completed_turns
+    }
+    #[test]
+    fn invalid_terminal_cannot_advance_policy_cursor_or_reopen_boundary() {
+        for committed_state in [false, true] {
+            let (_dir, mut a) = bound_adapter();
+            if committed_state {
+                bound_state(&mut a);
+            }
+            let event = scoped(
+                &a,
+                json!({"kind":"event","event":{"kind":"completed","outcome":"complete"}}),
+            );
+            assert!(a.ingest(&event).is_err());
+            assert_eq!(cursor(&a), 0);
+            assert!(a.path().unwrap().with_file_name("session.failed").exists());
+            assert!(a.boundary().is_err());
+        }
+    }
+    #[test]
+    fn valid_but_uncommitted_terminal_cannot_advance_policy_cursor() {
+        let (_dir, mut a) = bound_adapter();
+        let event = scoped(
+            &a,
+            json!({"kind":"event","event":{"kind":"completed","outcome":"complete","usage":{}}}),
+        );
+        assert_eq!(
+            a.ingest(&event).unwrap_err().code(),
+            "provider.xiaoo_poc.uncommitted_terminal"
+        );
+        assert_eq!(cursor(&a), 0);
+    }
+    #[test]
+    fn validated_terminal_commits_cursor_once_and_preserves_receipt() {
+        let (_dir, mut a) = bound_adapter();
+        bound_state(&mut a);
+        let event = scoped(
+            &a,
+            json!({"kind":"event","event":{"kind":"completed","outcome":"complete","usage":{}}}),
+        );
+        assert_eq!(cursor(&a), 0);
+        assert!(a.ingest(&event).unwrap().is_some());
+        assert_eq!(cursor(&a), 1);
+        assert!(a.ingest(&event).unwrap().is_none());
+        assert_eq!(cursor(&a), 1);
+        assert!(a.boundary().is_ok());
+    }
+    #[test]
+    fn late_old_terminal_cannot_be_assigned_to_a_new_active_message() {
+        let (_dir, mut a) = bound_adapter();
+        bound_state(&mut a);
+        let old = scoped(
+            &a,
+            json!({"kind":"event","event":{"kind":"completed","outcome":"complete","usage":{}}}),
+        );
+        a.ingest(&old).unwrap().unwrap();
+        a.deliver(serde_json::from_value(json!({"messageId":"msg-00000000-0000-4000-8000-000000000002","senderThinkthreadId":null,"text":"next","expectsReply":true,"terminalEpoch":2})).unwrap()).unwrap();
+        let new_id = a.active.clone();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(a.path().unwrap()).unwrap()).unwrap();
+        record["pending_turn"] = json!(new_id);
+        fs::write(a.path().unwrap(), record.to_string()).unwrap();
+        bound_state(&mut a);
+        assert_eq!(
+            a.ingest(&old).unwrap_err().code(),
+            "provider.xiaoo_poc.turn_mismatch"
+        );
+        assert_eq!(a.active, new_id);
+        assert_eq!(cursor(&a), 1);
+        assert!(a.boundary().is_err());
     }
     fn delta(text: &str) -> Vec<u8> {
         wire(

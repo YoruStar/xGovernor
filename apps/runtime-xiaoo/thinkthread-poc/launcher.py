@@ -20,6 +20,7 @@ import termios
 import threading
 import time
 import tty
+import copy
 from policy import bind_policy, for_turn, usage_evidence
 
 MAX_RECORD = 8 * 1024 * 1024
@@ -60,7 +61,7 @@ def read_state(path):
     if path.is_symlink() or path.stat().st_size > MAX_RECORD:
         raise ValueError("invalid state")
     value = json.loads(path.read_bytes())
-    if (set(value) - {"version", "worker_state", "policy_binding"}
+    if (set(value) - {"version", "worker_state", "policy_binding", "pending_turn"}
             or value["version"] != 1):
         raise ValueError("invalid state version")
     state = value["worker_state"]
@@ -250,6 +251,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def launch(args):
     tty.setraw(sys.stdin.fileno())
     session=Path(args.session); state_path=session/'session.json'
+    if (session/'session.failed').exists():
+        raise ValueError('failed conversation requires checkpoint recovery')
     config=json.loads(Path(args.config).read_text())
     instructions=''
     for instruction in args.instruction:
@@ -279,55 +282,88 @@ def launch(args):
         threading.Thread(target=server.serve_forever,daemon=True).start()
         bridge_url=f'http://127.0.0.1:{server.server_port}'
         bridge_token=server.token
-    active_turn={'id':None};active_lock=threading.Lock()
     config.update(loop_state=snapshot['state'],bridge_url=bridge_url,bridge_token=bridge_token,backend_id='thinkthread-poc',workspace_root='/workspace',home_dir=None,supports_atomic_write=False,supports_grep=False)
-    env=os.environ.copy();env.pop('XGOVERNOR_XIAOO_WORKER_CONFIG',None);env['XGOVERNOR_XIAOO_WORKER_CONFIG_STDIN']='1'
-    worker=subprocess.Popen([args.worker],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,env=env)
-    worker.stdin.write(json.dumps(config).encode()+b'\n');worker.stdin.flush()
-    def forward_input():
+    worker=None;reader=None;retiring=None;trace_lock=threading.Lock()
+    def journal(row):
+        with trace_lock:
+            trace.write(json.dumps(row)+'\n');trace.flush();os.fsync(trace.fileno())
+    def retire():
+        if worker is not None:
+            retiring.set()
+            if worker.poll() is None:worker.terminate()
+            try:worker.wait(timeout=5)
+            except subprocess.TimeoutExpired:worker.kill();worker.wait()
+            reader.join(timeout=5)
+            if reader.is_alive():raise ValueError('worker reader cleanup unverified')
+            worker.stdin.close();worker.stdout.close()
+    def spawn(turn_id, first=False):
+        nonlocal worker,reader,retiring
+        current=json.loads(state_path.read_bytes())
+        bound=bind_policy(current,{'llm':config['llm'],'role_settings':binding['initial'],
+                                    'step_role_settings':binding['step']})
+        role=for_turn(bound);role['system_prompt']+=instructions
+        bootstrap=copy.deepcopy(config);bootstrap['role_settings']=role
+        bootstrap['loop_state']=current['worker_state']['state']
+        env=os.environ.copy();env.pop('XGOVERNOR_XIAOO_WORKER_CONFIG',None)
+        env.update(XGOVERNOR_XIAOO_WORKER_CONFIG_STDIN='1',PYTHONDONTWRITEBYTECODE='1')
+        worker=subprocess.Popen([args.worker],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=sys.stderr,env=env)
+        worker.stdin.write(json.dumps(bootstrap).encode()+b'\n');worker.stdin.flush()
+        process=worker
+        retiring=threading.Event();stop_reading=retiring
+        if turn_id is not None:
+            current['pending_turn']=turn_id;save(state_path,current)
+            journal({'turn_id':turn_id,'policy':role,'policy_index':bound['completed_turns'],
+                     'worker_pid':process.pid})
+        def output():
+            saw_terminal=False
+            try:
+                for line in iter(lambda:process.stdout.readline(MAX_RECORD+1),b''):
+                    if len(line)>MAX_RECORD:raise ValueError('worker record size limit')
+                    response=json.loads(line)
+                    if response['kind']=='ready':
+                        if first:
+                            sys.stdout.buffer.write(line);sys.stdout.buffer.flush()
+                        continue
+                    if turn_id is None:raise ValueError('unsolicited worker output')
+                    response['bridge_turn_id']=turn_id
+                    if response['kind']=='state':
+                        current=json.loads(state_path.read_bytes())
+                        if current.get('pending_turn')!=turn_id:
+                            raise ValueError('state outside pending turn')
+                        current['worker_state']=response['state'];save(state_path,current)
+                    if response['kind']=='event' and response['event']['kind'] in ['completed','failed','tool_activity']:
+                        row={'turn_id':turn_id,'response':response}
+                        if response['event']['kind'] in ['completed','failed']:
+                            saw_terminal=True
+                            row['usage_evidence']=usage_evidence(response)
+                        journal(row)
+                    sys.stdout.buffer.write(json.dumps(response).encode()+b'\n');sys.stdout.buffer.flush()
+                if not stop_reading.is_set() and not saw_terminal:
+                    raise ValueError('worker EOF before committed terminal')
+            except Exception as error:
+                save(session/'session.failed',{'error':str(error)})
+                journal({'turn_id':turn_id,'bridge_error':str(error)})
+                failure={'kind':'error','error':{'kind':'worker_unavailable',
+                    'message':'worker output could not produce a terminal','retryable':False}}
+                sys.stdout.buffer.write(json.dumps(failure).encode()+b'\n');sys.stdout.buffer.flush()
+        reader=threading.Thread(target=output,daemon=True);reader.start()
+        return role
+    try:
+        spawn(None,first=True)
         while True:
             line=sys.stdin.buffer.readline(MAX_RECORD+1)
             if not line or len(line)>MAX_RECORD:break
             request=json.loads(line)
             if request.get('kind')=='submit_turn':
-                with active_lock:
-                    active_turn['id']=request['turn_id']
-                    role=for_turn(binding)
-                    role['system_prompt']+=instructions
-                    request['ext']={'xiaoo':role}
-                    trace.write(json.dumps({'turn_id':request['turn_id'],'policy':role,
-                        'policy_index':binding['completed_turns']})+'\n');trace.flush();os.fsync(trace.fileno())
+                retire()
+                if (session/'session.failed').exists():raise ValueError('failed conversation')
+                request['ext']={'xiaoo':spawn(request['turn_id'])}
             worker.stdin.write(json.dumps(request).encode()+b'\n');worker.stdin.flush()
-        worker.stdin.close()
-    threading.Thread(target=forward_input,daemon=True).start()
-    try:
-        while True:
-            line=worker.stdout.readline(MAX_RECORD+1)
-            if not line:break
-            if len(line)>MAX_RECORD:raise ValueError('worker record size limit')
-            response=json.loads(line)
-            if response['kind']=='state':
-                record['worker_state']=response['state']
-                save(state_path,record)
-            if response['kind']=='event' and response['event']['kind'] in ['completed','failed','tool_activity']:
-                with active_lock:
-                    turn_id=active_turn['id']
-                    terminal=response['event']['kind'] in ['completed','failed']
-                    if terminal and turn_id is not None:
-                        binding['completed_turns']+=1
-                        save(state_path,record)
-                        active_turn['id']=None
-                    row={'turn_id':turn_id,'response':response}
-                    if terminal:row['usage_evidence']=usage_evidence(response)
-                    trace.write(json.dumps(row)+'\n');trace.flush();os.fsync(trace.fileno())
-            sys.stdout.buffer.write(line);sys.stdout.buffer.flush()
     finally:
-        if worker.poll() is None:worker.terminate()
-        try:worker.wait(timeout=5)
-        except subprocess.TimeoutExpired:worker.kill();worker.wait()
+        retire()
         if server is not None:server.shutdown();server.server_close()
         trace.close()
-    return worker.returncode
+    return 0
 
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1]=='--namespace-setup':

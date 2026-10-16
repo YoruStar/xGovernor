@@ -36,7 +36,19 @@ across fork and restore. Changed launch policy and historical nonempty records
 without a policy binding are rejected. Platform instruction resources are
 integrated separately, since a Child may receive different resources from its
 Root. This fixed sequence is experimental; it is not a caller-controlled policy
-channel in the public Session API.
+channel in the public Session API. The Rust Extension alone advances the cursor,
+after typed protocol validation and a matching persisted State. It atomically
+replaces and syncs the record before publishing TurnResult. A pending Message or
+protocol failure prevents checkpoint publication and conversation reuse; recovery
+must materialize a previously committed checkpoint.
+
+Each delivery uses a fresh worker process bootstrapped from the last saved state.
+The bridge tags its PTY output with that process's fixed Message ID, without
+changing the worker request/response protocol. The previous worker and reader
+must exit before the next worker starts. Late input retains its original identity;
+Rust rejects an identity mismatch even after the next turn's State is present.
+Retransmitted identical idle terminals do not advance the cursor again. Worker
+EOF before a terminal is an explicit failure.
 
 The Extension's interrupt action writes the existing worker Cancel request for
 the active Message. It remains Busy until a matching durable State and terminal

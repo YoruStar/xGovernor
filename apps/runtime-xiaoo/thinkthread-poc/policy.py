@@ -18,6 +18,8 @@ def validate_role(role):
 
 
 def bind_policy(record, config):
+    if record.get('pending_turn') is not None:
+        raise ValueError('uncommitted conversation requires checkpoint recovery')
     if set(config) - {'llm', 'role_settings', 'step_role_settings'}:
         raise ValueError('unsupported launch policy')
     initial = validate_role(config['role_settings'])
