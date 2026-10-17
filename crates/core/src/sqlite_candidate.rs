@@ -4,9 +4,9 @@ use crate::candidate_store::*;
 use crate::{JointBinding, JointOperationContext};
 use std::collections::BTreeMap;
 
-#[path = "candidate_fingerprint.rs"]
-mod fingerprint;
-use fingerprint::sha256;
+#[path = "candidate_integrity.rs"]
+mod integrity;
+use crate::candidate_store::fingerprint::sha256;
 
 const SCHEMA: &str = include_str!("candidate_schema.sql");
 const MIGRATION_ID: &str = "candidate-ownership-v1";
@@ -16,24 +16,60 @@ const MIGRATION_ID: &str = "candidate-ownership-v1";
 mod tests;
 
 pub(super) fn init(conn: &Connection) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='joint_schema_migrations')",
-        [], |r| r.get(0),
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        &SCHEMA
+            .split_once(';')
+            .ok_or(rusqlite::Error::InvalidQuery)?
+            .0
+            .replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1),
     )?;
-    if !exists {
-        tx.execute_batch(SCHEMA)?;
-        tx.execute("INSERT INTO joint_schema_migrations VALUES(1,?1,?2,CAST(strftime('%s','now') AS INTEGER)*1000)", params![MIGRATION_ID, sha256(SCHEMA.as_bytes())])?;
-    } else {
-        let stored: (i64, String, String) = tx.query_row(
-            "SELECT version,name,checksum FROM joint_schema_migrations ORDER BY version DESC LIMIT 1",
-            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if stored != (1, MIGRATION_ID.into(), sha256(SCHEMA.as_bytes())) {
+    migrate(&tx)?;
+    tx.commit()
+}
+
+fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let migrations = [
+        (
+            1,
+            MIGRATION_ID,
+            SCHEMA,
+            SCHEMA
+                .split_once(';')
+                .ok_or(rusqlite::Error::InvalidQuery)?
+                .1,
+        ),
+        (
+            2,
+            "candidate-integrity-v2",
+            include_str!("candidate_integrity.sql"),
+            include_str!("candidate_integrity.sql"),
+        ),
+    ];
+    let stored = tx
+        .prepare("SELECT version,name,checksum FROM joint_schema_migrations ORDER BY version")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if stored.len() > migrations.len() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    for (i, row) in stored.iter().enumerate() {
+        let (version, name, content, _) = migrations[i];
+        if row != &(version, name.into(), sha256(content.as_bytes())) {
             return Err(rusqlite::Error::InvalidQuery);
         }
     }
-    tx.commit()
+    for (version, name, content, sql) in &migrations[stored.len()..] {
+        tx.execute_batch(sql)?;
+        tx.execute("INSERT INTO joint_schema_migrations VALUES(?1,?2,?3,CAST(strftime('%s','now') AS INTEGER)*1000)",params![*version as i64,name,sha256(content.as_bytes())])?;
+    }
+    Ok(())
 }
 
 pub(super) fn owns(a: &JointAdmission) -> bool {
@@ -456,6 +492,9 @@ fn authorize(tx: &Transaction<'_>, a: &JointAdmission, step: &CandidateNativeSte
                     || request.kind == CandidateOperationKind::Cleanup,
                 "candidate removal is not authorized",
             )?;
+            if step.native.compensation {
+                integrity::require_created_target(tx,a,step,if target.binding_id==t.root_binding_id {"root"} else {"child"},p["thinkthreadIds"][0].as_str())?;
+            }
             if p["thinkthreadIds"][0].as_str()==root.as_deref() {
                 let children: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE root_id=?1 AND kind!='root' AND absent=0)", [key(&t.root_binding_id)], |row|row.get(0))?;
                 require(request.kind==CandidateOperationKind::Open && step.native.compensation && !children,"Root teardown cannot replace local compensation")?;
@@ -488,6 +527,9 @@ fn authorize(tx: &Transaction<'_>, a: &JointAdmission, step: &CandidateNativeSte
                     || request.kind == CandidateOperationKind::Cleanup,
                 "checkpoint deletion is not authorized",
             )?;
+            if step.native.method=="checkpoint.remove" && request.kind!=CandidateOperationKind::Cleanup {
+                integrity::require_created_target(tx,a,step,"checkpoint",Some(id))?;
+            }
             return Ok(());
         }
         _ => return Err(conflict("unsupported candidate native method")),
@@ -505,7 +547,7 @@ fn authorize(tx: &Transaction<'_>, a: &JointAdmission, step: &CandidateNativeSte
         "native target is not owned by the authorized binding",
     )?;
     if ["thinkthread.fork", "checkpoint.create"].contains(&step.native.method.as_str()) {
-        let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_observations WHERE intent_id=?1 AND exact_target=?2 AND observed_state='running' AND session_ready=1 AND needs_recovery=0)", params![a.intent_id,source_id], |r| r.get(0))?;
+        let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_observations WHERE intent_id=?1 AND exact_target=?2 AND observed_state='running' AND session_ready=1 AND needs_recovery=0 AND valid=1)", params![a.intent_id,source_id], |r| r.get(0))?;
         require(ready, "candidate source lacks Ready evidence")?;
     }
     Ok(())
@@ -600,7 +642,7 @@ fn append(tx: &Transaction<'_>, a: &JointAdmission, step: CandidateNativeStep) -
         ],
     )?;
     tx.execute(
-        "INSERT INTO joint_candidate_steps VALUES(?1,?2,?3,?4,?5,?6,NULL,NULL,NULL,NULL,?7)",
+        "INSERT INTO joint_candidate_steps(intent_id,step,attempt_id,sequence,phase,target_binding_id,body) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
             a.intent_id,
             step.native.step,
@@ -645,6 +687,13 @@ pub(super) fn claim(
         return Ok(None);
     }
     authorize(tx, a, &step)?;
+    integrity::claim_allocation(tx, a, &step)?;
+    let order = integrity::next_order(tx)?;
+    tx.execute(
+        "UPDATE joint_candidate_steps SET send_order=?1 WHERE intent_id=?2 AND step=?3",
+        params![order, a.intent_id, name],
+    )?;
+    integrity::invalidate_observations(tx, a, &step)?;
     let unknown = JointNativeOutcome {
         state: NativeOperationState::Unknown,
         resources: vec![],
@@ -679,7 +728,7 @@ fn attach_allocation(
     if exists {
         return Ok(());
     }
-    let row: Option<(String,u32)> = tx.query_row("SELECT allocation_id,units FROM joint_resource_allocations WHERE intent_id=?1 AND owner_binding_id=?2 AND kind=?3 AND object_key IS NULL AND state!='released' ORDER BY allocation_id LIMIT 1", params![a.intent_id,binding,kind], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let row: Option<(String,u32)> = tx.query_row("SELECT allocation_id,units FROM joint_resource_allocations WHERE intent_id=?1 AND owner_binding_id=?2 AND kind=?3 AND object_key IS NULL AND state='reserved' AND allocation_id NOT IN (SELECT allocation_id FROM joint_candidate_allocation_claims) ORDER BY allocation_id LIMIT 1", params![a.intent_id,binding,kind], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let (id, units) = row.ok_or_else(|| conflict("native object has no reserved allocation"))?;
     if units > 1 {
         tx.execute(
@@ -773,6 +822,7 @@ pub(super) fn record_result(
             outcome.state != NativeOperationState::Completed || !outcome.resources.is_empty(),
             "completed create lacks identity",
         )?;
+        integrity::attach_claimed_resources(tx, a, &step, &outcome)?;
         for resource in &observed {
             require(
                 nonempty(&resource.id)
@@ -783,21 +833,6 @@ pub(super) fn record_result(
                 (step.native.method == "thinkthread.create") == (resource.kind == "root"),
                 "native object kind does not match create",
             )?;
-            let budget_kind = match resource.kind.as_str() {
-                "root" => "root",
-                "child" => "replica",
-                "checkpoint" => "checkpoint",
-                _ => "",
-            };
-            if !budget_kind.is_empty() {
-                attach_allocation(
-                    tx,
-                    a,
-                    &step.target_binding.binding_id,
-                    resource,
-                    budget_kind,
-                )?;
-            }
             tx.execute("INSERT INTO joint_objects VALUES(?1,?2,?3,?4,?5,0) ON CONFLICT(binding_id,generation,kind,native_id) DO UPDATE SET absent=0", params![step.target_binding.binding_id,generation,root_key,resource.kind,resource.id])?;
             tx.execute(
                 "INSERT OR IGNORE INTO joint_native_lineage VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,?8)",
@@ -871,6 +906,11 @@ pub(super) fn record_result(
     tx.execute(
         "UPDATE joint_native_steps SET outcome_json=?1 WHERE intent_id=?2 AND step=?3",
         params![encode(&outcome)?, a.intent_id, name],
+    )?;
+    let order = integrity::next_order(tx)?;
+    tx.execute(
+        "UPDATE joint_candidate_steps SET result_order=?1 WHERE intent_id=?2 AND step=?3",
+        params![order, a.intent_id, name],
     )?;
     let unsettled: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND (outcome_json IS NULL OR json_extract(outcome_json,'$.state') NOT IN ('completed','failed','not_sent')))", [&a.intent_id], |r| r.get(0))?;
     tx.execute(
@@ -961,13 +1001,17 @@ impl SqliteSessionRepository {
             let r = read_request(tx,&a.intent_id)?;
             let m = r.manifest.as_ref().ok_or_else(|| conflict("candidate manifest missing"))?;
             require(e.agent_digest == m.agent_digest && e.host_manifest_digest == m.host_manifest_digest && e.asset_scope_digest == m.asset_scope_digest && e.root_runtime_generation == 1, "InvalidEvidence: candidate content mismatch")?;
-            observation(tx,&a,&e.ready_observation_id,&e.native_child_id,"running")?;
+            let capture_order: Option<i64> = tx.query_row("SELECT send_order FROM joint_candidate_steps WHERE intent_id=?1 AND step=?2",params![a.intent_id,e.capture_step],|row|row.get(0))?;
+            require(capture_order.is_some(),"MissingEvidence: claimed paired capture")?;
+            let ready=integrity::observation(tx,&a,&e.ready_observation_id,&e.native_child_id,"running",capture_order)?;
+            require(ready.target_binding_id==e.target_binding_id && ready.branch_id.as_deref()==Some(e.branch_id.as_str()) && ready.root_runtime_generation==e.root_runtime_generation,"InvalidEvidence: Ready pair identity")?;
             if let Some(id) = &e.stop_observation_id { observation(tx,&a,id,&e.native_child_id,"stopped")?; }
             let step = read_step(tx,&a,&e.capture_step)?;
             require(step.native.method == "checkpoint.create" && step.native.params["thinkthreadId"].as_str() == Some(e.native_child_id.as_str()), "InvalidEvidence: capture target")?;
             let outcome: String = tx.query_row("SELECT outcome_json FROM joint_native_steps WHERE intent_id=?1 AND step=?2", params![a.intent_id,e.capture_step], |row| row.get(0))?;
             let o: JointNativeOutcome = decode(&outcome)?;
             require(o.state == NativeOperationState::Completed && o.resources.contains(&JointNativeObject { kind:"checkpoint".into(),id:e.native_checkpoint_id.clone() }), "MissingEvidence: completed paired capture")?;
+            integrity::validate_pair_order(tx,&a,&e)?;
             let raw = &o.payload["checkpoint"];
             require(raw["sourceThinkthreadId"] == e.native_child_id && raw["sessionArtifactDigest"] == e.agent_digest && raw["sourceContentRevision"].as_str() == Some(e.content_revision.as_str()), "InvalidEvidence: capture metadata")?;
             let report: Option<String> = tx.query_row("SELECT body FROM joint_host_reports WHERE report_id=?1 AND intent_id=?2", params![e.host_report_id,a.intent_id], |row| row.get(0)).optional()?;
@@ -1122,38 +1166,8 @@ impl SqliteSessionRepository {
         admission: JointAdmission,
         observation: CandidateObservation,
     ) -> std::result::Result<(), SessionDomainError> {
-        self.joint_transaction(move |tx| {
-            let t = check(tx,&admission)?;
-            let step = read_step(tx,&admission,&observation.original_step)?;
-            require(t.binding_generations.contains_key(&observation.target_binding_id) && observation.root_runtime_generation == 1 && observation.result_digest.len() == 64, "invalid candidate observation")?;
-            require(object_owned(tx,&observation.target_binding_id,"root",&observation.native_id)? || object_owned(tx,&observation.target_binding_id,"child",&observation.native_id)?, "observation target is foreign")?;
-            if observation.target_binding_id != t.root_binding_id {
-                require(observation.native_parent_id == native_root(tx,&t.root_binding_id)? && observation.branch_id.is_some(), "observation parent or branch mismatch")?;
-                let branch = JointNativeObject { kind:"branch".into(),id:observation.branch_id.clone().unwrap() };
-                require(object_owned(tx,&observation.target_binding_id,"branch",&branch.id)?, "observation branch is foreign")?;
-            }
-            let completed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND step=?2 AND json_extract(outcome_json,'$.state')='completed')", params![admission.intent_id,step.native.step], |r| r.get(0))?;
-            require(completed, "observation original step is not completed")?;
-            let exact_target = match step.native.method.as_str() {
-                "thinkthread.get"|"thinkthread.start"|"checkpoint.create" => step.native.params["thinkthreadId"].as_str(),
-                "thinkthread.stop"|"thinkthread.remove" => step.native.params["thinkthreadIds"][0].as_str(),
-                _=>None,
-            };
-            require(exact_target==Some(observation.native_id.as_str()),"observation original target differs")?;
-            if let Some(branch)=&observation.branch_id {
-                let paired: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps n JOIN joint_candidate_steps c USING(intent_id,step) WHERE c.target_binding_id=?1 AND json_extract(n.intent_json,'$.method')='thinkthread.fork' AND EXISTS(SELECT 1 FROM json_each(n.outcome_json,'$.resources') WHERE json_extract(value,'$.kind')='child' AND json_extract(value,'$.id')=?2) AND EXISTS(SELECT 1 FROM json_each(n.outcome_json,'$.resources') WHERE json_extract(value,'$.kind')='branch' AND json_extract(value,'$.id')=?3))", params![observation.target_binding_id,observation.native_id,branch], |row|row.get(0))?;
-                require(paired,"observation Child and branch are not paired")?;
-            }
-            if let Some(old) = tx.query_row("SELECT body FROM joint_native_observations WHERE observation_id=?1", [&observation.observation_id], |r| r.get::<_,String>(0)).optional()? {
-                require(old == encode(&observation)?, "observation identity changed")?;
-                return Ok(());
-            }
-            tx.execute("INSERT INTO joint_native_observations VALUES(?1,?2,?3,'thinkthread.get',?4,?5,?6,?7,?8,?9,?10,?11,CAST(strftime('%s','now') AS INTEGER)*1000,NULL,?12)", params![observation.observation_id,admission.intent_id,t.active_attempt_id,observation.native_id,step.native.operation_id,observation.root_runtime_generation,sha256(encode(&t)?.as_bytes()),observation.state,observation.session_ready,observation.needs_recovery,observation.result_digest,encode(&observation)?])?;
-            if observation.needs_recovery {
-                tx.execute("INSERT INTO joint_recovery_blockers VALUES(?1,?2,NULL,NULL,?3,?4,?5,'native needs_recovery','open',NULL)", params![format!("observation:{}",observation.observation_id),t.root_binding_id,admission.intent_id,t.active_attempt_id,step.native.operation_id])?;
-            }
-            Ok(())
-        }).await
+        self.joint_transaction(move |tx| integrity::record_observation(tx, &admission, observation))
+            .await
     }
 }
 
@@ -1215,7 +1229,7 @@ impl SqliteSessionRepository {
             let (primary,repair): (u32,u32) = tx.query_row("SELECT primary_attempts_used,prerequisite_repair_attempts_used FROM joint_candidate_intents WHERE intent_id=?1", [&a.intent_id], |row|Ok((row.get(0)?,row.get(1)?)))?;
             let peak = if start.prerequisite_repair || r.kind==CandidateOperationKind::Repair { vec![("replica",1),("checkpoint",1),("repair",1),("disk",1)] } else { match r.kind { CandidateOperationKind::Open=>vec![("root",1),("replica",1),("disk",1)], CandidateOperationKind::Save=>vec![("replica",r.policy.target_replicas),("checkpoint",r.policy.target_replicas+1),("disk",1)], _=>vec![("replica",1),("checkpoint",2),("disk",1)] } };
             for (kind,units) in peak {
-                let free: u32 = tx.query_row("SELECT coalesce(sum(units),0) FROM joint_resource_allocations WHERE intent_id=?1 AND kind=?2 AND object_key IS NULL AND state='reserved' AND class=?3", params![a.intent_id,kind,if start.prerequisite_repair || r.kind==CandidateOperationKind::Repair {"recovery"} else {"ordinary"}], |row|row.get(0))?;
+                let free: u32 = tx.query_row("SELECT coalesce(sum(units),0) FROM joint_resource_allocations WHERE intent_id=?1 AND kind=?2 AND object_key IS NULL AND state='reserved' AND class=?3 AND allocation_id NOT IN (SELECT allocation_id FROM joint_candidate_allocation_claims)", params![a.intent_id,kind,if start.prerequisite_repair || r.kind==CandidateOperationKind::Repair {"recovery"} else {"ordinary"}], |row|row.get(0))?;
                 require(free>=units,"attempt lacks unconsumed peak reservations")?;
             }
             require(if start.prerequisite_repair {repair<r.policy.max_prerequisite_repair_attempts} else {primary<r.policy.max_primary_attempts},"candidate attempt budget exhausted")?;
@@ -1239,8 +1253,7 @@ impl SqliteSessionRepository {
             let body: String = tx.query_row("SELECT body FROM joint_native_observations WHERE observation_id=?1 AND intent_id=?2", params![failure.evidence_id,a.intent_id], |row|row.get(0))?;
             let observation: CandidateObservation = decode(&body)?;
             require(observation.needs_recovery && observation.native_id==row.2,"failure is not confirmed")?;
-            let operation: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND operation_id=?2)", params![a.intent_id,failure.original_uuid], |row|row.get(0))?;
-            require(operation,"failure original UUID is foreign")?;
+            integrity::validate_failure_attribution(tx,&a,&failure,&observation)?;
             let (limit,used): (u32,u32) = tx.query_row("SELECT \"limit\",used FROM joint_candidate_fault_budget WHERE candidate_binding_id=?1", [&a.binding.binding_id], |row|Ok((row.get(0)?,row.get(1)?)))?;
             let existing: Option<String> = tx.query_row("SELECT failure_id FROM joint_candidate_failures WHERE candidate_binding_id=?1 AND original_uuid=?2 UNION SELECT failure_id FROM joint_candidate_failure_objects WHERE candidate_binding_id=?1 AND replica_id=?3 AND replica_generation=?4 LIMIT 1", params![a.binding.binding_id,failure.original_uuid,failure.replica_id,failure.replica_generation], |row|row.get(0)).optional()?;
             let id = existing.clone().unwrap_or_else(||failure.failure_id.clone());
@@ -1265,23 +1278,7 @@ fn observation(
     target: &str,
     state: &str,
 ) -> Result<CandidateObservation> {
-    let row: Option<String> = tx
-        .query_row(
-            "SELECT body FROM joint_native_observations WHERE observation_id=?1 AND intent_id=?2",
-            params![id, a.intent_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let o: CandidateObservation =
-        decode(&row.ok_or_else(|| conflict("MissingEvidence: lifecycle observation"))?)?;
-    require(
-        o.native_id == target
-            && o.state == state
-            && !o.needs_recovery
-            && (state != "running" || o.session_ready),
-        "InvalidEvidence: lifecycle observation",
-    )?;
-    Ok(o)
+    integrity::observation(tx, a, id, target, state, None)
 }
 
 fn validate_pairs(
@@ -1372,13 +1369,7 @@ fn validate_publication(
     let selected = selected.ok_or_else(|| conflict("UnselectedAttempt"))?;
     let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_attempts WHERE attempt_id=?1 AND intent_id=?2 AND purpose='primary' AND result_scope='final' AND state='selected')", params![selected,a.intent_id], |row| row.get(0))?;
     require(good, "UnselectedAttempt")?;
-    let stale: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_resource_allocations WHERE intent_id=?1 AND state='released')", [&a.intent_id], |row| row.get(0))?;
-    let count: u64 = tx.query_row(
-        "SELECT count(*) FROM joint_resource_allocations WHERE intent_id=?1 AND state='reserved'",
-        [&a.intent_id],
-        |row| row.get(0),
-    )?;
-    require(!stale && count > 0, "ReservationMissingOrReleased")?;
+    integrity::validate_publication_allocations(tx, a, &r)?;
     let blocker: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_recovery_blockers WHERE root_binding_id=?1 AND status='open')", [&r.root_binding.binding_id], |row| row.get(0))?;
     require(!blocker, "UnsettledEffect: recovery blocker")?;
     completed_candidate_steps(tx, a)?;
@@ -1514,16 +1505,20 @@ pub(super) fn publish_session(
         (&root, &r.root_binding.binding_id),
         (&children[0], &a.binding.binding_id),
     ] {
-        let evidence: Option<String> = tx.query_row("SELECT body FROM joint_native_observations WHERE intent_id=?1 AND exact_target=?2 AND observed_state='running' AND session_ready=1 AND needs_recovery=0 ORDER BY observation_id DESC LIMIT 1", params![a.intent_id,target], |row| row.get(0)).optional()?;
-        let o: CandidateObservation =
-            decode(&evidence.ok_or_else(|| conflict("MissingEvidence: Ready bootstrap"))?)?;
-        let step = read_step(tx, a, &o.original_step)?;
-        require(
-            o.target_binding_id == *binding
-                && step.native.method == "thinkthread.start"
-                && step.native.params["thinkthreadId"] == **target,
-            "InvalidEvidence: bootstrap start",
+        let evidence: Option<String> = tx.query_row("SELECT observation_id FROM joint_native_observations WHERE intent_id=?1 AND exact_target=?2 AND valid=1 ORDER BY get_order DESC LIMIT 1",params![a.intent_id,target],|row|row.get(0)).optional()?;
+        let o = observation(
+            tx,
+            a,
+            &evidence.ok_or_else(|| conflict("MissingEvidence: latest Ready bootstrap"))?,
+            target,
+            "running",
         )?;
+        require(
+            o.target_binding_id == *binding,
+            "InvalidEvidence: bootstrap owner",
+        )?;
+        let started: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_steps c JOIN joint_native_steps n USING(intent_id,step) WHERE c.intent_id=?1 AND c.target_binding_id=?2 AND json_extract(n.intent_json,'$.method')='thinkthread.start' AND json_extract(n.intent_json,'$.params.thinkthreadId')=?3 AND json_extract(n.outcome_json,'$.state')='completed' AND c.result_order<(SELECT send_order FROM joint_candidate_steps WHERE intent_id=?1 AND step=?4))",params![a.intent_id,binding,target,o.original_step],|row|row.get(0))?;
+        require(started, "MissingEvidence: bootstrap start before exact get")?;
     }
     crate::joint_lifecycle::validate_committed_session(&record, &r.context, CANDIDATE_OWNER_KIND)?;
     tx.execute(
@@ -1821,6 +1816,9 @@ impl SqliteSessionRepository {
                 tx.execute("INSERT INTO joint_bootstrap_opens VALUES(?1,?2,?3,1,1,?4,?5,NULL,NULL,NULL,NULL,'prepared')", params![c.intent_id,r.root_binding.binding_id,r.binding.binding_id,public_id,r.native.step])?;
             }
             allocate(tx,&r,&budgets)?;
+            if r.kind==CandidateOperationKind::Open {
+                attach_allocation(tx,&joint,&r.binding.binding_id,&JointNativeObject {kind:"public_session".into(),id:public_id.clone()},"session")?;
+            }
             if r.kind==CandidateOperationKind::Save {
                 attach_allocation(tx,&joint,&r.binding.binding_id,&JointNativeObject {kind:"public_checkpoint".into(),id:public_id.clone()},"checkpoint")?;
             }

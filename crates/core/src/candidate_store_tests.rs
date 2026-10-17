@@ -211,36 +211,74 @@ fn object(kind: &str, id: &str) -> JointNativeObject {
     }
 }
 
+async fn get_observation(
+    repo: &SqliteSessionRepository,
+    a: &CandidateAdmission,
+    observation_id: &str,
+    owner: &str,
+    id: &str,
+    branch: Option<&str>,
+    state: &str,
+    needs_recovery: bool,
+) -> CandidateObservation {
+    static NEXT_GET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900_000);
+    let number = NEXT_GET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let step = native(
+        number,
+        &format!("get:{observation_id}"),
+        "thinkthread.get",
+        json!({"thinkthreadId":id}),
+        NativeEffect::Mutate,
+    );
+    append_step(repo, a, step.clone(), owner, None, number).await;
+    let view = json!({"thinkthreadId":id,"rootId":"native-root","parentId":branch.map(|_|"native-root"),"fsBranchId":branch,"state":state,"sessionState":if state=="running" {"Ready"} else {"Stopped"},"needsRecovery":needs_recovery});
+    complete(repo, a, &step, vec![], json!({"view":view})).await;
+    CandidateObservation {
+        observation_id: observation_id.into(),
+        target_binding_id: owner.into(),
+        native_id: id.into(),
+        branch_id: branch.map(str::to_owned),
+        native_parent_id: branch.map(|_| "native-root".into()),
+        root_runtime_generation: 1,
+        state: state.into(),
+        session_ready: state == "running",
+        needs_recovery,
+        original_step: step.step,
+        result_digest: CandidateObservation::digest_for_view(&view).unwrap(),
+    }
+}
+
 async fn observe(
     repo: &SqliteSessionRepository,
     a: &CandidateAdmission,
     owner: &str,
     id: &str,
-    step: &str,
+    _step: &str,
     state: &str,
 ) {
-    repo.record_candidate_observation(
-        a.joint.clone(),
-        CandidateObservation {
-            observation_id: format!("{id}:{state}"),
-            target_binding_id: owner.into(),
-            native_id: id.into(),
-            branch_id: (owner != "root").then(|| "native-branch".into()),
-            native_parent_id: (owner != "root").then(|| "native-root".into()),
-            root_runtime_generation: 1,
-            state: state.into(),
-            session_ready: state == "running",
-            needs_recovery: false,
-            original_step: step.into(),
-            result_digest: "d".repeat(64),
-        },
+    let o = get_observation(
+        repo,
+        a,
+        &format!("{id}:{state}"),
+        owner,
+        id,
+        (owner != "root").then_some("native-branch"),
+        state,
+        false,
     )
-    .await
-    .unwrap();
+    .await;
+    repo.record_candidate_observation(a.joint.clone(), o)
+        .await
+        .unwrap();
 }
 
 async fn bootstrap(repo: &SqliteSessionRepository) -> CandidateAdmission {
-    let r = request();
+    bootstrap_request(repo, request()).await
+}
+async fn bootstrap_request(
+    repo: &SqliteSessionRepository,
+    r: CandidatePrepareRequest,
+) -> CandidateAdmission {
     let a = repo.prepare_candidate_operation(r.clone()).await.unwrap();
     complete(
         repo,
@@ -312,9 +350,9 @@ async fn candidate_migration_reopens_and_keeps_default_disabled() {
     assert!(!a.supports_joint_transactions());
     assert_eq!(
         scalar(&a, "SELECT count(*) FROM joint_schema_migrations"),
-        1
+        2
     );
-    assert_eq!(scalar(&a,"SELECT count(*) FROM joint_schema_migrations WHERE checksum LIKE 'sha256:%' AND length(checksum)=71"),1);
+    assert_eq!(scalar(&a,"SELECT count(*) FROM joint_schema_migrations WHERE checksum LIKE 'sha256:%' AND length(checksum)=71"),2);
     assert_eq!(scalar(&a,"SELECT count(*) FROM pragma_table_info('joint_candidate_intents') WHERE name IN ('delegated_by','delegated_fence_token')"),2);
     a.prepare_candidate_operation(request()).await.unwrap();
     drop(a);
@@ -324,7 +362,10 @@ async fn candidate_migration_reopens_and_keeps_default_disabled() {
     b.conn
         .lock()
         .unwrap()
-        .execute("UPDATE joint_schema_migrations SET version=2", [])
+        .execute(
+            "UPDATE joint_schema_migrations SET version=3 WHERE version=2",
+            [],
+        )
         .unwrap();
     drop(b);
     assert!(SqliteSessionRepository::open(&path).is_err());
@@ -569,7 +610,7 @@ async fn candidate_foreign_target_parent_and_branch_are_rejected_before_claim() 
         result_digest: "f".repeat(64),
     };
     assert!(r.record_candidate_observation(a.joint, bad).await.is_err());
-    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_native_steps"), 4);
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_native_steps WHERE json_extract(intent_json,'$.method')!='thinkthread.get'"), 4);
 }
 
 #[tokio::test]
@@ -830,27 +871,13 @@ async fn save_observation(
     owner: &str,
     child: &str,
     branch: &str,
-    step: &str,
+    _step: &str,
     state: &str,
 ) {
-    r.record_candidate_observation(
-        a.joint.clone(),
-        CandidateObservation {
-            observation_id: id.into(),
-            target_binding_id: owner.into(),
-            native_id: child.into(),
-            branch_id: Some(branch.into()),
-            native_parent_id: Some("native-root".into()),
-            root_runtime_generation: 1,
-            state: state.into(),
-            session_ready: state == "running",
-            needs_recovery: false,
-            original_step: step.into(),
-            result_digest: "d".repeat(64),
-        },
-    )
-    .await
-    .unwrap();
+    let o = get_observation(r, a, id, owner, child, Some(branch), state, false).await;
+    r.record_candidate_observation(a.joint.clone(), o)
+        .await
+        .unwrap();
 }
 
 async fn save_pair(
@@ -1272,24 +1299,20 @@ async fn candidate_confirmed_failures_are_deduplicated_and_exhaustion_preserves_
     for n in 0..2 {
         let child = format!("replica-child-{n}");
         let branch = format!("replica-branch-{n}");
-        r.record_candidate_observation(
-            a.joint.clone(),
-            CandidateObservation {
-                observation_id: format!("damaged-{n}"),
-                target_binding_id: "candidate".into(),
-                native_id: child,
-                branch_id: Some(branch),
-                native_parent_id: Some("native-root".into()),
-                root_runtime_generation: 1,
-                state: "needs_recovery".into(),
-                session_ready: false,
-                needs_recovery: true,
-                original_step: format!("stop-{n}"),
-                result_digest: "e".repeat(64),
-            },
+        let o = get_observation(
+            &r,
+            &a,
+            &format!("damaged-{n}"),
+            "candidate",
+            &child,
+            Some(&branch),
+            "needs_recovery",
+            true,
         )
-        .await
-        .unwrap();
+        .await;
+        r.record_candidate_observation(a.joint.clone(), o)
+            .await
+            .unwrap();
         let pending = r.get_candidate_operation(a.joint.clone()).await.unwrap();
         let uuid = pending
             .steps
@@ -1355,4 +1378,786 @@ async fn candidate_confirmed_failures_are_deduplicated_and_exhaustion_preserves_
         .select_candidate_attempt(a.joint.clone(), a.active_attempt_id)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn candidate_compensation_preserves_the_borrowed_public_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let open = bootstrap(&r).await;
+    r.select_candidate_attempt(open.joint.clone(), open.active_attempt_id.clone())
+        .await
+        .unwrap();
+    r.publish_joint_session(open.joint, record()).await.unwrap();
+    let a = r.prepare_candidate_operation(save_request()).await.unwrap();
+    let first = r
+        .get_candidate_operation(a.joint.clone())
+        .await
+        .unwrap()
+        .steps[0]
+        .0
+        .native
+        .clone();
+    complete(&r, &a, &first, vec![], json!({"view":{}})).await;
+    r.begin_joint_compensation(a.joint.clone()).await.unwrap();
+    let before = scalar(
+        &r,
+        "SELECT sum(units) FROM joint_reservations WHERE state!='released'",
+    );
+    let mut remove = native(
+        501,
+        "remove-borrowed",
+        "thinkthread.remove",
+        json!({"thinkthreadIds":["native-child"],"force":false}),
+        NativeEffect::Remove,
+    );
+    remove.compensation = true;
+    assert!(r
+        .append_candidate_native_step(
+            a.joint.clone(),
+            CandidateNativeStep {
+                native: remove,
+                attempt_id: Some(a.active_attempt_id),
+                sequence: 90,
+                target_binding: binding("live"),
+                source_binding: None
+            }
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_native_steps WHERE step='remove-borrowed'"
+        ),
+        0
+    );
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_objects WHERE binding_id='live' AND kind='child' AND absent=0"),1);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_refs WHERE kind='session' AND binding_id='live'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT sum(units) FROM joint_reservations WHERE state!='released'"
+        ),
+        before
+    );
+    assert!(r.get("public-session").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn candidate_claims_cover_branch_only_partials_and_reject_over_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let mut req = request();
+    req.allocations
+        .iter_mut()
+        .find(|v| v.kind == "replica")
+        .unwrap()
+        .units = 2;
+    let a = bootstrap_request(&r, req).await;
+    let fork = native(
+        502,
+        "partial-fork",
+        "thinkthread.fork",
+        json!({"sourceThinkthreadId":"native-root","parentThinkthreadId":"native-root","fs":"private"}),
+        NativeEffect::Create,
+    );
+    append_step(&r, &a, fork.clone(), "live", Some("root"), 20).await;
+    let before = scalar(
+        &r,
+        "SELECT sum(units) FROM joint_reservations WHERE state!='released'",
+    );
+    assert!(r
+        .claim_joint_native_send(a.joint.clone(), fork.step.clone())
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_allocation_claims c JOIN joint_resource_allocations r USING(allocation_id) WHERE c.step='partial-fork' AND r.kind='replica' AND r.units=1 AND r.object_key IS NULL"),1);
+    r.record_joint_native_result(
+        a.joint.clone(),
+        fork.step.clone(),
+        fork.operation_id.clone(),
+        fork.digest.clone(),
+        JointNativeOutcome {
+            state: NativeOperationState::Failed,
+            resources: vec![object("branch", "only-partial-branch")],
+            payload: json!({"partial":true}),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_objects WHERE kind='branch' AND native_id='only-partial-branch' AND absent=0"),1);
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_allocation_claims c JOIN joint_resource_allocations r USING(allocation_id) WHERE c.step='partial-fork' AND r.kind='replica' AND json_extract(r.object_key,'$[2]')='branch' AND json_extract(r.object_key,'$[3]')='only-partial-branch'"),1);
+    let next = native(
+        503,
+        "over-capacity",
+        "thinkthread.fork",
+        fork.params,
+        NativeEffect::Create,
+    );
+    append_step(&r, &a, next.clone(), "live", Some("root"), 21).await;
+    assert!(r
+        .claim_joint_native_send(a.joint.clone(), next.step.clone())
+        .await
+        .is_err());
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_steps WHERE step='over-capacity' AND send_order IS NOT NULL"),0);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_candidate_allocation_claims WHERE step='over-capacity'"
+        ),
+        0
+    );
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_native_steps WHERE step='over-capacity' AND outcome_json IS NULL"),1);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT sum(units) FROM joint_reservations WHERE state!='released'"
+        ),
+        before
+    );
+    r.record_joint_native_result(
+        a.joint.clone(),
+        next.step,
+        next.operation_id,
+        next.digest,
+        JointNativeOutcome {
+            state: NativeOperationState::NotSent,
+            resources: vec![],
+            payload: json!({"delivery":"not_sent"}),
+        },
+    )
+    .await
+    .unwrap();
+    r.begin_joint_compensation(a.joint.clone()).await.unwrap();
+    assert!(r.finish_joint_compensation(a.joint.clone()).await.is_err());
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_objects WHERE kind='branch' AND native_id='only-partial-branch' AND absent=0"),1);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT sum(units) FROM joint_reservations WHERE state!='released'"
+        ),
+        before
+    );
+    assert!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_fences WHERE holder='opening'"
+        ) > 0
+    );
+}
+
+#[tokio::test]
+async fn candidate_capture_capacity_is_bound_before_the_send_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let mut req = request();
+    req.allocations
+        .iter_mut()
+        .find(|v| v.kind == "checkpoint")
+        .unwrap()
+        .units = 2;
+    let a = bootstrap_request(&r, req).await;
+    for n in 0..2 {
+        let capture = native(
+            510 + n,
+            &format!("proof-{n}"),
+            "checkpoint.create",
+            json!({"runtimeThinkthreadId":"native-root","thinkthreadId":"native-child"}),
+            NativeEffect::Create,
+        );
+        append_step(&r, &a, capture.clone(), "live", Some("live"), 30 + n).await;
+        complete(
+            &r,
+            &a,
+            &capture,
+            vec![object("checkpoint", &format!("proof-id-{n}"))],
+            json!({}),
+        )
+        .await;
+    }
+    let next = native(
+        513,
+        "extra-proof",
+        "checkpoint.create",
+        json!({"runtimeThinkthreadId":"native-root","thinkthreadId":"native-child"}),
+        NativeEffect::Create,
+    );
+    append_step(&r, &a, next.clone(), "live", Some("live"), 33).await;
+    assert!(r
+        .claim_joint_native_send(a.joint.clone(), next.step)
+        .await
+        .is_err());
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_allocation_claims c JOIN joint_resource_allocations r USING(allocation_id) WHERE r.kind='checkpoint'"),2);
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_steps WHERE step='extra-proof' AND send_order IS NOT NULL"),0);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_objects WHERE kind='checkpoint'"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT units FROM joint_reservations WHERE kind='checkpoint'"
+        ),
+        2
+    );
+}
+
+#[tokio::test]
+async fn candidate_observations_require_get_content_and_latest_lifecycle_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = bootstrap(&r).await;
+    let body:String=r.conn.lock().unwrap().query_row("SELECT body FROM joint_native_observations WHERE observation_id='native-child:running'",[],|row|row.get(0)).unwrap();
+    let ready: CandidateObservation = decode(&body).unwrap();
+    let before = scalar(&r, "SELECT count(*) FROM joint_native_observations");
+    for mismatch in 0..4 {
+        let mut false_observation = ready.clone();
+        false_observation.observation_id = format!("invalid-{mismatch}");
+        match mismatch {
+            0 => {
+                false_observation.original_step = "start-child".into();
+                false_observation.state = "stopped".into();
+            }
+            1 => false_observation.state = "stopped".into(),
+            2 => false_observation.session_ready = false,
+            _ => false_observation.result_digest = "sha256:".to_owned() + &"0".repeat(64),
+        };
+        assert!(r
+            .record_candidate_observation(a.joint.clone(), false_observation)
+            .await
+            .is_err());
+        assert_eq!(
+            scalar(&r, "SELECT count(*) FROM joint_native_observations"),
+            before
+        );
+    }
+    let stop = native(
+        520,
+        "stop-after-ready",
+        "thinkthread.stop",
+        json!({"thinkthreadIds":["native-child"],"force":false}),
+        NativeEffect::Mutate,
+    );
+    append_step(&r, &a, stop.clone(), "live", None, 40).await;
+    complete(&r, &a, &stop, vec![], json!({})).await;
+    assert_eq!(scalar(&r,"SELECT valid FROM joint_native_observations WHERE observation_id='native-child:running'"),0);
+    let stopped = get_observation(
+        &r,
+        &a,
+        "latest-stopped",
+        "live",
+        "native-child",
+        Some("native-branch"),
+        "stopped",
+        false,
+    )
+    .await;
+    r.record_candidate_observation(a.joint.clone(), stopped.clone())
+        .await
+        .unwrap();
+    let mut stale = ready;
+    stale.observation_id = "late-old-ready".into();
+    assert!(r
+        .record_candidate_observation(a.joint.clone(), stale)
+        .await
+        .is_err());
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_native_observations WHERE valid=1 AND exact_target='native-child' AND observed_state='stopped'"),1);
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_native_steps WHERE step=(SELECT get_step FROM joint_native_observations WHERE observation_id='latest-stopped') AND json_extract(intent_json,'$.method')='thinkthread.get' AND json_extract(outcome_json,'$.payload.view.state')='stopped'"),1);
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id)
+        .await
+        .unwrap();
+    assert!(r.publish_joint_session(a.joint, record()).await.is_err());
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_sessions"), 0);
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_refs"), 0);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_reservations WHERE state='released'"
+        ),
+        0
+    );
+    assert!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_fences WHERE holder='opening'"
+        ) > 0
+    );
+}
+
+#[tokio::test]
+async fn candidate_publication_checks_each_required_allocation_and_aggregate() {
+    let cases=[
+        "DELETE FROM joint_resource_allocations WHERE kind='session'",
+        "PRAGMA foreign_keys=OFF; DELETE FROM joint_resource_allocations WHERE kind='root'; PRAGMA foreign_keys=ON;",
+        "DELETE FROM joint_reservations WHERE kind='replica'",
+        "UPDATE joint_reservations SET units=1 WHERE kind='disk'",
+        "UPDATE joint_resource_allocations SET units=1 WHERE kind='disk'",
+        "UPDATE joint_resource_allocations SET owner_binding_id='live' WHERE kind='root'",
+        "UPDATE joint_resource_allocations SET kind='disk' WHERE kind='root'",
+        "UPDATE joint_resource_allocations SET object_key='unrelated' WHERE kind='root'",
+    ];
+    for sql in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let r = repo(&dir.path().join("db"));
+        let a = bootstrap(&r).await;
+        r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+            .await
+            .unwrap();
+        r.conn.lock().unwrap().execute_batch(sql).unwrap();
+        let before = scalar(&r, "SELECT sum(units) FROM joint_reservations");
+        assert!(
+            r.publish_joint_session(a.joint.clone(), record())
+                .await
+                .is_err(),
+            "{sql}"
+        );
+        assert_eq!(
+            scalar(&r, "SELECT count(*) FROM joint_sessions"),
+            0,
+            "{sql}"
+        );
+        assert_eq!(scalar(&r, "SELECT count(*) FROM joint_refs"), 0);
+        assert_eq!(
+            scalar(&r, "SELECT sum(units) FROM joint_reservations"),
+            before
+        );
+        assert_eq!(
+            scalar(
+                &r,
+                "SELECT count(*) FROM joint_operations WHERE id='opening' AND stage='published'"
+            ),
+            0
+        );
+        assert!(
+            scalar(
+                &r,
+                "SELECT count(*) FROM joint_fences WHERE holder='opening'"
+            ) > 0
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = paired_candidate(&r).await;
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id)
+        .await
+        .unwrap();
+    r.conn.lock().unwrap().execute("DELETE FROM joint_resource_allocations WHERE kind='checkpoint' AND json_extract(object_key,'$[2]')='public_checkpoint'",[]).unwrap();
+    let cp = JointCheckpointRecord {
+        checkpoint_id: "public-checkpoint".into(),
+        source_runtime_id: "public-session".into(),
+        runtime_kind: "candidate-fixture".into(),
+        binding: binding("candidate"),
+        workspace: record().workspace,
+        isolation: record().isolation,
+        capabilities: record().capabilities,
+        tenant_id: None,
+        owner_ref: "admin".into(),
+        created_by: None,
+        created_at_ms: 1,
+    };
+    assert!(r.publish_joint_checkpoint(a.joint, cp).await.is_err());
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_checkpoints"), 0);
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_candidate_slots"), 0);
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_candidate_cleanup_plans"),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT units FROM joint_reservations WHERE intent_id='save' AND kind='checkpoint'"
+        ),
+        4
+    );
+}
+
+#[tokio::test]
+async fn candidate_failure_attribution_separates_independent_confirmed_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = paired_candidate(&r).await;
+    let unrelated = r
+        .get_candidate_operation(a.joint.clone())
+        .await
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|(s, _)| s.native.step == "source-view")
+        .unwrap()
+        .0
+        .native
+        .operation_id;
+    for n in 0..2 {
+        let o = get_observation(
+            &r,
+            &a,
+            &format!("confirmed-{n}"),
+            "candidate",
+            &format!("replica-child-{n}"),
+            Some(&format!("replica-branch-{n}")),
+            "needs_recovery",
+            true,
+        )
+        .await;
+        let uuid = r
+            .get_candidate_operation(a.joint.clone())
+            .await
+            .unwrap()
+            .steps
+            .into_iter()
+            .find(|(s, _)| s.native.step == o.original_step)
+            .unwrap()
+            .0
+            .native
+            .operation_id;
+        r.record_candidate_observation(a.joint.clone(), o.clone())
+            .await
+            .unwrap();
+        let mut failure = CandidateFailureConfirmation {
+            failure_id: format!("independent-{n}"),
+            original_uuid: unrelated.clone(),
+            replica_id: format!("replica-{n}"),
+            replica_generation: 1,
+            evidence_id: o.observation_id,
+        };
+        assert!(r
+            .confirm_candidate_failure(a.joint.clone(), failure.clone())
+            .await
+            .is_err());
+        assert_eq!(
+            scalar(&r, "SELECT used FROM joint_candidate_fault_budget"),
+            n
+        );
+        assert_eq!(
+            scalar(&r, "SELECT count(*) FROM joint_candidate_failures"),
+            n
+        );
+        failure.original_uuid = uuid;
+        assert_eq!(
+            r.confirm_candidate_failure(a.joint.clone(), failure.clone())
+                .await
+                .unwrap(),
+            n as u32 + 1
+        );
+        assert_eq!(
+            r.confirm_candidate_failure(a.joint.clone(), failure)
+                .await
+                .unwrap(),
+            n as u32 + 1
+        );
+    }
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_candidate_failures WHERE charged=1"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_candidate_failure_objects"),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_candidate_replicas WHERE state='needs_recovery'"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_resource_allocations WHERE state='released'"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn candidate_one_confirmed_root_event_charges_multiple_affected_objects_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = paired_candidate(&r).await;
+    let root = get_observation(
+        &r,
+        &a,
+        "root-damage",
+        "root",
+        "native-root",
+        None,
+        "needs_recovery",
+        true,
+    )
+    .await;
+    let event = r
+        .get_candidate_operation(a.joint.clone())
+        .await
+        .unwrap()
+        .steps
+        .into_iter()
+        .find(|(s, _)| s.native.step == root.original_step)
+        .unwrap()
+        .0
+        .native
+        .operation_id;
+    r.record_candidate_observation(a.joint.clone(), root)
+        .await
+        .unwrap();
+    for n in 0..2 {
+        let o = get_observation(
+            &r,
+            &a,
+            &format!("root-affected-{n}"),
+            "candidate",
+            &format!("replica-child-{n}"),
+            Some(&format!("replica-branch-{n}")),
+            "needs_recovery",
+            true,
+        )
+        .await;
+        r.record_candidate_observation(a.joint.clone(), o.clone())
+            .await
+            .unwrap();
+        let failure = CandidateFailureConfirmation {
+            failure_id: format!("root-failure-{n}"),
+            original_uuid: event.clone(),
+            replica_id: format!("replica-{n}"),
+            replica_generation: 1,
+            evidence_id: o.observation_id,
+        };
+        assert_eq!(
+            r.confirm_candidate_failure(a.joint.clone(), failure)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_root_failure_observations"),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_candidate_failures WHERE charged=1"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_candidate_failure_objects"),
+        2
+    );
+    assert_eq!(
+        scalar(&r, "SELECT used FROM joint_candidate_fault_budget"),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_candidate_replicas WHERE state='needs_recovery'"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_resource_allocations WHERE state='released'"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn candidate_migration_checksum_mismatch_preserves_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let r = repo(&path);
+    r.prepare_candidate_operation(request()).await.unwrap();
+    r.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_schema_migrations SET checksum='sha256:incorrect' WHERE version=2",
+            [],
+        )
+        .unwrap();
+    drop(r);
+    assert!(SqliteSessionRepository::open(&path).is_err());
+    let db = Connection::open(path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM joint_bindings", [], |row| row
+            .get::<_, u64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM joint_schema_migrations WHERE checksum='sha256:incorrect'",
+            [],
+            |row| row.get::<_, u64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM joint_schema_migrations", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn candidate_migration_ddl_failure_rolls_back_all_new_tables() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE joint_candidate_attempts(marker TEXT); INSERT INTO joint_candidate_attempts VALUES('preserved')").unwrap();
+    assert!(init(&db).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'",
+            [],
+            |row| row.get::<_, u64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT marker FROM joint_candidate_attempts", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "preserved"
+    );
+    assert!(db.is_autocommit());
+}
+
+#[test]
+fn candidate_migration_version_insert_failure_rolls_back_schema_and_history() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA.split_once(';').unwrap().0).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_version_write BEFORE INSERT ON joint_schema_migrations BEGIN SELECT RAISE(ABORT,'version write failed'); END;").unwrap();
+    assert!(init(&db).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table'",
+            [],
+            |row| row.get::<_, u64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM joint_schema_migrations", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    assert!(db.is_autocommit());
+}
+
+#[tokio::test]
+async fn candidate_integrity_upgrade_preserves_publication_and_rolls_back_partial_ddl() {
+    for fail_version in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let r = repo(&path);
+        let a = bootstrap(&r).await;
+        r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+            .await
+            .unwrap();
+        r.publish_joint_session(a.joint.clone(), record())
+            .await
+            .unwrap();
+        drop(r);
+        let db = Connection::open(&path).unwrap();
+        // Preserve v1 records while removing only the empty/new integrity metadata.
+        db.execute_batch("DROP TABLE joint_candidate_allocation_claims; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DELETE FROM joint_schema_migrations WHERE version=2;").unwrap();
+        if fail_version {
+            db.execute_batch("CREATE TRIGGER reject_integrity_version BEFORE INSERT ON joint_schema_migrations WHEN NEW.version=2 BEGIN SELECT RAISE(ABORT,'upgrade version write failed'); END;").unwrap();
+        } else {
+            db.execute_batch("CREATE TABLE joint_candidate_allocation_claims(marker TEXT); INSERT INTO joint_candidate_allocation_claims VALUES('preserved');").unwrap();
+        }
+        let before: String = db
+            .query_row(
+                "SELECT publication_json FROM joint_operations WHERE id='opening'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(db);
+        assert!(SqliteSessionRepository::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('joint_candidate_steps') WHERE name IN ('send_order','result_order')",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('joint_native_observations') WHERE name IN ('valid','get_step','get_order')",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        assert_eq!(
+            db.query_row(
+                "SELECT max(version) FROM joint_schema_migrations",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT publication_json FROM joint_operations WHERE id='opening'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            before
+        );
+        if fail_version {
+            assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name='joint_candidate_allocation_claims'",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+            db.execute_batch("DROP TRIGGER reject_integrity_version")
+                .unwrap();
+        } else {
+            assert_eq!(
+                db.query_row(
+                    "SELECT marker FROM joint_candidate_allocation_claims",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "preserved"
+            );
+            db.execute_batch("DROP TABLE joint_candidate_allocation_claims")
+                .unwrap();
+        }
+        drop(db);
+        let reopened = repo(&path);
+        assert_eq!(
+            reopened.get("public-session").await.unwrap(),
+            Some(record())
+        );
+        assert_eq!(
+            reopened
+                .publish_joint_session(a.joint, record())
+                .await
+                .unwrap(),
+            record()
+        );
+        assert_eq!(
+            scalar(&reopened, "SELECT count(*) FROM joint_schema_migrations"),
+            2
+        );
+        assert_eq!(
+            scalar(
+                &reopened,
+                "SELECT count(*) FROM joint_native_observations WHERE valid=1"
+            ),
+            0
+        );
+    }
 }

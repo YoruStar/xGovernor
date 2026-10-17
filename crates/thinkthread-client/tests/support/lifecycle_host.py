@@ -5,6 +5,7 @@ scenario = os.environ.get("XG_TEST_SCENARIO", "ok")
 trace = os.environ["XG_TEST_TRACE"]
 root = "fixture-owned-root"
 state = "Ready"
+candidate_states = {}
 messages = {}
 starts = 0
 stops = 0
@@ -67,7 +68,7 @@ while True:
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.connect(gate); connection.sendall(b"resume\n"); connection.recv(1)
         result = {"bound": True}
-    elif scenario.startswith("candidate-") and method in ("thinkthread.fork", "thinkthread.start", "thinkthread.stop", "thinkthread.remove", "checkpoint.create", "checkpoint.remove", "checkpoint.request.get", "checkpoint.get", "operation.get"):
+    elif scenario.startswith("candidate-") and method in ("thinkthread.get", "thinkthread.fork", "thinkthread.start", "thinkthread.stop", "thinkthread.remove", "checkpoint.create", "checkpoint.remove", "checkpoint.request.get", "checkpoint.get", "operation.get"):
         child = "fixture-private-child"
         branch = "fixture-private-branch"
         def checkpoint_request(kind, terminal):
@@ -81,13 +82,19 @@ while True:
         def fork_result(p):
             return {"thinkthreadId":child, "sourceThinkthreadId":p["sourceThinkthreadId"],
                 "parentThinkthreadId":p["parentThinkthreadId"], "state":"ready", "fs":"private", "fsBranchId":branch}
-        if method == "thinkthread.fork":
-            if scenario in ("candidate-drop-fork", "candidate-failed-fork"): sys.exit(0)
+        if method == "thinkthread.get":
+            target = params["thinkthreadId"]
+            result = {**view(), "thinkthreadId":target, "state":candidate_states.get(target, state)}
+            if target == child:
+                result.update({"parentId":root,"fsBranchId":branch})
+        elif method == "thinkthread.fork":
+            if scenario in ("candidate-drop-fork", "candidate-failed-fork", "candidate-branch-only"): sys.exit(0)
             result = {"operation":handle(params), **fork_result(params)}
         elif method == "thinkthread.start":
-            state = "Running"
+            candidate_states[params["thinkthreadId"]] = "Running"
             result = {"operation":handle(params), "thinkthreadId":params["thinkthreadId"], "changed":True}
         elif method in ("thinkthread.stop", "thinkthread.remove"):
+            candidate_states[params["thinkthreadIds"][0]] = "Stopped" if method.endswith("stop") else "Removed"
             result = {"operation":handle(params), "targets":[{"thinkthreadId":params["thinkthreadIds"][0],
                 "accepted":True, "changed":True, "status":"stopped" if method.endswith("stop") else "removed"}]}
         elif method in ("checkpoint.create", "checkpoint.remove"):
@@ -106,10 +113,10 @@ while True:
         else:
             with open(trace) as source:
                 original = next(json.loads(line) for line in source if json.loads(line)["params"].get("operationId")==params["operationId"])
-            result = {"operation":handle(original["params"]),"method":original["method"],"state":"failed" if scenario=="candidate-failed-fork" else "succeeded",
-                "acceptedAt":"2026-01-01T00:00:00Z","result":fork_result(original["params"])}
+            result = {"operation":handle(original["params"]),"method":original["method"],"state":"failed" if scenario in ("candidate-failed-fork","candidate-failed-create","candidate-branch-only") else "succeeded",
+                "acceptedAt":"2026-01-01T00:00:00Z","result":({"thinkthreadId":root,"changed":True} if original["method"]=="thinkthread.create" else {"fsBranchId":branch} if scenario=="candidate-branch-only" else fork_result(original["params"]))}
     elif method == "thinkthread.create":
-        if scenario in ("drop-create","durable-drop-create","owner-create-drop"): sys.exit(0)
+        if scenario in ("drop-create","durable-drop-create","owner-create-drop","candidate-failed-create"): sys.exit(0)
         result = {"operation": handle(params), "thinkthreadId": root, "changed": True}
         if scenario == "wrong-operation": result["operation"]["operationId"] = "bad-operation"
         if scenario == "wrong-digest": result["operation"]["operationDigest"] = "0" * 64

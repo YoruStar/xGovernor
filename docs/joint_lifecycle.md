@@ -178,3 +178,20 @@ These APIs are persistence and transport primitives. Production load, replacemen
 publication, dependency-waiting orchestration, Root recovery and live lifecycle
 assembly remain unavailable. Transport fixtures exercise these boundaries without
 starting a native Runtime.
+
+
+Candidate integrity migrations retain the original migration checksum and journal
+encodings. Dispatch claims reserve a particular allocation before any create,
+fork or capture is sent. A partial Child/branch backing shares that claim, including
+branch-only failures. A definitive unsent step can settle without inventing an
+object or consuming another allocation. Compensation mutations require the
+creating intent and attempt; a borrowed business source grants no deletion right.
+
+Lifecycle observations refer to completed exact `thinkthread.get` results. Their
+state, Ready flag, parent, branch and SHA-256 result digest must agree with the
+persisted view. Durable send/result ordering rejects superseded observations;
+paired capture retains the historical Ready proof before capture and requires an
+ordinary stop followed by a fresh stopped get. Publication verifies every native
+and public metadata allocation against its owner, kind, units and aggregate ledger.
+Failure accounting accepts the corresponding settled mutation, confirming get UUID
+or a matching confirmed Root failure event, so unrelated UUIDs cannot merge faults.

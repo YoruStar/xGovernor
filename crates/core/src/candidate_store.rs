@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[path = "candidate_fingerprint.rs"]
+pub(crate) mod fingerprint;
+
 pub const CANDIDATE_OWNER_KIND: &str = "thinkthread_candidate_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +147,12 @@ pub struct CandidateObservation {
     pub needs_recovery: bool,
     pub original_step: String,
     pub result_digest: String,
+}
+
+impl CandidateObservation {
+    pub fn digest_for_view(view: &Value) -> std::result::Result<String, serde_json::Error> {
+        Ok(fingerprint::sha256(&serde_json::to_vec(view)?))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

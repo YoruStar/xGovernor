@@ -307,9 +307,21 @@ impl<'a> CandidateManagementOperation<'a> {
             sdk::OperationState::Failed => NativeOperationState::Failed,
         };
         if let Some(result) = view.result {
-            if n.method == "thinkthread.fork" && state != NativeOperationState::Completed {
+            if ["thinkthread.create", "thinkthread.fork"].contains(&n.method.as_str())
+                && state != NativeOperationState::Completed
+            {
                 let mut resources = Vec::new();
-                for (field, kind) in [("thinkthreadId", "child"), ("fsBranchId", "branch")] {
+                for (field, kind) in [
+                    (
+                        "thinkthreadId",
+                        if n.method == "thinkthread.create" {
+                            "root"
+                        } else {
+                            "child"
+                        },
+                    ),
+                    ("fsBranchId", "branch"),
+                ] {
                     if let Some(id) = result[field].as_str() {
                         resources.push(JointNativeObject {
                             kind: kind.into(),
