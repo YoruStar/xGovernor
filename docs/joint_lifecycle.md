@@ -132,7 +132,9 @@ Root holds, temporary pins, replica health, verification generations, paired
 evidence and per-object allocations have separate records. The migration also
 includes independent primary and prerequisite repair counters, persistent failure
 deduplication, recovery blockers and cleanup delegation/waiting states. Schema
-version or migration identity mismatches reject opening the database.
+version or migration identity mismatches reject opening the database. Migration,
+policy, publication and observation-token fingerprints use SHA-256 with an
+explicit algorithm prefix over their stable encodings.
 
 Typed bootstrap preparation commits both new bindings, the public identity claim,
 ordinary capacity and fence token atomically. The native Root belongs to the Root

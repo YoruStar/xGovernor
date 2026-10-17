@@ -4,6 +4,10 @@ use crate::candidate_store::*;
 use crate::{JointBinding, JointOperationContext};
 use std::collections::BTreeMap;
 
+#[path = "candidate_fingerprint.rs"]
+mod fingerprint;
+use fingerprint::sha256;
+
 const SCHEMA: &str = include_str!("candidate_schema.sql");
 const MIGRATION_ID: &str = "candidate-ownership-v1";
 
@@ -19,13 +23,13 @@ pub(super) fn init(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     if !exists {
         tx.execute_batch(SCHEMA)?;
-        tx.execute("INSERT INTO joint_schema_migrations VALUES(1,?1,?2,CAST(strftime('%s','now') AS INTEGER)*1000)", params![MIGRATION_ID, SCHEMA])?;
+        tx.execute("INSERT INTO joint_schema_migrations VALUES(1,?1,?2,CAST(strftime('%s','now') AS INTEGER)*1000)", params![MIGRATION_ID, sha256(SCHEMA.as_bytes())])?;
     } else {
         let stored: (i64, String, String) = tx.query_row(
             "SELECT version,name,checksum FROM joint_schema_migrations ORDER BY version DESC LIMIT 1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        if stored != (1, MIGRATION_ID.into(), SCHEMA.into()) {
+        if stored != (1, MIGRATION_ID.into(), sha256(SCHEMA.as_bytes())) {
             return Err(rusqlite::Error::InvalidQuery);
         }
     }
@@ -1144,7 +1148,7 @@ impl SqliteSessionRepository {
                 require(old == encode(&observation)?, "observation identity changed")?;
                 return Ok(());
             }
-            tx.execute("INSERT INTO joint_native_observations VALUES(?1,?2,?3,'thinkthread.get',?4,?5,?6,?7,?8,?9,?10,?11,CAST(strftime('%s','now') AS INTEGER)*1000,NULL,?12)", params![observation.observation_id,admission.intent_id,t.active_attempt_id,observation.native_id,step.native.operation_id,observation.root_runtime_generation,encode(&t)?,observation.state,observation.session_ready,observation.needs_recovery,observation.result_digest,encode(&observation)?])?;
+            tx.execute("INSERT INTO joint_native_observations VALUES(?1,?2,?3,'thinkthread.get',?4,?5,?6,?7,?8,?9,?10,?11,CAST(strftime('%s','now') AS INTEGER)*1000,NULL,?12)", params![observation.observation_id,admission.intent_id,t.active_attempt_id,observation.native_id,step.native.operation_id,observation.root_runtime_generation,sha256(encode(&t)?.as_bytes()),observation.state,observation.session_ready,observation.needs_recovery,observation.result_digest,encode(&observation)?])?;
             if observation.needs_recovery {
                 tx.execute("INSERT INTO joint_recovery_blockers VALUES(?1,?2,NULL,NULL,?3,?4,?5,'native needs_recovery','open',NULL)", params![format!("observation:{}",observation.observation_id),t.root_binding_id,admission.intent_id,t.active_attempt_id,step.native.operation_id])?;
             }
@@ -1449,7 +1453,7 @@ fn finish_publication(
     r: &CandidatePrepareRequest,
     publication: &JointPublication,
 ) -> Result<()> {
-    tx.execute("UPDATE joint_candidate_intents SET state='published',result_json=?1,publication_digest=?1 WHERE intent_id=?2", params![encode(publication)?,a.intent_id])?;
+    tx.execute("UPDATE joint_candidate_intents SET state='published',result_json=?1,publication_digest=?3 WHERE intent_id=?2", params![encode(publication)?,a.intent_id,sha256(encode(publication)?.as_bytes())])?;
     tx.execute("UPDATE joint_candidate_attempts SET state='published' WHERE attempt_id=(SELECT selected_attempt_id FROM joint_candidate_intents WHERE intent_id=?1)", [&a.intent_id])?;
     tx.execute(
         "UPDATE joint_operations SET stage='published',publication_json=?1 WHERE id=?2",
@@ -1765,7 +1769,7 @@ impl SqliteSessionRepository {
             if let Some(old) = tx.query_row("SELECT policy_json FROM joint_candidate_policy WHERE configuration_revision=?1", [&c.configuration_revision], |row| row.get::<_,String>(0)).optional()? {
                 require(old == policy_content, "candidate writer policy changed")?;
             } else {
-                tx.execute("INSERT INTO joint_candidate_policy VALUES(?1,?1,?2,?2)", params![c.configuration_revision,policy_content])?;
+                tx.execute("INSERT INTO joint_candidate_policy VALUES(?1,?1,?2,?3)", params![c.configuration_revision,policy_content,sha256(policy_content.as_bytes())])?;
             }
             let mut generations = BTreeMap::new();
             let (public_kind, public_id, operation, source) = match r.kind {

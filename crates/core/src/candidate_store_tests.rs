@@ -314,6 +314,7 @@ async fn candidate_migration_reopens_and_keeps_default_disabled() {
         scalar(&a, "SELECT count(*) FROM joint_schema_migrations"),
         1
     );
+    assert_eq!(scalar(&a,"SELECT count(*) FROM joint_schema_migrations WHERE checksum LIKE 'sha256:%' AND length(checksum)=71"),1);
     assert_eq!(scalar(&a,"SELECT count(*) FROM pragma_table_info('joint_candidate_intents') WHERE name IN ('delegated_by','delegated_fence_token')"),2);
     a.prepare_candidate_operation(request()).await.unwrap();
     drop(a);
