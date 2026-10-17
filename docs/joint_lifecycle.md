@@ -195,3 +195,23 @@ ordinary stop followed by a fresh stopped get. Publication verifies every native
 and public metadata allocation against its owner, kind, units and aggregate ledger.
 Failure accounting accepts the corresponding settled mutation, confirming get UUID
 or a matching confirmed Root failure event, so unrelated UUIDs cannot merge faults.
+
+Older candidate journals with uncertain create, fork or capture delivery resume
+by querying the original operation UUID, or the persisted checkpoint request ID.
+Result reconciliation associates the original intent's reserved capacity with the
+step in the same transaction. An existing partial object's allocation takes
+precedence; otherwise an unassigned reserved unit is associated without increasing
+the charge. The association audit preserves the prior outcome, UUID, digest and
+whether the source was an owned object or an unused reservation. Missing or
+ambiguous capacity remains blocked, and uncertain delivery cannot be inferred
+unsent. Existing migration checksums and journal identities are retained.
+
+A publishable lifecycle get must follow settlement of all mutations on its target.
+An overlapping get is rejected even when a previously sent mutation finishes
+later; recording a changed mutation result also invalidates its observations.
+Legacy observations without durable ordering remain invalid after upgrade. A
+fresh get can establish current state, but cannot reconstruct the historical
+capture/stop order of an old verified pair. Such an unpublished checkpoint keeps
+its owner, fence and capacity and is refused while the audited backing associations
+or full ordered proof are missing. Terminal legacy captures are not assigned
+fabricated send/result ordering during migration.

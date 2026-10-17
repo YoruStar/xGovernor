@@ -45,6 +45,12 @@ fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             include_str!("candidate_integrity.sql"),
             include_str!("candidate_integrity.sql"),
         ),
+        (
+            3,
+            "candidate-reconciliation-v3",
+            include_str!("candidate_reconciliation.sql"),
+            include_str!("candidate_reconciliation.sql"),
+        ),
     ];
     let stored = tx
         .prepare("SELECT version,name,checksum FROM joint_schema_migrations ORDER BY version")?
@@ -605,7 +611,7 @@ fn append(tx: &Transaction<'_>, a: &JointAdmission, step: CandidateNativeStep) -
         "candidate native phase mismatch",
     )?;
     if let Some(attempt) = &step.attempt_id {
-        let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_attempts WHERE attempt_id=?1 AND intent_id=?2 AND (state IN ('prepared','executing','unknown','compensating') OR (?3=1 AND state='failed')))", params![attempt,a.intent_id,step.native.compensation], |r| r.get(0))?;
+        let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_attempts WHERE attempt_id=?1 AND intent_id=?2 AND (state IN ('prepared','executing','unknown','compensating') OR (?3=1 AND state='failed') OR (?4=1 AND state IN ('verified','selected'))))", params![attempt,a.intent_id,step.native.compensation,step.native.method == "thinkthread.get" && step.native.effect == NativeEffect::Mutate], |r| r.get(0))?;
         require(good, "candidate attempt does not admit steps")?;
     } else {
         let kind: String = tx.query_row(
@@ -784,7 +790,11 @@ pub(super) fn record_result(
     )?;
     let observed = outcome.resources.clone();
     if let Some(old) = old {
-        let old: JointNativeOutcome = decode(&old)?;
+        let previous: JointNativeOutcome = decode(&old)?;
+        if step.native.effect == NativeEffect::Create {
+            integrity::recover_legacy_claim(tx, a, &step, &previous, &outcome)?;
+        }
+        let old = previous;
         let incoming = std::mem::replace(&mut outcome.resources, old.resources.clone());
         for resource in &incoming {
             if !outcome.resources.contains(resource) {
@@ -912,6 +922,9 @@ pub(super) fn record_result(
         "UPDATE joint_candidate_steps SET result_order=?1 WHERE intent_id=?2 AND step=?3",
         params![order, a.intent_id, name],
     )?;
+    if step.native.method != "thinkthread.get" {
+        integrity::invalidate_observations(tx, a, &step)?;
+    }
     let unsettled: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND (outcome_json IS NULL OR json_extract(outcome_json,'$.state') NOT IN ('completed','failed','not_sent')))", [&a.intent_id], |r| r.get(0))?;
     tx.execute(
         "UPDATE joint_operations SET stage=?1 WHERE id=?2",

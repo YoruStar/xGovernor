@@ -920,3 +920,309 @@ async fn candidate_save_compensation_cannot_send_remove_for_the_public_source() 
     );
     client.close().await.unwrap();
 }
+
+fn reopen_legacy_candidate(f: &mut Fixture) {
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DROP TABLE joint_candidate_allocation_claims; UPDATE joint_resource_allocations SET attempt_id=NULL; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DELETE FROM joint_schema_migrations WHERE version>=2;").unwrap();
+    drop(db);
+    f.repo = Arc::new(SqliteSessionRepository::open(&f.root.path().join("db")).unwrap());
+}
+
+#[tokio::test]
+async fn candidate_legacy_pending_creations_resume_queries_and_keep_partial_capacity() {
+    for (method, scenario, accepted) in [
+        ("thinkthread.create", "candidate-failed-create", false),
+        ("thinkthread.fork", "candidate-drop-fork", false),
+        ("checkpoint.create", "candidate-drop-capture", false),
+        ("checkpoint.create", "candidate-ok", true),
+    ] {
+        let mut f = Fixture::new(scenario);
+        let client = f.config.connect().await.unwrap();
+        let (a, name) = if method == "thinkthread.create" {
+            (
+                f.repo
+                    .prepare_candidate_operation(open_request(&f, &client))
+                    .await
+                    .unwrap(),
+                "create",
+            )
+        } else {
+            let a = opening(&f, &client).await;
+            if method == "checkpoint.create" {
+                CandidateManagementOperation::new(&client, f.repo.clone())
+                    .execute(a.joint.clone(), "fork")
+                    .await
+                    .unwrap();
+                step(
+                    &f,
+                    &client,
+                    &a,
+                    "child-start",
+                    "thinkthread.start",
+                    json!({"thinkthreadId":"fixture-private-child"}),
+                    NativeEffect::Mutate,
+                    "live",
+                    None,
+                    3,
+                )
+                .await;
+                CandidateManagementOperation::new(&client, f.repo.clone())
+                    .execute(a.joint.clone(), "child-start")
+                    .await
+                    .unwrap();
+                observed(
+                    &f,
+                    &client,
+                    &a,
+                    "live",
+                    "fixture-private-child",
+                    "child-start",
+                    Some("fixture-private-branch"),
+                )
+                .await;
+                step(&f,&client,&a,"capture","checkpoint.create",json!({"runtimeThinkthreadId":"fixture-owned-root","thinkthreadId":"fixture-private-child"}),NativeEffect::Create,"live",Some("live"),4).await;
+            }
+            (
+                a,
+                if method == "checkpoint.create" {
+                    "capture"
+                } else {
+                    "fork"
+                },
+            )
+        };
+        let sent = CandidateManagementOperation::new(&client, f.repo.clone())
+            .execute(a.joint.clone(), name)
+            .await;
+        if accepted {
+            assert_eq!(sent.unwrap().state, NativeOperationState::Accepted);
+        } else {
+            assert!(sent.is_err());
+        }
+        let pending = f
+            .repo
+            .get_candidate_operation(a.joint.clone())
+            .await
+            .unwrap();
+        let n = pending
+            .steps
+            .iter()
+            .find(|(s, _)| s.native.step == name)
+            .unwrap()
+            .0
+            .native
+            .clone();
+        if method == "thinkthread.create" {
+            // A previously observed partial Root already owns its original allocation.
+            f.repo
+                .record_joint_native_result(
+                    a.joint.clone(),
+                    n.step.clone(),
+                    n.operation_id.clone(),
+                    n.digest.clone(),
+                    JointNativeOutcome {
+                        state: NativeOperationState::Unknown,
+                        resources: vec![JointNativeObject {
+                            kind: "root".into(),
+                            id: "fixture-owned-root".into(),
+                        }],
+                        payload: json!({"delivery":"sent_unknown"}),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        client.close().await.unwrap();
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let charged: u64 = db
+            .query_row(
+                "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fences: u64 = db
+            .query_row(
+                "SELECT count(*) FROM joint_fences WHERE holder='open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fences > 0);
+        drop(db);
+        reopen_legacy_candidate(&mut f);
+        assert_eq!(
+            f.repo
+                .claim_joint_native_send(a.joint.clone(), name.into())
+                .await
+                .unwrap(),
+            None
+        );
+        let prior = serde_json::to_value(
+            f.repo
+                .get_candidate_operation(a.joint.clone())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(f
+            .repo
+            .record_joint_native_result(
+                a.joint.clone(),
+                n.step.clone(),
+                n.operation_id.clone(),
+                n.digest.clone(),
+                JointNativeOutcome {
+                    state: NativeOperationState::NotSent,
+                    resources: vec![],
+                    payload: json!({})
+                }
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            serde_json::to_value(
+                f.repo
+                    .get_candidate_operation(a.joint.clone())
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
+            prior
+        );
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_candidate_claim_recoveries",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_candidate_allocation_claims",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        drop(db);
+        let second = f.config.connect().await.unwrap();
+        let bridge = CandidateManagementOperation::new(&second, f.repo.clone());
+        let mut result = bridge.execute(a.joint.clone(), name).await.unwrap();
+        if method == "checkpoint.create" && !accepted {
+            assert_eq!(result.state, NativeOperationState::Accepted);
+            result = bridge.execute(a.joint.clone(), name).await.unwrap();
+        }
+        assert_eq!(
+            result.state,
+            if method == "thinkthread.create" {
+                NativeOperationState::Failed
+            } else {
+                NativeOperationState::Completed
+            }
+        );
+        let recovered = f
+            .repo
+            .get_candidate_operation(a.joint.clone())
+            .await
+            .unwrap();
+        let (persisted, outcome) = recovered
+            .steps
+            .iter()
+            .find(|(s, _)| s.native.step == name)
+            .unwrap();
+        assert_eq!(persisted.native, n);
+        assert_eq!(outcome.as_ref(), Some(&result));
+        assert_eq!(
+            f.trace().iter().filter(|r| r["method"] == method).count(),
+            1
+        );
+        let queries: Vec<_> = f
+            .trace()
+            .into_iter()
+            .filter(|r| r["method"] == "operation.get")
+            .collect();
+        assert_eq!(queries.len(), if accepted { 0 } else { 1 });
+        if !accepted {
+            assert_eq!(queries[0]["params"]["operationId"], n.operation_id);
+        }
+        if method == "checkpoint.create" {
+            let queries: Vec<_> = f
+                .trace()
+                .into_iter()
+                .filter(|r| r["method"] == "checkpoint.request.get")
+                .collect();
+            assert_eq!(queries.len(), 1);
+            assert_eq!(queries[0]["params"]["requestId"], "fixture-request");
+            assert_eq!(result.payload["checkpoint"]["id"], "fixture-checkpoint");
+        }
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let audit: (String,String,String,String) = db.query_row("SELECT operation_id,operation_digest,association_source,json_extract(prior_outcome_json,'$.state') FROM joint_candidate_claim_recoveries WHERE intent_id='open' AND step=?1",[name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(
+            audit,
+            (
+                n.operation_id.clone(),
+                n.digest.clone(),
+                if method == "thinkthread.create" {
+                    "legacy_object"
+                } else {
+                    "legacy_reservation"
+                }
+                .into(),
+                if accepted { "accepted" } else { "unknown" }.into()
+            )
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_candidate_allocation_claims WHERE intent_id='open' AND step=?1",[name],|r|r.get::<_,u64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_candidate_steps WHERE step=?1 AND send_order IS NULL AND result_order IS NOT NULL",[name],|r|r.get::<_,u64>(0)).unwrap(),1);
+        if method == "thinkthread.create" {
+            f.repo
+                .begin_joint_compensation(a.joint.clone())
+                .await
+                .unwrap();
+            assert!(f
+                .repo
+                .finish_joint_compensation(a.joint.clone())
+                .await
+                .is_err());
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_objects WHERE binding_id='root' AND native_id='fixture-owned-root' AND absent=0",[],|r|r.get::<_,u64>(0)).unwrap(),1);
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            charged
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT sum(units) FROM joint_reservations WHERE state!='released'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            charged
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_fences WHERE holder='open'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            fences
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM joint_sessions", [], |r| r
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        second.close().await.unwrap();
+    }
+}

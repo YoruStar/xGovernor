@@ -98,6 +98,7 @@ while True:
             result = {"operation":handle(params), "targets":[{"thinkthreadId":params["thinkthreadIds"][0],
                 "accepted":True, "changed":True, "status":"stopped" if method.endswith("stop") else "removed"}]}
         elif method in ("checkpoint.create", "checkpoint.remove"):
+            if scenario == "candidate-drop-capture" and method == "checkpoint.create": sys.exit(0)
             result = {"operation":handle(params),"request":checkpoint_request("create" if method.endswith("create") else "remove",False)}
         elif method == "checkpoint.request.get":
             with open(trace) as source:
@@ -114,7 +115,7 @@ while True:
             with open(trace) as source:
                 original = next(json.loads(line) for line in source if json.loads(line)["params"].get("operationId")==params["operationId"])
             result = {"operation":handle(original["params"]),"method":original["method"],"state":"failed" if scenario in ("candidate-failed-fork","candidate-failed-create","candidate-branch-only") else "succeeded",
-                "acceptedAt":"2026-01-01T00:00:00Z","result":({"thinkthreadId":root,"changed":True} if original["method"]=="thinkthread.create" else {"fsBranchId":branch} if scenario=="candidate-branch-only" else fork_result(original["params"]))}
+                "acceptedAt":"2026-01-01T00:00:00Z","result":({"thinkthreadId":root,"changed":True} if original["method"]=="thinkthread.create" else {"request":checkpoint_request("create",False)} if original["method"]=="checkpoint.create" else {"fsBranchId":branch} if scenario=="candidate-branch-only" else fork_result(original["params"]))}
     elif method == "thinkthread.create":
         if scenario in ("drop-create","durable-drop-create","owner-create-drop","candidate-failed-create"): sys.exit(0)
         result = {"operation": handle(params), "thinkthreadId": root, "changed": True}

@@ -79,6 +79,86 @@ pub(super) fn claim_allocation(
     Ok(())
 }
 
+// Older journals claimed delivery before allocation associations were introduced.
+// Reconciliation may associate existing capacity, but never claim another send.
+pub(super) fn recover_legacy_claim(
+    tx: &Transaction<'_>,
+    a: &JointAdmission,
+    step: &CandidateNativeStep,
+    old: &JointNativeOutcome,
+    incoming: &JointNativeOutcome,
+) -> Result<()> {
+    let legacy: bool = tx.query_row(
+        "SELECT c.send_order IS NULL AND NOT EXISTS(SELECT 1 FROM joint_candidate_allocation_claims x WHERE x.intent_id=c.intent_id AND x.step=c.step) FROM joint_candidate_steps c WHERE c.intent_id=?1 AND c.step=?2",
+        params![a.intent_id, step.native.step], |r| r.get(0),
+    )?;
+    if !legacy
+        || matches!(
+            old.state,
+            NativeOperationState::Completed
+                | NativeOperationState::Failed
+                | NativeOperationState::NotSent
+        )
+    {
+        return Ok(());
+    }
+    require(
+        incoming.state != NativeOperationState::NotSent,
+        "legacy uncertain delivery cannot be inferred unsent",
+    )?;
+    let kind = creation_kind(step).ok_or_else(|| conflict("untyped legacy creation"))?;
+    reservation(tx, &a.intent_id, kind)?;
+    let mut associated = None;
+    for object in &old.resources {
+        require_created_target(tx, a, step, &object.kind, Some(&object.id))?;
+        let key = allocation_key(tx, &step.target_binding.binding_id, object)?;
+        let allocations = tx.prepare(
+            "SELECT allocation_id,units,state,class,attempt_id FROM joint_resource_allocations WHERE intent_id=?1 AND owner_binding_id=?2 AND kind=?3 AND object_key=?4",
+        )?.query_map(params![a.intent_id, step.target_binding.binding_id, kind, key],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        require(
+            allocations.len() <= 1,
+            "legacy object has ambiguous capacity",
+        )?;
+        if let Some((id, units, state, class, attempt)) = allocations.into_iter().next() {
+            let claimed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_allocation_claims WHERE allocation_id=?1)",[&id],|r|r.get(0))?;
+            require(
+                !claimed
+                    && units == 1
+                    && state == "reserved"
+                    && class == "ordinary"
+                    && (attempt.is_none() || attempt == step.attempt_id),
+                "legacy object allocation is unavailable",
+            )?;
+            require(
+                associated.is_none(),
+                "legacy backing has ambiguous allocations",
+            )?;
+            associated = Some(id);
+        }
+    }
+    let source = if let Some(id) = &associated {
+        tx.execute(
+            "INSERT INTO joint_candidate_allocation_claims VALUES(?1,?2,?3)",
+            params![id, a.intent_id, step.native.step],
+        )?;
+        tx.execute(
+            "UPDATE joint_resource_allocations SET attempt_id=?1 WHERE allocation_id=?2",
+            params![step.attempt_id, id],
+        )?;
+        "legacy_object"
+    } else {
+        claim_allocation(tx, a, step)?;
+        "legacy_reservation"
+    };
+    tx.execute(
+        "INSERT INTO joint_candidate_claim_recoveries SELECT c.intent_id,c.step,c.allocation_id,?1,?2,?3,?4,CAST(strftime('%s','now') AS INTEGER)*1000 FROM joint_candidate_allocation_claims c WHERE c.intent_id=?5 AND c.step=?6",
+        params![step.native.operation_id, step.native.digest, source, encode(old)?, a.intent_id, step.native.step],
+    )?;
+    Ok(())
+}
+
 pub(super) fn attach_claimed_resources(
     tx: &Transaction<'_>,
     a: &JointAdmission,
@@ -219,7 +299,14 @@ fn fresh_at(
     before: Option<i64>,
 ) -> Result<bool> {
     let newer: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_steps c JOIN joint_native_steps n USING(intent_id,step) WHERE c.intent_id=?1 AND c.send_order>?2 AND (?3 IS NULL OR c.send_order<?3) AND ((json_extract(n.intent_json,'$.method') IN ('thinkthread.get','thinkthread.start') AND json_extract(n.intent_json,'$.params.thinkthreadId')=?4) OR (json_extract(n.intent_json,'$.method') IN ('thinkthread.stop','thinkthread.remove') AND json_extract(n.intent_json,'$.params.thinkthreadIds[0]')=?4)))",params![a.intent_id,sent,before,id],|r|r.get(0))?;
-    Ok(!newer)
+    // A get overlapping an earlier mutation cannot establish its settled state.
+    // Terminal legacy rows without ordering predate every newly ordered get;
+    // later reconciliation always writes result_order before it can be reused.
+    let overlapping: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM joint_candidate_steps c JOIN joint_native_steps n USING(intent_id,step) WHERE c.intent_id=?1 AND n.outcome_json IS NOT NULL AND (?3 IS NULL OR coalesce(c.send_order,0)<?3) AND (json_extract(n.outcome_json,'$.state') NOT IN ('completed','failed','not_sent') OR c.result_order>=?2) AND ((json_extract(n.intent_json,'$.method')='thinkthread.start' AND json_extract(n.intent_json,'$.params.thinkthreadId')=?4) OR (json_extract(n.intent_json,'$.method') IN ('thinkthread.stop','thinkthread.remove') AND json_extract(n.intent_json,'$.params.thinkthreadIds[0]')=?4)))",
+        params![a.intent_id, sent, before, id], |r| r.get(0),
+    )?;
+    Ok(!newer && !overlapping)
 }
 
 pub(super) fn record_observation(

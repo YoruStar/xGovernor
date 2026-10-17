@@ -350,9 +350,9 @@ async fn candidate_migration_reopens_and_keeps_default_disabled() {
     assert!(!a.supports_joint_transactions());
     assert_eq!(
         scalar(&a, "SELECT count(*) FROM joint_schema_migrations"),
-        2
+        3
     );
-    assert_eq!(scalar(&a,"SELECT count(*) FROM joint_schema_migrations WHERE checksum LIKE 'sha256:%' AND length(checksum)=71"),2);
+    assert_eq!(scalar(&a,"SELECT count(*) FROM joint_schema_migrations WHERE checksum LIKE 'sha256:%' AND length(checksum)=71"),3);
     assert_eq!(scalar(&a,"SELECT count(*) FROM pragma_table_info('joint_candidate_intents') WHERE name IN ('delegated_by','delegated_fence_token')"),2);
     a.prepare_candidate_operation(request()).await.unwrap();
     drop(a);
@@ -363,7 +363,7 @@ async fn candidate_migration_reopens_and_keeps_default_disabled() {
         .lock()
         .unwrap()
         .execute(
-            "UPDATE joint_schema_migrations SET version=3 WHERE version=2",
+            "UPDATE joint_schema_migrations SET version=4 WHERE version=3",
             [],
         )
         .unwrap();
@@ -2014,7 +2014,7 @@ async fn candidate_migration_checksum_mismatch_preserves_existing_rows() {
             row.get::<_, u64>(0)
         })
         .unwrap(),
-        2
+        3
     );
 }
 
@@ -2082,7 +2082,7 @@ async fn candidate_integrity_upgrade_preserves_publication_and_rolls_back_partia
         drop(r);
         let db = Connection::open(&path).unwrap();
         // Preserve v1 records while removing only the empty/new integrity metadata.
-        db.execute_batch("DROP TABLE joint_candidate_allocation_claims; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DELETE FROM joint_schema_migrations WHERE version=2;").unwrap();
+        db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DROP TABLE joint_candidate_allocation_claims; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DELETE FROM joint_schema_migrations WHERE version>=2;").unwrap();
         if fail_version {
             db.execute_batch("CREATE TRIGGER reject_integrity_version BEFORE INSERT ON joint_schema_migrations WHEN NEW.version=2 BEGIN SELECT RAISE(ABORT,'upgrade version write failed'); END;").unwrap();
         } else {
@@ -2150,13 +2150,385 @@ async fn candidate_integrity_upgrade_preserves_publication_and_rolls_back_partia
         );
         assert_eq!(
             scalar(&reopened, "SELECT count(*) FROM joint_schema_migrations"),
-            2
+            3
         );
         assert_eq!(
             scalar(
                 &reopened,
                 "SELECT count(*) FROM joint_native_observations WHERE valid=1"
             ),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn candidate_overlapping_stop_get_cannot_publish_from_an_independent_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let r = repo(&path);
+    let a = bootstrap(&r).await;
+    let stop = native(
+        800,
+        "overlapping-stop",
+        "thinkthread.stop",
+        json!({"thinkthreadIds":["native-child"],"force":false}),
+        NativeEffect::Mutate,
+    );
+    append_step(&r, &a, stop.clone(), "live", None, 40).await;
+    assert_eq!(
+        r.claim_joint_native_send(a.joint.clone(), stop.step.clone())
+            .await
+            .unwrap(),
+        Some(stop.clone())
+    );
+    let overlapping = get_observation(
+        &r,
+        &a,
+        "overlapping-ready",
+        "live",
+        "native-child",
+        Some("native-branch"),
+        "running",
+        false,
+    )
+    .await;
+    assert!(r
+        .record_candidate_observation(a.joint.clone(), overlapping.clone())
+        .await
+        .is_err());
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_native_observations WHERE observation_id='overlapping-ready'"), 0);
+    r.record_joint_native_result(
+        a.joint.clone(),
+        stop.step.clone(),
+        stop.operation_id,
+        stop.digest,
+        JointNativeOutcome {
+            state: NativeOperationState::Completed,
+            resources: vec![],
+            payload: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(r
+        .record_candidate_observation(a.joint.clone(), overlapping)
+        .await
+        .is_err());
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    let second = repo(&path);
+    let charged = scalar(
+        &r,
+        "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'",
+    );
+    let fences = scalar(
+        &r,
+        "SELECT count(*) FROM joint_fences WHERE holder='opening'",
+    );
+    assert!(fences > 0);
+    assert!(second
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .is_err());
+    assert_eq!(scalar(&second, "SELECT count(*) FROM joint_sessions"), 0);
+    assert_eq!(scalar(&second, "SELECT count(*) FROM joint_refs"), 0);
+    assert_eq!(
+        scalar(
+            &second,
+            "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'"
+        ),
+        charged
+    );
+    assert_eq!(
+        scalar(
+            &second,
+            "SELECT count(*) FROM joint_fences WHERE holder='opening'"
+        ),
+        fences
+    );
+    let stopped = get_observation(
+        &second,
+        &a,
+        "settled-stopped",
+        "live",
+        "native-child",
+        Some("native-branch"),
+        "stopped",
+        false,
+    )
+    .await;
+    second
+        .record_candidate_observation(a.joint.clone(), stopped)
+        .await
+        .unwrap();
+    assert_eq!(scalar(&second,"SELECT count(*) FROM joint_native_observations WHERE exact_target='native-child' AND valid=1 AND observed_state='stopped'"),1);
+    assert!(second
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .is_err());
+    assert_eq!(scalar(&second, "SELECT count(*) FROM joint_sessions"), 0);
+    assert_eq!(scalar(&second, "SELECT count(*) FROM joint_refs"), 0);
+    assert_eq!(
+        scalar(
+            &second,
+            "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'"
+        ),
+        charged
+    );
+    assert_eq!(
+        scalar(
+            &second,
+            "SELECT count(*) FROM joint_fences WHERE holder='opening'"
+        ),
+        fences
+    );
+}
+
+#[test]
+fn candidate_concurrent_claim_has_one_winner_and_one_allocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = repo(&path);
+    let a = runtime
+        .block_on(r.prepare_candidate_operation(request()))
+        .unwrap();
+    let before = scalar(
+        &r,
+        "SELECT sum(units) FROM joint_resource_allocations WHERE state='reserved'",
+    );
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let connection = repo(&path);
+            let a = a.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                barrier.wait();
+                runtime
+                    .block_on(connection.claim_joint_native_send(a.joint, "create".into()))
+                    .unwrap()
+            })
+        })
+        .collect();
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_some()).count(), 1);
+    assert_eq!(results.iter().filter(|r| r.is_none()).count(), 1);
+    assert_eq!(
+        results.into_iter().flatten().next().unwrap(),
+        request().native
+    );
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_candidate_allocation_claims WHERE intent_id='opening' AND step='create'"), 1);
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_allocation_claims c JOIN joint_resource_allocations r USING(allocation_id) WHERE c.step='create' AND r.kind='root' AND r.units=1 AND r.owner_binding_id='root' AND r.state='reserved'"),1);
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_native_steps WHERE step='create' AND json_extract(outcome_json,'$.state')='unknown'"),1);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT sum(units) FROM joint_resource_allocations WHERE state='reserved'"
+        ),
+        before
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT sum(units) FROM joint_reservations WHERE state='reserved'"
+        ),
+        before
+    );
+}
+
+#[tokio::test]
+async fn candidate_legacy_verified_save_keeps_capacity_and_requires_new_ordered_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let r = repo(&path);
+    let a = paired_candidate(&r).await;
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    let charged = scalar(
+        &r,
+        "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'",
+    );
+    let objects = scalar(&r, "SELECT count(*) FROM joint_objects WHERE absent=0");
+    let refs = scalar(&r, "SELECT count(*) FROM joint_refs");
+    let fences = scalar(&r, "SELECT count(*) FROM joint_fences WHERE holder='save'");
+    assert!(fences > 0);
+    drop(r);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DROP TABLE joint_candidate_allocation_claims; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DELETE FROM joint_schema_migrations WHERE version>=2;").unwrap();
+    drop(db);
+    let r = repo(&path);
+    let cp = JointCheckpointRecord {
+        checkpoint_id: "public-checkpoint".into(),
+        source_runtime_id: "public-session".into(),
+        runtime_kind: "candidate-fixture".into(),
+        binding: binding("candidate"),
+        workspace: record().workspace,
+        isolation: record().isolation,
+        capabilities: record().capabilities,
+        tenant_id: None,
+        owner_ref: "admin".into(),
+        created_by: None,
+        created_at_ms: 1,
+    };
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_native_observations WHERE valid=1"
+        ),
+        0
+    );
+    assert!(r
+        .publish_joint_checkpoint(a.joint.clone(), cp.clone())
+        .await
+        .is_err());
+    let fresh = get_observation(
+        &r,
+        &a,
+        "legacy-source-fresh",
+        "live",
+        "native-child",
+        Some("native-branch"),
+        "running",
+        false,
+    )
+    .await;
+    r.record_candidate_observation(a.joint.clone(), fresh)
+        .await
+        .unwrap();
+    let admission = a.joint.clone();
+    let pair_error = r
+        .joint_transaction(move |tx| validate_pairs(tx, &admission, &save_request()))
+        .await
+        .unwrap_err();
+    assert!(pair_error
+        .to_string()
+        .contains("observation get has not completed"));
+    // Fresh state alone supplies neither old backing claims nor capture chronology.
+    assert!(r
+        .publish_joint_checkpoint(a.joint.clone(), cp)
+        .await
+        .is_err());
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_native_observations WHERE observation_id='legacy-source-fresh' AND valid=1"),1);
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_checkpoints"), 0);
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_candidate_slots"), 0);
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_refs"), refs);
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_objects WHERE absent=0"),
+        objects
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'"
+        ),
+        charged
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT sum(units) FROM joint_reservations WHERE state!='released'"
+        ),
+        charged
+    );
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_fences WHERE holder='save'"),
+        fences
+    );
+}
+
+#[tokio::test]
+async fn candidate_reconciliation_upgrade_failures_preserve_the_admitted_journal() {
+    for fail_version in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let r = repo(&path);
+        let a = r.prepare_candidate_operation(request()).await.unwrap();
+        r.claim_joint_native_send(a.joint.clone(), "create".into())
+            .await
+            .unwrap();
+        let pending = r.get_candidate_operation(a.joint.clone()).await.unwrap();
+        let charged = scalar(
+            &r,
+            "SELECT sum(units) FROM joint_resource_allocations WHERE state='reserved'",
+        );
+        drop(r);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DELETE FROM joint_schema_migrations WHERE version=3;").unwrap();
+        if fail_version {
+            db.execute_batch("CREATE TRIGGER reject_reconciliation_version BEFORE INSERT ON joint_schema_migrations WHEN NEW.version=3 BEGIN SELECT RAISE(ABORT,'reconciliation version write failed'); END;").unwrap();
+        } else {
+            db.execute_batch("CREATE TABLE joint_candidate_claim_recoveries(marker TEXT); INSERT INTO joint_candidate_claim_recoveries VALUES('preserved');").unwrap();
+        }
+        drop(db);
+        assert!(SqliteSessionRepository::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT max(version) FROM joint_schema_migrations",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_candidate_allocation_claims",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT sum(units) FROM joint_resource_allocations WHERE state='reserved'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            charged
+        );
+        if fail_version {
+            assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name='joint_candidate_claim_recoveries'",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+            db.execute_batch("DROP TRIGGER reject_reconciliation_version")
+                .unwrap();
+        } else {
+            assert_eq!(
+                db.query_row(
+                    "SELECT marker FROM joint_candidate_claim_recoveries",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "preserved"
+            );
+            db.execute_batch("DROP TABLE joint_candidate_claim_recoveries")
+                .unwrap();
+        }
+        drop(db);
+        let r = repo(&path);
+        assert_eq!(
+            serde_json::to_value(r.get_candidate_operation(a.joint).await.unwrap()).unwrap(),
+            serde_json::to_value(pending).unwrap()
+        );
+        assert_eq!(
+            scalar(&r, "SELECT count(*) FROM joint_schema_migrations"),
+            3
+        );
+        assert_eq!(
+            scalar(&r, "SELECT count(*) FROM joint_candidate_claim_recoveries"),
             0
         );
     }
