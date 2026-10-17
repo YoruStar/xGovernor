@@ -88,6 +88,17 @@ pub(super) fn recover_legacy_claim(
     old: &JointNativeOutcome,
     incoming: &JointNativeOutcome,
 ) -> Result<()> {
+    if incoming.state == NativeOperationState::NotSent {
+        let recovered: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM joint_candidate_claim_recoveries WHERE intent_id=?1 AND step=?2)",
+            params![a.intent_id, step.native.step],
+            |r| r.get(0),
+        )?;
+        require(
+            !recovered,
+            "recovered uncertain delivery cannot be inferred unsent",
+        )?;
+    }
     let legacy: bool = tx.query_row(
         "SELECT c.send_order IS NULL AND NOT EXISTS(SELECT 1 FROM joint_candidate_allocation_claims x WHERE x.intent_id=c.intent_id AND x.step=c.step) FROM joint_candidate_steps c WHERE c.intent_id=?1 AND c.step=?2",
         params![a.intent_id, step.native.step], |r| r.get(0),

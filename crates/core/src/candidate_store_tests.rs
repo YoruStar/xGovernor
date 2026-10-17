@@ -2533,3 +2533,176 @@ async fn candidate_reconciliation_upgrade_failures_preserve_the_admitted_journal
         );
     }
 }
+
+#[tokio::test]
+async fn candidate_recovered_uncertain_steps_reject_unsent_after_reopening() {
+    fn snapshot(r: &SqliteSessionRepository) -> Vec<Vec<Vec<String>>> {
+        let db = r.conn.lock().unwrap();
+        [
+            "joint_native_steps",
+            "joint_candidate_steps",
+            "joint_candidate_claim_recoveries",
+            "joint_candidate_allocation_claims",
+            "joint_resource_allocations",
+            "joint_reservations",
+            "joint_fences",
+            "joint_operations",
+            "joint_candidate_intents",
+            "joint_bindings",
+            "joint_objects",
+            "joint_public_claims",
+            "joint_refs",
+        ]
+        .into_iter()
+        .map(|table| {
+            let mut statement = db
+                .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                .unwrap();
+            let columns = statement.column_count();
+            let rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|i| {
+                            row.get::<_, rusqlite::types::Value>(i)
+                                .map(|v| format!("{v:?}"))
+                        })
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        })
+        .collect()
+    }
+    for state in [
+        NativeOperationState::Unknown,
+        NativeOperationState::Accepted,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let r = repo(&path);
+        let a = r.prepare_candidate_operation(request()).await.unwrap();
+        let native = request().native;
+        assert_eq!(
+            r.claim_joint_native_send(a.joint.clone(), native.step.clone())
+                .await
+                .unwrap(),
+            Some(native.clone())
+        );
+        drop(r);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DROP TABLE joint_candidate_allocation_claims; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DELETE FROM joint_schema_migrations WHERE version>=2;").unwrap();
+        drop(db);
+        let mut r = repo(&path);
+        let outcome = JointNativeOutcome {
+            state: state.clone(),
+            resources: vec![],
+            payload: json!({"delivery":"sent_unknown"}),
+        };
+        r.record_joint_native_result(
+            a.joint.clone(),
+            native.step.clone(),
+            native.operation_id.clone(),
+            native.digest.clone(),
+            outcome.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_claim_recoveries WHERE association_source='legacy_reservation'"),1);
+        assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_allocation_claims c JOIN joint_resource_allocations r USING(allocation_id) WHERE c.step='create' AND r.kind='root' AND r.owner_binding_id='root' AND r.object_key IS NULL AND r.units=1 AND r.state='reserved'"),1);
+        assert_eq!(scalar(&r, "SELECT count(*) FROM joint_objects"), 0);
+        let before = snapshot(&r);
+        for reopen in [false, true] {
+            if reopen {
+                drop(r);
+                r = repo(&path);
+            }
+            assert!(r
+                .record_joint_native_result(
+                    a.joint.clone(),
+                    native.step.clone(),
+                    native.operation_id.clone(),
+                    native.digest.clone(),
+                    JointNativeOutcome {
+                        state: NativeOperationState::NotSent,
+                        resources: vec![],
+                        payload: json!({"delivery":"not_sent"})
+                    }
+                )
+                .await
+                .is_err());
+            assert_eq!(snapshot(&r), before);
+            assert_eq!(
+                r.claim_joint_native_send(a.joint.clone(), native.step.clone())
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(r.begin_joint_compensation(a.joint.clone()).await.is_err());
+            assert!(r.finish_joint_compensation(a.joint.clone()).await.is_err());
+            assert_eq!(snapshot(&r), before);
+            assert_eq!(
+                scalar(
+                    &r,
+                    "SELECT sum(units) FROM joint_resource_allocations WHERE state='reserved'"
+                ),
+                12
+            );
+            assert_eq!(
+                scalar(
+                    &r,
+                    "SELECT sum(units) FROM joint_reservations WHERE state='reserved'"
+                ),
+                12
+            );
+            assert_eq!(
+                scalar(
+                    &r,
+                    "SELECT count(*) FROM joint_fences WHERE holder='opening'"
+                ),
+                1
+            );
+            assert_eq!(
+                scalar(
+                    &r,
+                    "SELECT count(*) FROM joint_public_claims WHERE intent_id='opening'"
+                ),
+                1
+            );
+            assert_eq!(scalar(&r, "SELECT count(*) FROM joint_sessions"), 0);
+            let pending = r.get_candidate_operation(a.joint.clone()).await.unwrap();
+            assert_eq!(pending.steps[0].0.native, native);
+            assert_eq!(pending.steps[0].1.as_ref(), Some(&outcome));
+        }
+        r.record_joint_native_result(
+            a.joint.clone(),
+            native.step.clone(),
+            native.operation_id.clone(),
+            native.digest.clone(),
+            JointNativeOutcome {
+                state: NativeOperationState::Completed,
+                resources: vec![object("root", "reconciled-root")],
+                payload: json!({"result":{"thinkthreadId":"reconciled-root"}}),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(scalar(&r,"SELECT count(*) FROM joint_objects WHERE kind='root' AND native_id='reconciled-root' AND absent=0"),1);
+        assert_eq!(
+            scalar(&r, "SELECT count(*) FROM joint_candidate_allocation_claims"),
+            1
+        );
+        assert_eq!(
+            scalar(&r, "SELECT count(*) FROM joint_candidate_claim_recoveries"),
+            1
+        );
+        assert_eq!(
+            scalar(
+                &r,
+                "SELECT sum(units) FROM joint_reservations WHERE state='reserved'"
+            ),
+            12
+        );
+    }
+}
