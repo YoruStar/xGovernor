@@ -1,0 +1,1357 @@
+use super::*;
+use crate::*;
+use serde_json::json;
+
+fn repo(path: &std::path::Path) -> SqliteSessionRepository {
+    SqliteSessionRepository::open(path)
+        .unwrap()
+        .with_joint_budget_policy(
+            ["session", "root", "replica", "checkpoint", "repair", "disk"]
+                .into_iter()
+                .map(|k| {
+                    (
+                        k.into(),
+                        JointResourceBudget {
+                            total: 100,
+                            recovery_reserve: 2,
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .unwrap()
+}
+
+fn binding(id: &str) -> JointBinding {
+    JointBinding {
+        owner_kind: CANDIDATE_OWNER_KIND.into(),
+        binding_id: id.into(),
+        configuration_revision: "revision".into(),
+    }
+}
+
+fn record() -> SessionRecord {
+    SessionRecord {
+        execution_backing: SessionExecutionBacking::JointV1 {
+            binding: binding("live"),
+        },
+        runtime_id: "public-session".into(),
+        conversation_id: "conversation".into(),
+        sender_id: "sender".into(),
+        status: SessionStatus::Idle,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        workspace: WorkspaceFacts {
+            workspace_id: "workspace".into(),
+            root: "/controlled/workspace".into(),
+            access: WorkspaceAccess::ReadWrite,
+            revision: None,
+            metadata: json!({}),
+        },
+        isolation: IsolationFacts {
+            boundary: IsolationBoundary::Host,
+            workspace_access: WorkspaceAccess::ReadWrite,
+            network: NetworkIsolation::Restricted,
+            metadata: json!({}),
+        },
+        capabilities: EffectiveCapabilities {
+            runtime: Default::default(),
+            sandbox: Default::default(),
+        },
+        runtime: OpaqueRuntimeState {
+            runtime_kind: "candidate-fixture".into(),
+            schema_version: 1,
+            state: json!({}),
+        },
+        llm: None,
+        lease: None,
+        lineage: None,
+        last_error: None,
+        tenant_id: None,
+        created_by: "admin".into(),
+    }
+}
+
+fn native(
+    index: u32,
+    name: &str,
+    method: &str,
+    params: serde_json::Value,
+    effect: NativeEffect,
+) -> JointNativeIntent {
+    JointNativeIntent {
+        step: name.into(),
+        operation_id: format!("00000000-0000-4000-8000-{index:012x}"),
+        digest: "a".repeat(64),
+        method: method.into(),
+        params,
+        effect,
+        compensation: false,
+    }
+}
+
+fn request() -> CandidatePrepareRequest {
+    CandidatePrepareRequest {
+        context: JointOperationContext {
+            intent_id: "opening".into(),
+            operation: "open".into(),
+            tenant_id: None,
+            owner_ref: "admin".into(),
+            principal: "admin".into(),
+            actor_role: Role::Admin,
+            quota: TenantQuota {
+                max_sessions: None,
+                max_requests_per_minute: None,
+            },
+            runtime_kind: "candidate-fixture".into(),
+            configuration_revision: "revision".into(),
+            source_runtime_id: None,
+            target_runtime_id: Some("public-session".into()),
+            checkpoint_id: None,
+        },
+        kind: CandidateOperationKind::Open,
+        binding: binding("live"),
+        root_binding: binding("root"),
+        policy: CandidatePolicy {
+            configuration_revision: "revision".into(),
+            deployment_fingerprint: "deployment".into(),
+            sdk_fingerprint: "sdk".into(),
+            session_format: "session-v1".into(),
+            asset_scope_digest: "b".repeat(64),
+            target_replicas: 2,
+            fault_limit: 3,
+            max_primary_attempts: 3,
+            max_prerequisite_repair_attempts: 3,
+        },
+        input_digest: "c".repeat(64),
+        expected_binding_generation: 1,
+        source_binding: None,
+        manifest: None,
+        allocations: [
+            ("session", 1, "live"),
+            ("root", 1, "root"),
+            ("replica", 1, "live"),
+            ("disk", 8, "live"),
+            ("checkpoint", 1, "live"),
+        ]
+        .into_iter()
+        .map(|(kind, units, owner)| CandidateAllocation {
+            allocation_id: format!("opening:{kind}"),
+            owner_binding_id: owner.into(),
+            kind: kind.into(),
+            units,
+            object: None,
+        })
+        .collect(),
+        native: native(
+            1,
+            "create",
+            "thinkthread.create",
+            json!({"agent":{"kind":"profile","name":"fixture"},"models":[],"allowSharedFs":false}),
+            NativeEffect::Create,
+        ),
+        publication_input: Some(record()),
+    }
+}
+
+async fn complete(
+    repo: &SqliteSessionRepository,
+    a: &CandidateAdmission,
+    step: &JointNativeIntent,
+    resources: Vec<JointNativeObject>,
+    payload: serde_json::Value,
+) {
+    assert_eq!(
+        repo.claim_joint_native_send(a.joint.clone(), step.step.clone())
+            .await
+            .unwrap(),
+        Some(step.clone())
+    );
+    repo.record_joint_native_result(
+        a.joint.clone(),
+        step.step.clone(),
+        step.operation_id.clone(),
+        step.digest.clone(),
+        JointNativeOutcome {
+            state: NativeOperationState::Completed,
+            resources,
+            payload,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn append_step(
+    repo: &SqliteSessionRepository,
+    a: &CandidateAdmission,
+    step: JointNativeIntent,
+    owner: &str,
+    source: Option<&str>,
+    sequence: u32,
+) {
+    repo.append_candidate_native_step(
+        a.joint.clone(),
+        CandidateNativeStep {
+            native: step,
+            attempt_id: Some(a.active_attempt_id.clone()),
+            sequence,
+            target_binding: binding(owner),
+            source_binding: source.map(binding),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn object(kind: &str, id: &str) -> JointNativeObject {
+    JointNativeObject {
+        kind: kind.into(),
+        id: id.into(),
+    }
+}
+
+async fn observe(
+    repo: &SqliteSessionRepository,
+    a: &CandidateAdmission,
+    owner: &str,
+    id: &str,
+    step: &str,
+    state: &str,
+) {
+    repo.record_candidate_observation(
+        a.joint.clone(),
+        CandidateObservation {
+            observation_id: format!("{id}:{state}"),
+            target_binding_id: owner.into(),
+            native_id: id.into(),
+            branch_id: (owner != "root").then(|| "native-branch".into()),
+            native_parent_id: (owner != "root").then(|| "native-root".into()),
+            root_runtime_generation: 1,
+            state: state.into(),
+            session_ready: state == "running",
+            needs_recovery: false,
+            original_step: step.into(),
+            result_digest: "d".repeat(64),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn bootstrap(repo: &SqliteSessionRepository) -> CandidateAdmission {
+    let r = request();
+    let a = repo.prepare_candidate_operation(r.clone()).await.unwrap();
+    complete(
+        repo,
+        &a,
+        &r.native,
+        vec![object("root", "native-root")],
+        json!({"result":{"thinkthreadId":"native-root"}}),
+    )
+    .await;
+    let start_root = native(
+        2,
+        "start-root",
+        "thinkthread.start",
+        json!({"thinkthreadId":"native-root"}),
+        NativeEffect::Mutate,
+    );
+    append_step(repo, &a, start_root.clone(), "root", None, 1).await;
+    complete(
+        repo,
+        &a,
+        &start_root,
+        vec![],
+        json!({"result":{"thinkthreadId":"native-root"}}),
+    )
+    .await;
+    observe(repo, &a, "root", "native-root", "start-root", "running").await;
+    let fork = native(
+        3,
+        "fork",
+        "thinkthread.fork",
+        json!({"sourceThinkthreadId":"native-root","parentThinkthreadId":"native-root","fs":"private"}),
+        NativeEffect::Create,
+    );
+    append_step(repo, &a, fork.clone(), "live", Some("root"), 2).await;
+    complete(repo,&a,&fork,vec![object("child","native-child"),object("branch","native-branch")],json!({"result":{"thinkthreadId":"native-child","sourceThinkthreadId":"native-root","parentThinkthreadId":"native-root","fs":"private","fsBranchId":"native-branch"}})).await;
+    let start_child = native(
+        4,
+        "start-child",
+        "thinkthread.start",
+        json!({"thinkthreadId":"native-child"}),
+        NativeEffect::Mutate,
+    );
+    append_step(repo, &a, start_child.clone(), "live", None, 3).await;
+    complete(
+        repo,
+        &a,
+        &start_child,
+        vec![],
+        json!({"result":{"thinkthreadId":"native-child"}}),
+    )
+    .await;
+    observe(repo, &a, "live", "native-child", "start-child", "running").await;
+    a
+}
+
+fn scalar(repo: &SqliteSessionRepository, sql: &str) -> u64 {
+    repo.conn
+        .lock()
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn candidate_migration_reopens_and_keeps_default_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let a = repo(&path);
+    assert!(!a.supports_joint_transactions());
+    assert_eq!(
+        scalar(&a, "SELECT count(*) FROM joint_schema_migrations"),
+        1
+    );
+    assert_eq!(scalar(&a,"SELECT count(*) FROM pragma_table_info('joint_candidate_intents') WHERE name IN ('delegated_by','delegated_fence_token')"),2);
+    a.prepare_candidate_operation(request()).await.unwrap();
+    drop(a);
+    let b = repo(&path);
+    assert_eq!(scalar(&b, "SELECT count(*) FROM joint_bindings"), 2);
+    assert!(!b.supports_joint_transactions());
+    b.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE joint_schema_migrations SET version=2", [])
+        .unwrap();
+    drop(b);
+    assert!(SqliteSessionRepository::open(&path).is_err());
+}
+
+#[tokio::test]
+async fn candidate_bootstrap_prepare_rolls_back_both_bindings_and_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    r.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_candidate_prepare BEFORE INSERT ON joint_candidate_intents BEGIN SELECT RAISE(ABORT,'injected prepare failure'); END;").unwrap();
+    assert!(r.prepare_candidate_operation(request()).await.is_err());
+    for table in [
+        "joint_bindings",
+        "joint_roots",
+        "joint_public_claims",
+        "joint_operations",
+        "joint_reservations",
+        "joint_fences",
+    ] {
+        assert_eq!(
+            scalar(&r, &format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn candidate_publication_rollback_leaves_no_public_record_or_released_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = bootstrap(&r).await;
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    r.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_candidate_publication BEFORE INSERT ON joint_refs BEGIN SELECT RAISE(ABORT,'injected publication failure'); END;").unwrap();
+    assert!(r
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .is_err());
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_sessions"), 0);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_bindings WHERE state='active'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_fences WHERE holder='opening'"
+        ),
+        3
+    );
+    r.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_candidate_publication")
+        .unwrap();
+    r.publish_joint_session(a.joint, record()).await.unwrap();
+}
+
+#[tokio::test]
+async fn candidate_bootstrap_replay_checks_complete_input_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let first = repo(&path);
+    let second = repo(&path);
+    let (a, b) = tokio::join!(
+        first.prepare_candidate_operation(request()),
+        second.prepare_candidate_operation(request())
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+    let mut changed = request();
+    changed.input_digest = "e".repeat(64);
+    assert!(second.prepare_candidate_operation(changed).await.is_err());
+    assert_eq!(
+        scalar(&first, "SELECT sum(units) FROM joint_reservations"),
+        12
+    );
+    assert_eq!(
+        scalar(&first, "SELECT count(*) FROM joint_candidate_attempts"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn candidate_publication_requires_selected_result_evidence_generation_and_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let r = repo(&path);
+    let a = bootstrap(&r).await;
+    assert!(r
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .is_err());
+    assert!(r
+        .select_candidate_attempt(a.joint.clone(), "another-attempt".into())
+        .await
+        .is_err());
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    r.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE joint_bindings SET generation=2 WHERE id='root'", [])
+        .unwrap();
+    assert!(r
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .is_err());
+    r.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE joint_bindings SET generation=1 WHERE id='root'", [])
+        .unwrap();
+    let evidence:String=r.conn.lock().unwrap().query_row("SELECT body FROM joint_native_observations WHERE observation_id='native-child:running'",[],|row|row.get(0)).unwrap();
+    r.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM joint_native_observations WHERE observation_id='native-child:running'",
+            [],
+        )
+        .unwrap();
+    assert!(r
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .is_err());
+    let observation: CandidateObservation = decode(&evidence).unwrap();
+    r.record_candidate_observation(a.joint.clone(), observation)
+        .await
+        .unwrap();
+    r.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_resource_allocations SET state='released' WHERE kind='root'",
+            [],
+        )
+        .unwrap();
+    assert!(r
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .is_err());
+    r.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_resource_allocations SET state='reserved' WHERE kind='root'",
+            [],
+        )
+        .unwrap();
+    let actual = r
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .unwrap();
+    drop(r);
+    let reopened = repo(&path);
+    assert_eq!(
+        reopened
+            .publish_joint_session(a.joint.clone(), record())
+            .await
+            .unwrap(),
+        actual
+    );
+    assert_eq!(scalar(&reopened, "SELECT count(*) FROM joint_sessions"), 1);
+    assert_eq!(scalar(&reopened, "SELECT count(*) FROM joint_refs"), 1);
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_objects WHERE binding_id='root' AND kind='root'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_objects WHERE binding_id='live' AND kind='root'"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn candidate_foreign_target_parent_and_branch_are_rejected_before_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = bootstrap(&r).await;
+    for (id, params, owner) in [
+        (11, json!({"thinkthreadId":"foreign"}), "live"),
+        (12, json!({"thinkthreadId":"native-child"}), "root"),
+    ] {
+        let step = CandidateNativeStep {
+            native: native(
+                id,
+                "foreign",
+                "thinkthread.start",
+                params,
+                NativeEffect::Mutate,
+            ),
+            attempt_id: Some(a.active_attempt_id.clone()),
+            sequence: id,
+            target_binding: binding(owner),
+            source_binding: None,
+        };
+        assert!(r
+            .append_candidate_native_step(a.joint.clone(), step)
+            .await
+            .is_err());
+    }
+    let foreign_parent = CandidateNativeStep {
+        native: native(
+            13,
+            "foreign-parent",
+            "thinkthread.fork",
+            json!({"sourceThinkthreadId":"native-root","parentThinkthreadId":"another-root","fs":"private"}),
+            NativeEffect::Create,
+        ),
+        attempt_id: Some(a.active_attempt_id.clone()),
+        sequence: 13,
+        target_binding: binding("live"),
+        source_binding: Some(binding("root")),
+    };
+    assert!(r
+        .append_candidate_native_step(a.joint.clone(), foreign_parent)
+        .await
+        .is_err());
+    let bad = CandidateObservation {
+        observation_id: "foreign-branch".into(),
+        target_binding_id: "live".into(),
+        native_id: "native-child".into(),
+        branch_id: Some("another-branch".into()),
+        native_parent_id: Some("native-root".into()),
+        root_runtime_generation: 1,
+        state: "running".into(),
+        session_ready: true,
+        needs_recovery: false,
+        original_step: "start-child".into(),
+        result_digest: "f".repeat(64),
+    };
+    assert!(r.record_candidate_observation(a.joint, bad).await.is_err());
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_native_steps"), 4);
+}
+
+#[tokio::test]
+async fn candidate_publication_to_cleanup_prepare_gap_retains_objects_and_single_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let r = repo(&path);
+    let a = bootstrap(&r).await;
+    let capture = native(
+        5,
+        "capture",
+        "checkpoint.create",
+        json!({"runtimeThinkthreadId":"native-root","thinkthreadId":"native-child"}),
+        NativeEffect::Create,
+    );
+    append_step(&r, &a, capture.clone(), "live", Some("live"), 4).await;
+    complete(
+        &r,
+        &a,
+        &capture,
+        vec![object("checkpoint", "native-proof")],
+        json!({"checkpoint":{"id":"native-proof"}}),
+    )
+    .await;
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    r.publish_joint_session(a.joint.clone(), record())
+        .await
+        .unwrap();
+    let used = scalar(
+        &r,
+        "SELECT sum(units) FROM joint_reservations WHERE state!='released'",
+    );
+    drop(r);
+    let reopened = repo(&path);
+    let plans = reopened.pending_candidate_cleanup().await.unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].state, CleanupState::Pending);
+    reopened.conn.lock().unwrap().execute("UPDATE joint_fences SET holder='another-writer' WHERE kind='source' AND id='native:native-child'",[]).unwrap();
+    assert!(reopened
+        .prepare_candidate_cleanup(plans[0].plan_id.clone())
+        .await
+        .is_err());
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_candidate_intents WHERE kind='cleanup'"
+        ),
+        0
+    );
+    reopened
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_fences SET holder=NULL WHERE holder='another-writer'",
+            [],
+        )
+        .unwrap();
+    let other = repo(&path);
+    let (one, two) = tokio::join!(
+        reopened.prepare_candidate_cleanup(plans[0].plan_id.clone()),
+        other.prepare_candidate_cleanup(plans[0].plan_id.clone())
+    );
+    let one = one.unwrap();
+    assert_eq!(one, two.unwrap());
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT sum(units) FROM joint_reservations WHERE state!='released'"
+        ),
+        used
+    );
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_candidate_intents WHERE kind='cleanup'"
+        ),
+        1
+    );
+    assert!(reopened
+        .finish_candidate_cleanup(one.joint.clone())
+        .await
+        .is_err());
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_resource_allocations WHERE state='cleanup_pending'"
+        ),
+        1
+    );
+    // Cleanup execution uses the original allocation and preserves the published result.
+    let proof_get = native(
+        6,
+        "proof-absence",
+        "checkpoint.get",
+        json!({"runtimeThinkthreadId":"native-root","checkpointId":"native-proof"}),
+        NativeEffect::ObserveAbsence,
+    );
+    reopened
+        .append_candidate_native_step(
+            one.joint.clone(),
+            CandidateNativeStep {
+                native: proof_get.clone(),
+                attempt_id: None,
+                sequence: 1,
+                target_binding: binding("live"),
+                source_binding: None,
+            },
+        )
+        .await
+        .unwrap();
+    let wrong = JointNativeOutcome {
+        state: NativeOperationState::Completed,
+        resources: vec![object("checkpoint", "another-proof")],
+        payload: json!({"absent":true}),
+    };
+    assert!(reopened
+        .record_joint_native_result(
+            one.joint.clone(),
+            proof_get.step.clone(),
+            proof_get.operation_id.clone(),
+            proof_get.digest.clone(),
+            wrong
+        )
+        .await
+        .is_err());
+    complete(
+        &reopened,
+        &one,
+        &proof_get,
+        vec![object("checkpoint", "native-proof")],
+        json!({"absent":true}),
+    )
+    .await;
+    reopened
+        .finish_candidate_cleanup(one.joint.clone())
+        .await
+        .unwrap();
+    reopened
+        .finish_candidate_cleanup(one.joint.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT sum(units) FROM joint_reservations WHERE state!='released'"
+        ),
+        used - 1
+    );
+    assert!(reopened
+        .pending_candidate_cleanup()
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_refs WHERE kind='session'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn candidate_provenance_does_not_create_live_binding_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = bootstrap(&r).await;
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    r.publish_joint_session(a.joint, record()).await.unwrap();
+    let save = save_request();
+    let token = r.prepare_candidate_operation(save).await.unwrap();
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_candidate_provenance"),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_refs WHERE binding_id='live'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_refs WHERE kind='binding'"),
+        0
+    );
+    let checkpoint = JointCheckpointRecord {
+        checkpoint_id: "public-checkpoint".into(),
+        source_runtime_id: "public-session".into(),
+        runtime_kind: "candidate-fixture".into(),
+        binding: binding("candidate"),
+        workspace: record().workspace,
+        isolation: record().isolation,
+        capabilities: record().capabilities,
+        tenant_id: None,
+        owner_ref: "admin".into(),
+        created_by: None,
+        created_at_ms: 1,
+    };
+    assert!(r
+        .publish_joint_checkpoint(token.joint, checkpoint)
+        .await
+        .is_err());
+}
+
+fn save_request() -> CandidatePrepareRequest {
+    let mut save = request();
+    save.context.intent_id = "save".into();
+    save.context.operation = "checkpoint".into();
+    save.context.target_runtime_id = None;
+    save.context.source_runtime_id = Some("public-session".into());
+    save.context.checkpoint_id = Some("public-checkpoint".into());
+    save.kind = CandidateOperationKind::Save;
+    save.binding = binding("candidate");
+    save.source_binding = Some(binding("live"));
+    save.publication_input = None;
+    save.manifest = Some(CandidateManifest {
+        candidate_binding_id: "candidate".into(),
+        public_checkpoint_id: "public-checkpoint".into(),
+        source_runtime_id: "public-session".into(),
+        source_binding_id: "live".into(),
+        source_binding_generation: 1,
+        committed_boundary: serde_json::Value::Null,
+        agent_digest: "a".repeat(64),
+        host_manifest_digest: "b".repeat(64),
+        host_rules_version: 1,
+        asset_scope_digest: save.policy.asset_scope_digest.clone(),
+    });
+    save.allocations = [("checkpoint", 4), ("replica", 2), ("disk", 8)]
+        .into_iter()
+        .map(|(kind, units)| CandidateAllocation {
+            allocation_id: format!("save:{kind}"),
+            owner_binding_id: "candidate".into(),
+            kind: kind.into(),
+            units,
+            object: None,
+        })
+        .collect();
+    save.native = native(
+        20,
+        "source-view",
+        "thinkthread.get",
+        json!({"thinkthreadId":"native-child"}),
+        NativeEffect::Mutate,
+    );
+    save
+}
+
+async fn save_observation(
+    r: &SqliteSessionRepository,
+    a: &CandidateAdmission,
+    id: &str,
+    owner: &str,
+    child: &str,
+    branch: &str,
+    step: &str,
+    state: &str,
+) {
+    r.record_candidate_observation(
+        a.joint.clone(),
+        CandidateObservation {
+            observation_id: id.into(),
+            target_binding_id: owner.into(),
+            native_id: child.into(),
+            branch_id: Some(branch.into()),
+            native_parent_id: Some("native-root".into()),
+            root_runtime_generation: 1,
+            state: state.into(),
+            session_ready: state == "running",
+            needs_recovery: false,
+            original_step: step.into(),
+            result_digest: "d".repeat(64),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn save_pair(
+    r: &SqliteSessionRepository,
+    a: &CandidateAdmission,
+    suffix: &str,
+    owner: &str,
+    child: &str,
+    branch: &str,
+    replica: Option<String>,
+    capture: &str,
+    checkpoint: &str,
+) {
+    r.record_candidate_host_report(
+        a.joint.clone(),
+        CandidateHostReport {
+            report_id: format!("host-{suffix}"),
+            attempt_id: a.active_attempt_id.clone(),
+            expected_manifest_digest: "b".repeat(64),
+            actual_manifest_digest: "b".repeat(64),
+            rules_version: 1,
+            equivalent: true,
+            required_differences: vec![],
+            hardlink_differences: vec![json!({"known_limitation":"hardlinks"})],
+            mtime_differences: vec![],
+            scope_digest: "b".repeat(64),
+            evidence_digest: "e".repeat(64),
+        },
+    )
+    .await
+    .unwrap();
+    r.record_candidate_pair_evidence(
+        a.joint.clone(),
+        CandidatePairEvidence {
+            evidence_id: format!("pair-{suffix}"),
+            attempt_id: a.active_attempt_id.clone(),
+            target_binding_id: owner.into(),
+            target_binding_generation: 1,
+            replica_id: replica.clone(),
+            replica_generation: replica.as_ref().map(|_| 1),
+            native_child_id: child.into(),
+            branch_id: branch.into(),
+            capture_step: capture.into(),
+            native_checkpoint_id: checkpoint.into(),
+            content_revision: "41".into(),
+            agent_digest: "a".repeat(64),
+            host_manifest_digest: "b".repeat(64),
+            host_report_id: format!("host-{suffix}"),
+            asset_scope_digest: "b".repeat(64),
+            ready_observation_id: format!("ready-{suffix}"),
+            stop_observation_id: replica.map(|_| format!("stop-{suffix}")),
+            root_runtime_generation: 1,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn candidate_checkpoint_publication_revalidates_all_pairs_and_commits_cleanup_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo(&dir.path().join("db"));
+    let a = paired_candidate(&r).await;
+    r.select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    let cp = JointCheckpointRecord {
+        checkpoint_id: "public-checkpoint".into(),
+        source_runtime_id: "public-session".into(),
+        runtime_kind: "candidate-fixture".into(),
+        binding: binding("candidate"),
+        workspace: record().workspace,
+        isolation: record().isolation,
+        capabilities: record().capabilities,
+        tenant_id: None,
+        owner_ref: "admin".into(),
+        created_by: None,
+        created_at_ms: 1,
+    };
+    r.invalidate_candidate_evidence(
+        a.joint.clone(),
+        "pair-replica-0".into(),
+        "injected invalidation".into(),
+    )
+    .await
+    .unwrap();
+    assert!(r
+        .publish_joint_checkpoint(a.joint.clone(), cp.clone())
+        .await
+        .is_err());
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_checkpoints"), 0);
+    r.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_pair_evidence SET validity='valid' WHERE evidence_id='pair-replica-0'",
+            [],
+        )
+        .unwrap();
+    r.publish_joint_checkpoint(a.joint, cp).await.unwrap();
+    assert_eq!(scalar(&r, "SELECT count(*) FROM joint_candidate_slots"), 2);
+    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_manifests WHERE json_extract(committed_boundary,'$.checkpointId')='source-proof' AND json_extract(committed_boundary,'$.sourceContentRevision')='41'"),1);
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_candidate_provenance"),
+        1
+    );
+    assert!(r
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_candidate_manifests SET agent_digest='changed'",
+            []
+        )
+        .is_err());
+    assert_eq!(r.pending_candidate_cleanup().await.unwrap().len(), 3);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_refs WHERE binding_id='live'"
+        ),
+        1
+    );
+}
+
+async fn paired_candidate(r: &SqliteSessionRepository) -> CandidateAdmission {
+    let initial = bootstrap(&r).await;
+    r.select_candidate_attempt(initial.joint.clone(), initial.active_attempt_id.clone())
+        .await
+        .unwrap();
+    r.publish_joint_session(initial.joint, record())
+        .await
+        .unwrap();
+    let a = r.prepare_candidate_operation(save_request()).await.unwrap();
+    let first = r
+        .get_candidate_operation(a.joint.clone())
+        .await
+        .unwrap()
+        .steps[0]
+        .0
+        .native
+        .clone();
+    complete(
+        &r,
+        &a,
+        &first,
+        vec![],
+        json!({"view":{"thinkthreadId":"native-child"}}),
+    )
+    .await;
+    save_observation(
+        &r,
+        &a,
+        "ready-source",
+        "live",
+        "native-child",
+        "native-branch",
+        "source-view",
+        "running",
+    )
+    .await;
+    let source_capture = native(
+        30,
+        "source-capture",
+        "checkpoint.create",
+        json!({"runtimeThinkthreadId":"native-root","thinkthreadId":"native-child"}),
+        NativeEffect::Create,
+    );
+    append_step(&r, &a, source_capture.clone(), "candidate", Some("live"), 1).await;
+    complete(&r,&a,&source_capture,vec![object("checkpoint","source-proof")],json!({"checkpoint":{"sourceThinkthreadId":"native-child","sessionArtifactDigest":"a".repeat(64),"sourceContentRevision":"41"}})).await;
+    save_pair(
+        &r,
+        &a,
+        "source",
+        "live",
+        "native-child",
+        "native-branch",
+        None,
+        "source-capture",
+        "source-proof",
+    )
+    .await;
+    for n in 0..2 {
+        let child = format!("replica-child-{n}");
+        let branch = format!("replica-branch-{n}");
+        let suffix = format!("replica-{n}");
+        let proof = format!("proof-{n}");
+        let fork = native(
+            40 + n * 4,
+            &format!("fork-{n}"),
+            "thinkthread.fork",
+            json!({"sourceThinkthreadId":"native-child","parentThinkthreadId":"native-root","fs":"private"}),
+            NativeEffect::Create,
+        );
+        append_step(&r, &a, fork.clone(), "candidate", Some("live"), 2 + n * 4).await;
+        complete(
+            &r,
+            &a,
+            &fork,
+            vec![object("child", &child), object("branch", &branch)],
+            json!({"result":{"thinkthreadId":child,"fsBranchId":branch}}),
+        )
+        .await;
+        let start = native(
+            41 + n * 4,
+            &format!("start-{n}"),
+            "thinkthread.start",
+            json!({"thinkthreadId":child}),
+            NativeEffect::Mutate,
+        );
+        append_step(&r, &a, start.clone(), "candidate", None, 3 + n * 4).await;
+        complete(
+            &r,
+            &a,
+            &start,
+            vec![],
+            json!({"result":{"thinkthreadId":child}}),
+        )
+        .await;
+        save_observation(
+            &r,
+            &a,
+            &format!("ready-{suffix}"),
+            "candidate",
+            &child,
+            &branch,
+            &start.step,
+            "running",
+        )
+        .await;
+        let capture = native(
+            42 + n * 4,
+            &format!("capture-{n}"),
+            "checkpoint.create",
+            json!({"runtimeThinkthreadId":"native-root","thinkthreadId":child}),
+            NativeEffect::Create,
+        );
+        append_step(&r, &a, capture.clone(), "candidate", None, 4 + n * 4).await;
+        complete(&r,&a,&capture,vec![object("checkpoint",&proof)],json!({"checkpoint":{"sourceThinkthreadId":child,"sessionArtifactDigest":"a".repeat(64),"sourceContentRevision":"41"}})).await;
+        let stop = native(
+            43 + n * 4,
+            &format!("stop-{n}"),
+            "thinkthread.stop",
+            json!({"thinkthreadIds":[child],"force":false}),
+            NativeEffect::Mutate,
+        );
+        append_step(&r, &a, stop.clone(), "candidate", None, 5 + n * 4).await;
+        complete(
+            &r,
+            &a,
+            &stop,
+            vec![],
+            json!({"result":{"targets":[{"thinkthreadId":child,"status":"stopped"}]}}),
+        )
+        .await;
+        save_observation(
+            &r,
+            &a,
+            &format!("stop-{suffix}"),
+            "candidate",
+            &child,
+            &branch,
+            &stop.step,
+            "stopped",
+        )
+        .await;
+        save_pair(
+            &r,
+            &a,
+            &suffix,
+            "candidate",
+            &child,
+            &branch,
+            Some(suffix.clone()),
+            &capture.step,
+            &proof,
+        )
+        .await;
+        r.record_candidate_replica(
+            a.joint.clone(),
+            CandidateReplica {
+                replica_id: suffix.clone(),
+                candidate_binding_id: "candidate".into(),
+                owner_binding_generation: 1,
+                root_binding_id: "root".into(),
+                native_child_id: child,
+                branch_id: branch,
+                replica_generation: 1,
+                state: ReplicaState::StoppedVerified,
+                verified_generation: Some(1),
+                verification_id: Some(format!("pair-{suffix}")),
+                active_attempt_id: None,
+                recovery_blocker_id: None,
+                row_version: 0,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    a
+}
+
+#[tokio::test]
+async fn candidate_attempt_counters_survive_restart_without_rewriting_failed_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let r = repo(&path);
+    let request = request();
+    let first = r
+        .prepare_candidate_operation(request.clone())
+        .await
+        .unwrap();
+    r.claim_joint_native_send(first.joint.clone(), request.native.step.clone())
+        .await
+        .unwrap();
+    assert!(r
+        .settle_candidate_attempt(first.joint.clone(), "timeout is not settlement".into())
+        .await
+        .is_err());
+    r.record_joint_native_result(
+        first.joint.clone(),
+        request.native.step.clone(),
+        request.native.operation_id.clone(),
+        request.native.digest.clone(),
+        JointNativeOutcome {
+            state: NativeOperationState::NotSent,
+            resources: vec![],
+            payload: json!({"delivery":"not_sent"}),
+        },
+    )
+    .await
+    .unwrap();
+    r.settle_candidate_attempt(first.joint.clone(), "known non-delivery".into())
+        .await
+        .unwrap();
+    let mut current = first;
+    for n in 2..=3 {
+        let start = CandidateAttemptStart {
+            attempt_id: format!("attempt-{n}"),
+            prerequisite_repair: false,
+            result_scope: "final".into(),
+            source_replica_id: None,
+            source_replica_generation: None,
+        };
+        current = r
+            .begin_candidate_attempt(current.joint.clone(), start.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            current,
+            r.begin_candidate_attempt(current.joint.clone(), start)
+                .await
+                .unwrap()
+        );
+        r.settle_candidate_attempt(
+            current.joint.clone(),
+            "prepared attempt cancelled before dispatch".into(),
+        )
+        .await
+        .unwrap();
+    }
+    let denied = CandidateAttemptStart {
+        attempt_id: "attempt-4".into(),
+        prerequisite_repair: false,
+        result_scope: "final".into(),
+        source_replica_id: None,
+        source_replica_generation: None,
+    };
+    assert!(r
+        .begin_candidate_attempt(current.joint.clone(), denied.clone())
+        .await
+        .is_err());
+    let repair = CandidateAttemptStart {
+        prerequisite_repair: true,
+        result_scope: "repair-1".into(),
+        ..denied.clone()
+    };
+    assert!(r
+        .begin_candidate_attempt(current.joint.clone(), repair)
+        .await
+        .is_err());
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT primary_attempts_used FROM joint_candidate_intents WHERE intent_id='opening'"
+        ),
+        3
+    );
+    assert_eq!(scalar(&r,"SELECT prerequisite_repair_attempts_used FROM joint_candidate_intents WHERE intent_id='opening'"),0);
+    drop(r);
+    let reopened = repo(&path);
+    assert!(reopened
+        .begin_candidate_attempt(current.joint, denied)
+        .await
+        .is_err());
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_candidate_attempts WHERE state='failed'"
+        ),
+        3
+    );
+    let pending = reopened.prepare_candidate_operation(request).await.unwrap();
+    assert_eq!(pending.active_attempt_id, "attempt-3");
+    assert_eq!(scalar(&reopened,"SELECT count(*) FROM joint_native_steps WHERE json_extract(outcome_json,'$.state')='not_sent'"),1);
+}
+
+#[tokio::test]
+async fn candidate_confirmed_failures_are_deduplicated_and_exhaustion_preserves_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let r = repo(&path);
+    let a = paired_candidate(&r).await;
+    r.conn
+        .lock()
+        .unwrap()
+        .execute("UPDATE joint_candidate_fault_budget SET \"limit\"=1", [])
+        .unwrap();
+    for n in 0..2 {
+        let child = format!("replica-child-{n}");
+        let branch = format!("replica-branch-{n}");
+        r.record_candidate_observation(
+            a.joint.clone(),
+            CandidateObservation {
+                observation_id: format!("damaged-{n}"),
+                target_binding_id: "candidate".into(),
+                native_id: child,
+                branch_id: Some(branch),
+                native_parent_id: Some("native-root".into()),
+                root_runtime_generation: 1,
+                state: "needs_recovery".into(),
+                session_ready: false,
+                needs_recovery: true,
+                original_step: format!("stop-{n}"),
+                result_digest: "e".repeat(64),
+            },
+        )
+        .await
+        .unwrap();
+        let pending = r.get_candidate_operation(a.joint.clone()).await.unwrap();
+        let uuid = pending
+            .steps
+            .iter()
+            .find(|(s, _)| s.native.step == format!("stop-{n}"))
+            .unwrap()
+            .0
+            .native
+            .operation_id
+            .clone();
+        let failure = CandidateFailureConfirmation {
+            failure_id: format!("failure-{n}"),
+            original_uuid: uuid,
+            replica_id: format!("replica-{n}"),
+            replica_generation: 1,
+            evidence_id: format!("damaged-{n}"),
+        };
+        assert_eq!(
+            r.confirm_candidate_failure(a.joint.clone(), failure.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            r.confirm_candidate_failure(a.joint.clone(), failure)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        scalar(&r, "SELECT count(*) FROM joint_candidate_failures"),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_candidate_failures WHERE charged=1"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_resource_allocations WHERE state='released'"
+        ),
+        0
+    );
+    drop(r);
+    let reopened = repo(&path);
+    assert_eq!(
+        scalar(&reopened, "SELECT used FROM joint_candidate_fault_budget"),
+        1
+    );
+    assert_eq!(
+        scalar(
+            &reopened,
+            "SELECT count(*) FROM joint_candidate_replicas WHERE state='needs_recovery'"
+        ),
+        2
+    );
+    assert!(reopened
+        .select_candidate_attempt(a.joint.clone(), a.active_attempt_id)
+        .await
+        .is_err());
+}

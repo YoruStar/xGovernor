@@ -132,7 +132,8 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TRIGGER IF NOT EXISTS joint_checkpoints_update_identity_guard BEFORE UPDATE OF checkpoint_id ON joint_checkpoints
           WHEN EXISTS(SELECT 1 FROM checkpoints WHERE checkpoint_id=NEW.checkpoint_id)
           BEGIN SELECT RAISE(ABORT,'public execution identity conflict'); END;
-    ")
+    ")?;
+    candidate::init(conn)
 }
 
 fn validate_request(request: &JointPrepareRequest) -> Result<()> {
@@ -387,6 +388,9 @@ impl SqliteSessionRepository {
         })?;
         let budget_policy = self.joint_budget_policy.clone();
         self.joint_transaction(move |tx| {
+            if request.binding.owner_kind == crate::CANDIDATE_OWNER_KIND {
+                return Err(conflict("candidate admission requires typed ownership"));
+            }
             let encoded=encode(&request)?;let id=&request.context.intent_id;
             if let Some((old,admission))=tx.query_row("SELECT request_json,admission_json FROM joint_operations WHERE id=?1",
                 [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
@@ -597,6 +601,9 @@ impl SqliteSessionRepository {
         admission: JointAdmission,
     ) -> std::result::Result<(), SessionDomainError> {
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return candidate::begin_compensation(tx, &admission);
+            }
             let (request,stage,_)=operation(tx,&admission)?;check_fences(tx,&request,&admission)?;
             if stage=="compensating" {return Ok(());}
             if !["prepared","accepted","unknown"].contains(&stage.as_str()) {return Err(conflict("operation cannot enter compensation"));}
@@ -617,6 +624,9 @@ impl SqliteSessionRepository {
         step: String,
     ) -> std::result::Result<Option<JointNativeIntent>, SessionDomainError> {
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return candidate::claim(tx, &admission, &step);
+            }
             let (request,stage,_)=operation(tx,&admission)?;
             check_fences(tx,&request,&admission)?;
             if !["prepared","accepted","unknown","compensating"].contains(&stage.as_str()) {return Err(conflict("joint operation no longer permits sending"));}
@@ -643,6 +653,9 @@ impl SqliteSessionRepository {
             message: e.to_string(),
         })?;
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return Err(conflict("candidate step requires typed ownership"));
+            }
             let (request, stage, _) = operation(tx, &admission)?;
             check_fences(tx, &request, &admission)?;
             if ![
@@ -701,6 +714,9 @@ impl SqliteSessionRepository {
             });
         }
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return candidate::record_result(tx, &admission, &step, &operation_id, &digest, outcome);
+            }
             let (request,stage,_)=operation(tx,&admission)?;check_fences(tx,&request,&admission)?;
             if !["prepared","accepted","unknown","releasing","compensating"].contains(&stage.as_str()) {return Err(conflict("joint result belongs to a settled operation"));}
             let (native,old):(String,Option<String>)=tx.query_row("SELECT intent_json,outcome_json FROM joint_native_steps WHERE intent_id=?1 AND step=?2",
@@ -752,6 +768,9 @@ impl SqliteSessionRepository {
         record: SessionRecord,
     ) -> std::result::Result<SessionRecord, SessionDomainError> {
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return candidate::publish_session(tx, &admission, record);
+            }
             let (request, stage, old) = operation(tx, &admission)?;
             let publication = JointPublication::Session {
                 record: record.clone(),
@@ -813,6 +832,9 @@ impl SqliteSessionRepository {
         record: JointCheckpointRecord,
     ) -> std::result::Result<JointCheckpointRecord, SessionDomainError> {
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return candidate::publish_checkpoint(tx, &admission, record);
+            }
             let (request, stage, old) = operation(tx, &admission)?;
             let publication = JointPublication::Checkpoint {
                 record: record.clone(),
@@ -869,6 +891,9 @@ impl SqliteSessionRepository {
         updated_at_ms: u64,
     ) -> std::result::Result<(), SessionDomainError> {
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return Err(conflict("candidate release requires object-scoped evidence"));
+            }
             let (request,stage,_)=operation(tx,&admission)?;
             let expected=match (reference_kind.as_str(),request.context.operation.as_str()) {
                 ("session","close") => request.context.source_runtime_id.as_deref(),
@@ -907,6 +932,9 @@ impl SqliteSessionRepository {
         admission: JointAdmission,
     ) -> std::result::Result<(), SessionDomainError> {
         self.joint_transaction(move |tx| {
+            if candidate::owns(&admission) {
+                return candidate::finish_compensation(tx, &admission);
+            }
             let (request,stage,_)=operation(tx,&admission)?;
             if stage=="compensated" {return Ok(());}
             check_fences(tx,&request,&admission)?;
@@ -1007,3 +1035,6 @@ fn publish(
 #[cfg(test)]
 #[path = "joint_store_tests.rs"]
 mod tests;
+
+#[path = "sqlite_candidate.rs"]
+mod candidate;

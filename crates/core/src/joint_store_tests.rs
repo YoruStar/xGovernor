@@ -914,6 +914,19 @@ async fn legacy_request_limits_decode_and_reconcile_without_controlling_admissio
         )
         .unwrap();
     drop(repo);
+    // Recreate the pre-candidate schema while preserving its admitted journal verbatim.
+    let old_db = rusqlite::Connection::open(&path).unwrap();
+    old_db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    for table in include_str!("candidate_schema.sql")
+        .lines()
+        .filter_map(|line| line.strip_prefix("CREATE TABLE "))
+        .filter_map(|line| line.split_whitespace().next())
+    {
+        old_db
+            .execute_batch(&format!("DROP TABLE {table}"))
+            .unwrap();
+    }
+    drop(old_db);
     // An empty policy denies new allocations, but never prevents recovery of an admitted intent.
     let repo = SqliteSessionRepository::open(&path).unwrap();
     let pending = repo

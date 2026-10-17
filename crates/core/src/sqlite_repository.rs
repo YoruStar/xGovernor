@@ -285,6 +285,108 @@ fn read_session(conn: &Connection, id: &str) -> Result<Option<SessionRecord>, St
 
 #[async_trait]
 impl SessionRepository for SqliteSessionRepository {
+    async fn begin_candidate_attempt(
+        &self,
+        admission: crate::JointAdmission,
+        start: crate::CandidateAttemptStart,
+    ) -> Result<crate::CandidateAdmission, SessionDomainError> {
+        SqliteSessionRepository::begin_candidate_attempt(self, admission, start).await
+    }
+    async fn settle_candidate_attempt(
+        &self,
+        admission: crate::JointAdmission,
+        reason: String,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::settle_candidate_attempt(self, admission, reason).await
+    }
+    async fn confirm_candidate_failure(
+        &self,
+        admission: crate::JointAdmission,
+        failure: crate::CandidateFailureConfirmation,
+    ) -> Result<u32, SessionDomainError> {
+        SqliteSessionRepository::confirm_candidate_failure(self, admission, failure).await
+    }
+    async fn finish_candidate_cleanup(
+        &self,
+        admission: crate::JointAdmission,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::finish_candidate_cleanup(self, admission).await
+    }
+
+    async fn prepare_candidate_operation(
+        &self,
+        request: crate::CandidatePrepareRequest,
+    ) -> Result<crate::CandidateAdmission, SessionDomainError> {
+        SqliteSessionRepository::prepare_candidate_operation(self, request).await
+    }
+    async fn append_candidate_native_step(
+        &self,
+        admission: crate::JointAdmission,
+        step: crate::CandidateNativeStep,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::append_candidate_native_step(self, admission, step).await
+    }
+    async fn get_candidate_operation(
+        &self,
+        admission: crate::JointAdmission,
+    ) -> Result<crate::CandidatePendingOperation, SessionDomainError> {
+        SqliteSessionRepository::get_candidate_operation(self, admission).await
+    }
+    async fn record_candidate_observation(
+        &self,
+        admission: crate::JointAdmission,
+        observation: crate::CandidateObservation,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::record_candidate_observation(self, admission, observation).await
+    }
+    async fn select_candidate_attempt(
+        &self,
+        admission: crate::JointAdmission,
+        attempt: String,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::select_candidate_attempt(self, admission, attempt).await
+    }
+    async fn record_candidate_host_report(
+        &self,
+        admission: crate::JointAdmission,
+        report: crate::CandidateHostReport,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::record_candidate_host_report(self, admission, report).await
+    }
+    async fn record_candidate_pair_evidence(
+        &self,
+        admission: crate::JointAdmission,
+        evidence: crate::CandidatePairEvidence,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::record_candidate_pair_evidence(self, admission, evidence).await
+    }
+    async fn record_candidate_replica(
+        &self,
+        admission: crate::JointAdmission,
+        replica: crate::CandidateReplica,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::record_candidate_replica(self, admission, replica).await
+    }
+    async fn invalidate_candidate_evidence(
+        &self,
+        admission: crate::JointAdmission,
+        evidence_id: String,
+        reason: String,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::invalidate_candidate_evidence(self, admission, evidence_id, reason)
+            .await
+    }
+    async fn pending_candidate_cleanup(
+        &self,
+    ) -> Result<Vec<crate::CandidateCleanupPlan>, SessionDomainError> {
+        SqliteSessionRepository::pending_candidate_cleanup(self).await
+    }
+    async fn prepare_candidate_cleanup(
+        &self,
+        plan_id: String,
+    ) -> Result<crate::CandidateAdmission, SessionDomainError> {
+        SqliteSessionRepository::prepare_candidate_cleanup(self, plan_id).await
+    }
     fn supports_joint_transactions(&self) -> bool {
         self.joint_transactions
     }

@@ -67,6 +67,47 @@ while True:
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.connect(gate); connection.sendall(b"resume\n"); connection.recv(1)
         result = {"bound": True}
+    elif scenario.startswith("candidate-") and method in ("thinkthread.fork", "thinkthread.start", "thinkthread.stop", "thinkthread.remove", "checkpoint.create", "checkpoint.remove", "checkpoint.request.get", "checkpoint.get", "operation.get"):
+        child = "fixture-private-child"
+        branch = "fixture-private-branch"
+        def checkpoint_request(kind, terminal):
+            return {"requestId":"fixture-request", "kind":kind,
+                "state":"succeeded" if terminal else "accepted", "phase":"done" if terminal else "accepted",
+                "result":({"kind":"created" if kind=="create" else "removed", "checkpointId":"fixture-checkpoint"} if terminal else None),
+                "resolvedIfContentRevision":None, "continuation":"none", "continuationMessageId":None,
+                "executionResume":"succeeded" if terminal and kind=="create" else None,
+                "executionStart":None, "targetStateAtFinish":"running" if terminal else None,
+                "error":None, "acceptedAt":"1", "finishedAt":"2" if terminal else None, "expiresAt":None}
+        def fork_result(p):
+            return {"thinkthreadId":child, "sourceThinkthreadId":p["sourceThinkthreadId"],
+                "parentThinkthreadId":p["parentThinkthreadId"], "state":"ready", "fs":"private", "fsBranchId":branch}
+        if method == "thinkthread.fork":
+            if scenario in ("candidate-drop-fork", "candidate-failed-fork"): sys.exit(0)
+            result = {"operation":handle(params), **fork_result(params)}
+        elif method == "thinkthread.start":
+            state = "Running"
+            result = {"operation":handle(params), "thinkthreadId":params["thinkthreadId"], "changed":True}
+        elif method in ("thinkthread.stop", "thinkthread.remove"):
+            result = {"operation":handle(params), "targets":[{"thinkthreadId":params["thinkthreadIds"][0],
+                "accepted":True, "changed":True, "status":"stopped" if method.endswith("stop") else "removed"}]}
+        elif method in ("checkpoint.create", "checkpoint.remove"):
+            result = {"operation":handle(params),"request":checkpoint_request("create" if method.endswith("create") else "remove",False)}
+        elif method == "checkpoint.request.get":
+            with open(trace) as source:
+                previous = [json.loads(line) for line in source if json.loads(line)["method"] in ("checkpoint.create","checkpoint.remove")][-1]
+            result = {"request":checkpoint_request("create" if previous["method"].endswith("create") else "remove",True),
+                "continuationMessage":None,"continuationRecovery":None,"recoveryBlocker":None}
+        elif method == "checkpoint.get":
+            result = {"id":"fixture-checkpoint","sourceThinkthreadId":child,"sourcePresent":True,
+                "createdAtUnixMs":"1","state":"available","sourceContentRevision":"41","sourceFsKind":"private",
+                "sessionFormat":{"id":"fixture","version":1},"boundary":"terminal","sessionArtifactDigest":"a"*64,
+                "sessionArtifactBytes":"8192","fsSnapshotId":"fixture-fs","fsLogicalBytes":"1024",
+                "createdByRequestId":"fixture-request","label":None}
+        else:
+            with open(trace) as source:
+                original = next(json.loads(line) for line in source if json.loads(line)["params"].get("operationId")==params["operationId"])
+            result = {"operation":handle(original["params"]),"method":original["method"],"state":"failed" if scenario=="candidate-failed-fork" else "succeeded",
+                "acceptedAt":"2026-01-01T00:00:00Z","result":fork_result(original["params"])}
     elif method == "thinkthread.create":
         if scenario in ("drop-create","durable-drop-create","owner-create-drop"): sys.exit(0)
         result = {"operation": handle(params), "thinkthreadId": root, "changed": True}

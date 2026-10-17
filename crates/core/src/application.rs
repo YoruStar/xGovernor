@@ -3156,6 +3156,107 @@ pub struct CheckpointListEntry {
 
 #[async_trait::async_trait]
 pub trait SessionRepository: Send + Sync {
+    async fn begin_candidate_attempt(
+        &self,
+        _admission: crate::JointAdmission,
+        _start: crate::CandidateAttemptStart,
+    ) -> Result<crate::CandidateAdmission, SessionDomainError> {
+        Err(crate::unsupported_joint("begin_candidate_attempt"))
+    }
+    async fn settle_candidate_attempt(
+        &self,
+        _admission: crate::JointAdmission,
+        _reason: String,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("settle_candidate_attempt"))
+    }
+    async fn confirm_candidate_failure(
+        &self,
+        _admission: crate::JointAdmission,
+        _failure: crate::CandidateFailureConfirmation,
+    ) -> Result<u32, SessionDomainError> {
+        Err(crate::unsupported_joint("confirm_candidate_failure"))
+    }
+    async fn finish_candidate_cleanup(
+        &self,
+        _admission: crate::JointAdmission,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("finish_candidate_cleanup"))
+    }
+
+    async fn prepare_candidate_operation(
+        &self,
+        _request: crate::CandidatePrepareRequest,
+    ) -> Result<crate::CandidateAdmission, SessionDomainError> {
+        Err(crate::unsupported_joint("prepare_candidate_operation"))
+    }
+    async fn append_candidate_native_step(
+        &self,
+        _admission: crate::JointAdmission,
+        _step: crate::CandidateNativeStep,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("append_candidate_native_step"))
+    }
+    async fn get_candidate_operation(
+        &self,
+        _admission: crate::JointAdmission,
+    ) -> Result<crate::CandidatePendingOperation, SessionDomainError> {
+        Err(crate::unsupported_joint("get_candidate_operation"))
+    }
+    async fn record_candidate_observation(
+        &self,
+        _admission: crate::JointAdmission,
+        _observation: crate::CandidateObservation,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("record_candidate_observation"))
+    }
+    async fn select_candidate_attempt(
+        &self,
+        _admission: crate::JointAdmission,
+        _attempt: String,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("select_candidate_attempt"))
+    }
+    async fn record_candidate_host_report(
+        &self,
+        _admission: crate::JointAdmission,
+        _report: crate::CandidateHostReport,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("record_candidate_host_report"))
+    }
+    async fn record_candidate_pair_evidence(
+        &self,
+        _admission: crate::JointAdmission,
+        _evidence: crate::CandidatePairEvidence,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("record_candidate_pair_evidence"))
+    }
+    async fn record_candidate_replica(
+        &self,
+        _admission: crate::JointAdmission,
+        _replica: crate::CandidateReplica,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("record_candidate_replica"))
+    }
+    async fn invalidate_candidate_evidence(
+        &self,
+        _admission: crate::JointAdmission,
+        _evidence_id: String,
+        _reason: String,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("invalidate_candidate_evidence"))
+    }
+    async fn pending_candidate_cleanup(
+        &self,
+    ) -> Result<Vec<crate::CandidateCleanupPlan>, SessionDomainError> {
+        Err(crate::unsupported_joint("pending_candidate_cleanup"))
+    }
+    async fn prepare_candidate_cleanup(
+        &self,
+        _plan_id: String,
+    ) -> Result<crate::CandidateAdmission, SessionDomainError> {
+        Err(crate::unsupported_joint("prepare_candidate_cleanup"))
+    }
     fn supports_joint_transactions(&self) -> bool {
         false
     }

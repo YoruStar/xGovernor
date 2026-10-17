@@ -116,3 +116,63 @@ Repeated terminal observations first retain the previously known resource
 identities, then compare the normalized result. The same state and payload with
 no new resource identity is idempotent, including an empty incoming resource list.
 A changed terminal state, payload or added resource identity remains a conflict.
+
+## Candidate ownership storage
+
+The internal `thinkthread_candidate_v1` route has its own versioned SQLite
+migration and typed repository methods. It does not install a lifecycle owner or
+register a server backend. The public contract and the default value of
+`supports_joint_transactions` are unchanged. Existing split and Root/direct
+records retain their original routes, request encodings and release rules.
+
+Candidate records separate the owning Root binding, live Child binding and
+immutable checkpoint manifest. A provenance row records the business source
+without adding a binding reference that prevents live release. Native lineage,
+Root holds, temporary pins, replica health, verification generations, paired
+evidence and per-object allocations have separate records. The migration also
+includes independent primary and prerequisite repair counters, persistent failure
+deduplication, recovery blockers and cleanup delegation/waiting states. Schema
+version or migration identity mismatches reject opening the database.
+
+Typed bootstrap preparation commits both new bindings, the public identity claim,
+ordinary capacity and fence token atomically. The native Root belongs to the Root
+binding; the initial private Child belongs to the live binding. Session publication
+requires their exact owned identities, completed native steps, durable Ready
+observations, matching generations and fences, an explicitly selected primary
+attempt, and unreleased allocations. It does not use the Root/direct rule that a
+public Session owns its Root. A committed result can be replayed after reopening
+without another allocation or native mutation.
+
+The fenced source pair freezes the immutable manifest with its exact native
+checkpoint, source, content revision and Agent digest. An admission template is
+not a committed boundary. Checkpoint publication additionally requires that source pair and the
+configured number of stopped, verified replicas. Invalidated evidence, an old
+verification generation, a missing Host comparison, an unselected attempt or a
+released reservation rejects publication even through the original public
+repository methods. Public rows, references, slots, allocations, publication and
+cleanup plans share one transaction. These storage checks do not establish native
+filesystem equivalence or execution isolation.
+
+Cleanup plans are recorded before a publication transaction commits. A restart
+between publication and cleanup admission can find the original objects and
+allocations. Repeated cleanup preparation uses the same intent and does not charge
+again. Proof cleanup is restricted to the exact checkpoints in that plan; it cannot
+stop or delete the live Child or its Root. Exact absence is required before the
+corresponding allocation is released. A missing observation, unknown delivery or
+dependency rejection retains ownership and capacity. Delegated cleanup and
+dependency-waiting transitions require their explicit persisted fence tokens;
+their schema records do not enable automatic recovery.
+
+The candidate Management bridge uses the pinned typed SDK for private fork,
+Root/Child start/stop/remove, checkpoint capture, lookup and deletion. It verifies
+canonical parameters and the original UUID/digest before dispatch. Checkpoint
+domain request identity and partial main results are persisted before metadata is
+queried; operation success alone is not completed paired capture. Fork recovery
+keeps known Child and branch identities, including failed operations. Native
+target ownership may cross bindings only within the authorized Root and operation;
+foreign parents, branches and cleanup targets fail before dispatch.
+
+These APIs are persistence and transport primitives. Production load, replacement
+publication, dependency-waiting orchestration, Root recovery and live lifecycle
+assembly remain unavailable. Transport fixtures exercise these boundaries without
+starting a native Runtime.

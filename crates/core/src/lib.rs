@@ -3,6 +3,7 @@
 //! Nothing in this crate is serialized by the HTTP transport directly.
 
 pub mod application;
+pub mod candidate_store;
 pub mod domain;
 pub mod joint_lifecycle;
 pub mod joint_store;
@@ -24,6 +25,7 @@ pub use application::{
     SessionEnvironmentNormalizer, SessionListPage, SessionRepository, SessionSubmission,
     TurnIdGenerator,
 };
+pub use candidate_store::*;
 pub use domain::*;
 pub use joint_lifecycle::*;
 pub use joint_store::*;
