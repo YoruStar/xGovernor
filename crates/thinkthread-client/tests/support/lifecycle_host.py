@@ -6,6 +6,10 @@ trace = os.environ["XG_TEST_TRACE"]
 root = "fixture-owned-root"
 state = "Ready"
 candidate_states = {}
+candidate_state_file = os.environ.get("XG_TEST_CANDIDATE_STATE")
+if candidate_state_file and os.path.exists(candidate_state_file):
+    with open(candidate_state_file) as source:
+        candidate_states = json.load(source)
 messages = {}
 starts = 0
 stops = 0
@@ -26,7 +30,25 @@ def handle(params):
             "operationDigest": params["operationDigest"]}
 
 def reply(req, result):
-    data = json.dumps({"protocolVersion": 2, "id": req["id"], "ok": True, "result": result}).encode()
+    fault_path = os.environ.get("XG_TEST_REPLY_OVERRIDES")
+    fault = {}
+    if fault_path and os.path.exists(fault_path):
+        with open(fault_path) as source:
+            fault = json.load(source).get(req["method"], {})
+    if any(req["params"].get(k) != v for k, v in fault.get("when", {}).items()):
+        fault = {}
+    if fault.get("drop"):
+        sys.exit(0)
+    if "error" in fault:
+        envelope = {"protocolVersion": 2, "id": req["id"], "ok": False, "error": fault["error"]}
+    else:
+        for change in fault.get("patch", []):
+            target = result
+            for key in change["path"][:-1]:
+                target = target[key]
+            target[change["path"][-1]] = change["value"]
+        envelope = {"protocolVersion": 2, "id": req["id"], "ok": True, "result": result}
+    data = json.dumps(envelope).encode()
     sys.stdout.buffer.write(struct.pack(">I", len(data)) + data)
     sys.stdout.buffer.flush()
 
@@ -86,7 +108,7 @@ while True:
             target = params["thinkthreadId"]
             result = {**view(), "thinkthreadId":target, "state":candidate_states.get(target, state)}
             if target == child:
-                result.update({"parentId":root,"fsBranchId":branch})
+                result.update({"parentId":root,"fsBranchId":branch,"contentRevision":"41"})
         elif method == "thinkthread.fork":
             if scenario in ("candidate-drop-fork", "candidate-failed-fork", "candidate-branch-only"): sys.exit(0)
             result = {"operation":handle(params), **fork_result(params)}
@@ -116,6 +138,13 @@ while True:
                 original = next(json.loads(line) for line in source if json.loads(line)["params"].get("operationId")==params["operationId"])
             result = {"operation":handle(original["params"]),"method":original["method"],"state":"failed" if scenario in ("candidate-failed-fork","candidate-failed-create","candidate-branch-only") else "succeeded",
                 "acceptedAt":"2026-01-01T00:00:00Z","result":({"thinkthreadId":root,"changed":True} if original["method"]=="thinkthread.create" else {"request":checkpoint_request("create",False)} if original["method"]=="checkpoint.create" else {"fsBranchId":branch} if scenario=="candidate-branch-only" else fork_result(original["params"]))}
+            if original["method"] == "thinkthread.start":
+                result["result"] = {"thinkthreadId":original["params"]["thinkthreadId"],"changed":True}
+            elif original["method"] in ("thinkthread.stop", "thinkthread.remove"):
+                result["result"] = {"targets":[{"thinkthreadId":original["params"]["thinkthreadIds"][0],"accepted":True,"changed":True,"status":"stopped" if original["method"].endswith("stop") else "removed"}]}
+        if candidate_state_file:
+            with open(candidate_state_file,"w") as output:
+                json.dump(candidate_states,output)
     elif method == "thinkthread.create":
         if scenario in ("drop-create","durable-drop-create","owner-create-drop","candidate-failed-create"): sys.exit(0)
         result = {"operation": handle(params), "thinkthreadId": root, "changed": True}

@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use xgovernor_core::*;
 
+#[path = "candidate_checkpoint.rs"]
+mod checkpoint;
+
 pub struct CandidateManagementOperation<'a> {
     client: &'a sdk::ThinkThreadClient,
     repository: Arc<dyn SessionRepository>,
@@ -61,6 +64,30 @@ impl<'a> CandidateManagementOperation<'a> {
     }
 
     pub async fn execute(&self, a: JointAdmission, name: &str) -> Result<JointNativeOutcome> {
+        let result = self.execute_inner(a.clone(), name).await;
+        if result.is_err() {
+            if let Ok(pending) = self.repository.get_candidate_operation(a.clone()).await {
+                if let Some((step, Some(old))) =
+                    pending.steps.iter().find(|(s, _)| s.native.step == name)
+                {
+                    if !matches!(
+                        old.state,
+                        NativeOperationState::Completed
+                            | NativeOperationState::Failed
+                            | NativeOperationState::NotSent
+                    ) {
+                        let mut held = old.clone();
+                        held.payload["recovery_blocker"] =
+                            json!("unresolved or mismatched original observation");
+                        let _ = self.persist(a, &step.native, held).await;
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn execute_inner(&self, a: JointAdmission, name: &str) -> Result<JointNativeOutcome> {
         let pending = self.repository.get_candidate_operation(a.clone()).await?;
         let (step, old) = pending
             .steps
@@ -310,6 +337,22 @@ impl<'a> CandidateManagementOperation<'a> {
             if ["thinkthread.create", "thinkthread.fork"].contains(&n.method.as_str())
                 && state != NativeOperationState::Completed
             {
+                for (field, expected) in [
+                    (
+                        "sourceThinkthreadId",
+                        n.params["sourceThinkthreadId"].as_str(),
+                    ),
+                    (
+                        "parentThinkthreadId",
+                        n.params["parentThinkthreadId"].as_str(),
+                    ),
+                ] {
+                    if result.get(field).is_some() && result[field].as_str() != expected {
+                        return Err(DurableOperationError::Identity(
+                            "partial result target changed",
+                        ));
+                    }
+                }
                 let mut resources = Vec::new();
                 for (field, kind) in [
                     (
@@ -341,13 +384,20 @@ impl<'a> CandidateManagementOperation<'a> {
                     )
                     .await;
             }
-            if state == NativeOperationState::Completed
-                || n.method == "thinkthread.fork"
+            if matches!(
+                state,
+                NativeOperationState::Completed | NativeOperationState::Failed
+            ) || n.method == "thinkthread.fork"
                 || n.method.starts_with("checkpoint.")
             {
                 let mut reply = result;
                 if let Some(map) = reply.as_object_mut() {
                     map.insert("operation".into(), encode(view.operation)?);
+                }
+                if state == NativeOperationState::Failed {
+                    reply["outerFailed"] = json!(true);
+                } else if state == NativeOperationState::NeedsRecovery {
+                    reply["outerNeedsRecovery"] = json!(true);
                 }
                 return self.save_reply(a, step, reply, false).await;
             }
@@ -385,7 +435,11 @@ impl<'a> CandidateManagementOperation<'a> {
         }
         let mut resources = vec![];
         let mut payload = json!({"result":reply});
-        let mut state = NativeOperationState::Completed;
+        let mut state = if reply["outerFailed"] == true {
+            NativeOperationState::Failed
+        } else {
+            NativeOperationState::Completed
+        };
         match n.method.as_str() {
             "thinkthread.create" => {
                 let id = reply["thinkthreadId"]
@@ -449,74 +503,7 @@ impl<'a> CandidateManagementOperation<'a> {
                 }
             }
             "checkpoint.create" | "checkpoint.remove" => {
-                let request: sdk::CheckpointRequestView = decode(reply["request"].clone())?;
-                let raw = encode(&request)?;
-                let expected_kind = if n.method == "checkpoint.create" {
-                    "create"
-                } else {
-                    "remove"
-                };
-                if raw["kind"] != expected_kind {
-                    return Err(DurableOperationError::Identity(
-                        "checkpoint request kind changed",
-                    ));
-                }
-                if let Some(sdk::CheckpointMainResult::Created { checkpoint_id }) = &request.result
-                {
-                    resources.push(JointNativeObject {
-                        kind: "checkpoint".into(),
-                        id: checkpoint_id.clone(),
-                    });
-                }
-                state = match raw["state"].as_str() {
-                    Some("accepted" | "running") => NativeOperationState::Accepted,
-                    Some("succeeded") => NativeOperationState::Completed,
-                    Some("failed") => NativeOperationState::Failed,
-                    _ => NativeOperationState::NeedsRecovery,
-                };
-                payload = json!({"request":raw});
-                // Persist request identity and partial main effects before any further observation.
-                let intermediate = JointNativeOutcome {
-                    state: if state == NativeOperationState::Completed {
-                        NativeOperationState::Accepted
-                    } else {
-                        state.clone()
-                    },
-                    resources: resources.clone(),
-                    payload: payload.clone(),
-                };
-                self.persist(a.clone(), n, intermediate).await?;
-                if state == NativeOperationState::Completed && n.method == "checkpoint.create" {
-                    let id = resources
-                        .first()
-                        .ok_or(DurableOperationError::Identity(
-                            "capture lacks checkpoint identity",
-                        ))?
-                        .id
-                        .clone();
-                    let cp = self
-                        .client
-                        .checkpoints()
-                        .get(sdk::CheckpointTargetRequest {
-                            runtime_thinkthread_id: n.params["runtimeThinkthreadId"]
-                                .as_str()
-                                .unwrap()
-                                .into(),
-                            checkpoint_id: id.clone(),
-                        })
-                        .await?;
-                    if cp.id != id
-                        || cp.source_thinkthread_id != n.params["thinkthreadId"]
-                        || cp.created_by_request_id != request.request_id
-                        || encode(cp.state)? != "available"
-                        || encode(cp.boundary)? == Value::Null
-                    {
-                        return Err(DurableOperationError::Identity(
-                            "capture metadata binding changed",
-                        ));
-                    }
-                    payload["checkpoint"] = encode(cp)?;
-                }
+                return self.save_checkpoint(a, step, reply).await;
             }
             "checkpoint.get" => {
                 let cp: sdk::CheckpointRecord = decode(reply.clone())?;
@@ -537,6 +524,102 @@ impl<'a> CandidateManagementOperation<'a> {
                     "candidate reply is unsupported",
                 ))
             }
+        }
+        self.persist(
+            a,
+            n,
+            JointNativeOutcome {
+                state,
+                resources,
+                payload,
+            },
+        )
+        .await
+    }
+
+    async fn save_checkpoint(
+        &self,
+        a: JointAdmission,
+        step: &CandidateNativeStep,
+        reply: Value,
+    ) -> Result<JointNativeOutcome> {
+        let n = &step.native;
+        let pending = self.repository.get_candidate_operation(a.clone()).await?;
+        let previous = pending
+            .steps
+            .iter()
+            .find(|(s, _)| s.native.step == n.step)
+            .and_then(|(_, o)| o.as_ref());
+        let request: sdk::CheckpointRequestView = decode(reply["request"].clone())?;
+        checkpoint::request(n, &request, previous)?;
+        let raw = encode(&request)?;
+        let mut state = match request.state {
+            sdk::CheckpointRequestState::Accepted | sdk::CheckpointRequestState::Running => {
+                NativeOperationState::Accepted
+            }
+            sdk::CheckpointRequestState::Succeeded => NativeOperationState::Completed,
+            sdk::CheckpointRequestState::Failed => NativeOperationState::Failed,
+            sdk::CheckpointRequestState::NeedsRecovery => NativeOperationState::NeedsRecovery,
+        };
+        let outer_failed = reply["outerFailed"] == true
+            || previous.is_some_and(|o| o.payload["outer_failed"] == true);
+        let outer_needs_recovery = reply["outerNeedsRecovery"] == true
+            || previous.is_some_and(|o| o.payload["outer_needs_recovery"] == true);
+        let mut payload = json!({"request":raw,"outer_failed":outer_failed,"outer_needs_recovery":outer_needs_recovery});
+        let mut resources = Vec::new();
+        if let Some(sdk::CheckpointMainResult::Created { checkpoint_id }) = &request.result {
+            // Retain the committed identity and its reserved owner before metadata IO.
+            // It is not an owned, verified checkpoint until exact metadata agrees.
+            payload["pending_checkpoint"] =
+                json!({"id":checkpoint_id,"owner_binding_id":step.target_binding.binding_id});
+            payload["recovery_blocker"] = json!("checkpoint metadata pending");
+            self.persist(
+                a.clone(),
+                n,
+                JointNativeOutcome {
+                    state: NativeOperationState::Accepted,
+                    resources: vec![],
+                    payload: payload.clone(),
+                },
+            )
+            .await?;
+            let cp = self
+                .client
+                .checkpoints()
+                .get(sdk::CheckpointTargetRequest {
+                    runtime_thinkthread_id: n.params["runtimeThinkthreadId"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                    checkpoint_id: checkpoint_id.clone(),
+                })
+                .await?;
+            let current = self
+                .client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: n.params["thinkthreadId"].as_str().unwrap().into(),
+                })
+                .await?;
+            checkpoint::metadata(n, &request, &cp, &current, &pending)?;
+            resources.push(JointNativeObject {
+                kind: "checkpoint".into(),
+                id: checkpoint_id.clone(),
+            });
+            payload["checkpoint"] = encode(cp)?;
+            payload["current_source"] = encode(current)?;
+            payload.as_object_mut().unwrap().remove("recovery_blocker");
+            if state != NativeOperationState::Completed || outer_failed || outer_needs_recovery {
+                payload["recovery_blocker"] = json!("failed capture retains committed checkpoint");
+            }
+        } else if state != NativeOperationState::Completed {
+            payload["recovery_blocker"] =
+                json!("checkpoint request has not established its final effect");
+        }
+        if outer_needs_recovery {
+            state = NativeOperationState::NeedsRecovery;
+        } else if outer_failed {
+            state = NativeOperationState::Failed;
         }
         self.persist(
             a,

@@ -350,9 +350,9 @@ async fn candidate_migration_reopens_and_keeps_default_disabled() {
     assert!(!a.supports_joint_transactions());
     assert_eq!(
         scalar(&a, "SELECT count(*) FROM joint_schema_migrations"),
-        3
+        4
     );
-    assert_eq!(scalar(&a,"SELECT count(*) FROM joint_schema_migrations WHERE checksum LIKE 'sha256:%' AND length(checksum)=71"),3);
+    assert_eq!(scalar(&a,"SELECT count(*) FROM joint_schema_migrations WHERE checksum LIKE 'sha256:%' AND length(checksum)=71"),4);
     assert_eq!(scalar(&a,"SELECT count(*) FROM pragma_table_info('joint_candidate_intents') WHERE name IN ('delegated_by','delegated_fence_token')"),2);
     a.prepare_candidate_operation(request()).await.unwrap();
     drop(a);
@@ -363,7 +363,7 @@ async fn candidate_migration_reopens_and_keeps_default_disabled() {
         .lock()
         .unwrap()
         .execute(
-            "UPDATE joint_schema_migrations SET version=4 WHERE version=3",
+            "UPDATE joint_schema_migrations SET version=5 WHERE version=4",
             [],
         )
         .unwrap();
@@ -704,6 +704,34 @@ async fn candidate_publication_to_cleanup_prepare_gap_retains_objects_and_single
         1
     );
     // Cleanup execution uses the original allocation and preserves the published result.
+    let proof_remove = native(
+        25001,
+        "proof-remove",
+        "checkpoint.remove",
+        json!({"runtimeThinkthreadId":"native-root","checkpointId":"native-proof"}),
+        NativeEffect::Remove,
+    );
+    reopened
+        .append_candidate_native_step(
+            one.joint.clone(),
+            CandidateNativeStep {
+                native: proof_remove.clone(),
+                attempt_id: None,
+                sequence: 0,
+                target_binding: binding("live"),
+                source_binding: None,
+            },
+        )
+        .await
+        .unwrap();
+    complete(
+        &reopened,
+        &one,
+        &proof_remove,
+        vec![],
+        json!({"removed":true}),
+    )
+    .await;
     let proof_get = native(
         6,
         "proof-absence",
@@ -1501,12 +1529,26 @@ async fn candidate_claims_cover_branch_only_partials_and_reject_over_capacity() 
         fork.params,
         NativeEffect::Create,
     );
-    append_step(&r, &a, next.clone(), "live", Some("root"), 21).await;
     assert!(r
-        .claim_joint_native_send(a.joint.clone(), next.step.clone())
+        .append_candidate_native_step(
+            a.joint.clone(),
+            CandidateNativeStep {
+                native: next.clone(),
+                attempt_id: Some(a.active_attempt_id.clone()),
+                sequence: 21,
+                target_binding: binding("live"),
+                source_binding: Some(binding("root"))
+            }
+        )
         .await
         .is_err());
-    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_candidate_steps WHERE step='over-capacity' AND send_order IS NOT NULL"),0);
+    assert_eq!(
+        scalar(
+            &r,
+            "SELECT count(*) FROM joint_candidate_steps WHERE step='over-capacity'"
+        ),
+        0
+    );
     assert_eq!(
         scalar(
             &r,
@@ -1514,7 +1556,6 @@ async fn candidate_claims_cover_branch_only_partials_and_reject_over_capacity() 
         ),
         0
     );
-    assert_eq!(scalar(&r,"SELECT count(*) FROM joint_native_steps WHERE step='over-capacity' AND outcome_json IS NULL"),1);
     assert_eq!(
         scalar(
             &r,
@@ -1522,20 +1563,7 @@ async fn candidate_claims_cover_branch_only_partials_and_reject_over_capacity() 
         ),
         before
     );
-    r.record_joint_native_result(
-        a.joint.clone(),
-        next.step,
-        next.operation_id,
-        next.digest,
-        JointNativeOutcome {
-            state: NativeOperationState::NotSent,
-            resources: vec![],
-            payload: json!({"delivery":"not_sent"}),
-        },
-    )
-    .await
-    .unwrap();
-    r.begin_joint_compensation(a.joint.clone()).await.unwrap();
+    assert!(r.begin_joint_compensation(a.joint.clone()).await.is_err());
     assert!(r.finish_joint_compensation(a.joint.clone()).await.is_err());
     assert_eq!(scalar(&r,"SELECT count(*) FROM joint_objects WHERE kind='branch' AND native_id='only-partial-branch' AND absent=0"),1);
     assert_eq!(
@@ -2014,7 +2042,7 @@ async fn candidate_migration_checksum_mismatch_preserves_existing_rows() {
             row.get::<_, u64>(0)
         })
         .unwrap(),
-        3
+        4
     );
 }
 
@@ -2150,7 +2178,7 @@ async fn candidate_integrity_upgrade_preserves_publication_and_rolls_back_partia
         );
         assert_eq!(
             scalar(&reopened, "SELECT count(*) FROM joint_schema_migrations"),
-            3
+            4
         );
         assert_eq!(
             scalar(
@@ -2464,7 +2492,7 @@ async fn candidate_reconciliation_upgrade_failures_preserve_the_admitted_journal
         );
         drop(r);
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DELETE FROM joint_schema_migrations WHERE version=3;").unwrap();
+        db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DELETE FROM joint_schema_migrations WHERE version>=3;").unwrap();
         if fail_version {
             db.execute_batch("CREATE TRIGGER reject_reconciliation_version BEFORE INSERT ON joint_schema_migrations WHEN NEW.version=3 BEGIN SELECT RAISE(ABORT,'reconciliation version write failed'); END;").unwrap();
         } else {
@@ -2525,7 +2553,7 @@ async fn candidate_reconciliation_upgrade_failures_preserve_the_admitted_journal
         );
         assert_eq!(
             scalar(&r, "SELECT count(*) FROM joint_schema_migrations"),
-            3
+            4
         );
         assert_eq!(
             scalar(&r, "SELECT count(*) FROM joint_candidate_claim_recoveries"),
@@ -2709,3 +2737,123 @@ async fn candidate_recovered_uncertain_steps_reject_unsent_after_reopening() {
 
 #[path = "candidate_ownership_tests.rs"]
 mod ownership_tests;
+
+#[tokio::test]
+async fn candidate_parameter_digest_migration_preserves_uncertain_steps_and_rolls_back() {
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let r = repo(&path);
+        let a = r.prepare_candidate_operation(request()).await.unwrap();
+        r.claim_joint_native_send(a.joint.clone(), "create".into())
+            .await
+            .unwrap();
+        let expected: String = r
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT request_digest FROM joint_candidate_steps",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let prior: String = r
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT outcome_json FROM joint_native_steps", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        r.conn.lock().unwrap().execute_batch("DELETE FROM joint_schema_migrations WHERE version=4; UPDATE joint_candidate_steps SET request_digest='old-operation-digest';").unwrap();
+        if fail {
+            r.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_parameter_migration BEFORE INSERT ON joint_schema_migrations WHEN NEW.version=4 BEGIN SELECT RAISE(ABORT,'parameter migration failure'); END;").unwrap();
+        }
+        drop(r);
+        if fail {
+            assert!(SqliteSessionRepository::open(&path).is_err());
+            let db = Connection::open(&path).unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT request_digest FROM joint_candidate_steps",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "old-operation-digest"
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM joint_schema_migrations", [], |r| r
+                    .get::<_, u64>(0))
+                    .unwrap(),
+                3
+            );
+            db.execute_batch("DROP TRIGGER fail_parameter_migration")
+                .unwrap();
+        }
+        let r = repo(&path);
+        assert_eq!(
+            r.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT request_digest FROM joint_candidate_steps",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            r.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT outcome_json FROM joint_native_steps", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+            prior
+        );
+        assert_eq!(
+            scalar(
+                &r,
+                "SELECT count(*) FROM joint_schema_migrations WHERE version=4"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar(
+                &r,
+                "SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'"
+            ),
+            12
+        );
+        assert_eq!(
+            r.claim_joint_native_send(a.joint.clone(), "create".into())
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(r.finish_joint_compensation(a.joint.clone()).await.is_err());
+        let pending = r.get_candidate_operation(a.joint.clone()).await.unwrap();
+        assert_eq!(
+            pending.steps[0].1.as_ref().unwrap().state,
+            NativeOperationState::Unknown
+        );
+        drop(r);
+        let r = repo(&path);
+        assert_eq!(
+            r.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT request_digest FROM joint_candidate_steps",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            expected
+        );
+    }
+}

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 mod integrity;
 #[path = "candidate_ownership.rs"]
 mod ownership;
-use crate::candidate_store::fingerprint::sha256;
+use crate::candidate_store::fingerprint::{parameter_digest, sha256};
 
 const SCHEMA: &str = include_str!("candidate_schema.sql");
 const MIGRATION_ID: &str = "candidate-ownership-v1";
@@ -53,6 +53,12 @@ fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             include_str!("candidate_reconciliation.sql"),
             include_str!("candidate_reconciliation.sql"),
         ),
+        (
+            4,
+            "candidate-parameters-v4",
+            include_str!("candidate_parameters.sql"),
+            include_str!("candidate_parameters.sql"),
+        ),
     ];
     let stored = tx
         .prepare("SELECT version,name,checksum FROM joint_schema_migrations ORDER BY version")?
@@ -75,6 +81,25 @@ fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     }
     for (version, name, content, sql) in &migrations[stored.len()..] {
         tx.execute_batch(sql)?;
+        if *version == 4 {
+            let rows = tx
+                .prepare("SELECT intent_id,step,body FROM joint_candidate_steps")?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (intent, step, body) in rows {
+                let step_body: CandidateNativeStep =
+                    serde_json::from_str(&body).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let digest = parameter_digest(&step_body.native.params)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                tx.execute("UPDATE joint_candidate_steps SET request_digest=?1 WHERE intent_id=?2 AND step=?3",params![digest,intent,step])?;
+            }
+        }
         tx.execute("INSERT INTO joint_schema_migrations VALUES(?1,?2,?3,CAST(strftime('%s','now') AS INTEGER)*1000)",params![*version as i64,name,sha256(content.as_bytes())])?;
     }
     Ok(())
@@ -512,6 +537,12 @@ fn authorize(tx: &Transaction<'_>, a: &JointAdmission, step: &CandidateNativeSte
                 let children: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE root_id=?1 AND kind!='root' AND absent=0)", [key(&t.root_binding_id)], |row|row.get(0))?;
                 require(request.kind==CandidateOperationKind::Open && step.native.compensation && !children,"Root teardown cannot replace local compensation")?;
             }
+            if step.native.method == "thinkthread.remove" {
+                let id = p["thinkthreadIds"][0].as_str().ok_or_else(||conflict("remove target missing"))?;
+                let proof: Option<String> = tx.query_row("SELECT observation_id FROM joint_native_observations WHERE intent_id=?1 AND exact_target=?2 AND observed_state='stopped' AND needs_recovery=0 AND valid=1 AND json_extract(body,'$.target_binding_id')=?3 ORDER BY get_order DESC LIMIT 1",params![a.intent_id,id,target.binding_id],|r|r.get(0)).optional()?;
+                let proof = proof.ok_or_else(||conflict("remove requires a fresh exact stopped observation"))?;
+                observation(tx,a,&proof,id,"stopped")?;
+            }
             p["thinkthreadIds"][0].as_str()
         }
         "checkpoint.create" => {
@@ -672,6 +703,14 @@ fn append(tx: &Transaction<'_>, a: &JointAdmission, step: CandidateNativeStep) -
             encode(&step)?
         ],
     )?;
+    tx.execute(
+        "UPDATE joint_candidate_steps SET request_digest=?1 WHERE intent_id=?2 AND step=?3",
+        params![
+            parameter_digest(&step.native.params)?,
+            a.intent_id,
+            step.native.step
+        ],
+    )?;
     Ok(())
 }
 
@@ -681,7 +720,16 @@ fn read_step(tx: &Transaction<'_>, a: &JointAdmission, name: &str) -> Result<Can
         params![a.intent_id, name],
         |r| r.get(0),
     )?;
-    decode(&body)
+    let step: CandidateNativeStep = decode(&body)?;
+    let (digest, original): (Option<String>, String) = tx.query_row(
+        "SELECT c.request_digest,n.intent_json FROM joint_candidate_steps c JOIN joint_native_steps n USING(intent_id,step) WHERE c.intent_id=?1 AND c.step=?2",
+        params![a.intent_id,name], |r|Ok((r.get(0)?,r.get(1)?)))?;
+    require(
+        digest == Some(parameter_digest(&step.native.params)?)
+            && decode::<JointNativeIntent>(&original)? == step.native,
+        "candidate canonical parameters or original step changed",
+    )?;
+    Ok(step)
 }
 
 pub(super) fn claim(
@@ -787,7 +835,10 @@ pub(super) fn record_result(
             old.is_none() || old.as_deref() == Some(request_id),
             "checkpoint request identity changed",
         )?;
-        tx.execute("UPDATE joint_candidate_steps SET capture_request_id=?1,request_digest=?2 WHERE intent_id=?3 AND step=?4", params![request_id,digest,a.intent_id,name])?;
+        tx.execute(
+            "UPDATE joint_candidate_steps SET capture_request_id=?1 WHERE intent_id=?2 AND step=?3",
+            params![request_id, a.intent_id, name],
+        )?;
     }
     require(
         step.native.operation_id == uuid && step.native.digest == digest,
@@ -922,6 +973,8 @@ pub(super) fn record_result(
             !unsettled,
             "absence cannot settle an unknown original effect",
         )?;
+        let removed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_steps c JOIN joint_native_steps n USING(intent_id,step) WHERE c.intent_id=?1 AND c.target_binding_id=?2 AND json_extract(n.outcome_json,'$.state')='completed' AND ((json_extract(n.intent_json,'$.method')='thinkthread.remove' AND json_extract(n.intent_json,'$.params.thinkthreadIds[0]')=?3) OR (json_extract(n.intent_json,'$.method')='checkpoint.remove' AND json_extract(n.intent_json,'$.params.checkpointId')=?3)))",params![a.intent_id,step.target_binding.binding_id,target.1],|r|r.get(0))?;
+        require(removed, "absence requires a settled exact remove")?;
         for object in &observed {
             require(
                 object_owned(
@@ -934,6 +987,27 @@ pub(super) fn record_result(
             )?;
             tx.execute("UPDATE joint_objects SET absent=1 WHERE binding_id=?1 AND generation=?2 AND kind=?3 AND native_id=?4", params![step.target_binding.binding_id,generation,object.kind,object.id])?;
         }
+    }
+    let missing_identity = step.native.effect == NativeEffect::Create
+        && outcome.state == NativeOperationState::Failed
+        && match step.native.method.as_str() {
+            "thinkthread.create" => !outcome.resources.iter().any(|o| o.kind == "root"),
+            "thinkthread.fork" => !["child", "branch"]
+                .iter()
+                .all(|k| outcome.resources.iter().any(|o| o.kind == *k)),
+            "checkpoint.create" => !outcome.resources.iter().any(|o| o.kind == "checkpoint"),
+            _ => false,
+        };
+    let blocker = format!("candidate-observation:{}:{}", a.intent_id, name);
+    if missing_identity || outcome.payload.get("recovery_blocker").is_some() {
+        tx.execute("INSERT INTO joint_recovery_blockers VALUES(?1,?2,NULL,NULL,?3,?4,?5,?6,'open',NULL) ON CONFLICT(blocker_id) DO UPDATE SET status='open',reason=excluded.reason,resolution_evidence_id=NULL",params![blocker,t.root_binding_id,a.intent_id,step.attempt_id,uuid,encode(&serde_json::json!({"missing_identity":missing_identity,"owner_binding_id":step.target_binding.binding_id,"outcome":outcome}))?])?;
+    } else if matches!(
+        outcome.state,
+        NativeOperationState::Completed
+            | NativeOperationState::Failed
+            | NativeOperationState::NotSent
+    ) {
+        tx.execute("UPDATE joint_recovery_blockers SET status='resolved',resolution_evidence_id=?1 WHERE blocker_id=?2",params![uuid,blocker])?;
     }
     tx.execute(
         "UPDATE joint_native_steps SET outcome_json=?1 WHERE intent_id=?2 AND step=?3",
@@ -1191,7 +1265,7 @@ impl SqliteSessionRepository {
             let request = read_request(tx,&admission.intent_id)?;
             let stage = tx.query_row("SELECT state FROM joint_candidate_intents WHERE intent_id=?1", [&admission.intent_id], |r| r.get(0))?;
             let rows = tx.prepare("SELECT c.body,n.outcome_json FROM joint_candidate_steps c JOIN joint_native_steps n ON n.intent_id=c.intent_id AND n.step=c.step WHERE c.intent_id=?1 ORDER BY c.sequence,c.step")?.query_map([&admission.intent_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let steps = rows.into_iter().map(|(s,o)| Ok((decode(&s)?,o.as_deref().map(decode).transpose()?))).collect::<Result<Vec<_>>>()?;
+            let steps = rows.into_iter().map(|(s,o)| { let parsed: CandidateNativeStep = decode(&s)?; Ok((read_step(tx,&admission,&parsed.native.step)?,o.as_deref().map(decode).transpose()?)) }).collect::<Result<Vec<_>>>()?;
             Ok(CandidatePendingOperation { request,admission:t,stage,steps })
         }).await
     }
@@ -1223,6 +1297,7 @@ impl SqliteSessionRepository {
         reason: String,
     ) -> std::result::Result<(), SessionDomainError> {
         self.joint_transaction(move |tx| {
+            require(!tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_recovery_blockers WHERE intent_id=?1 AND status='open' AND blocker_id LIKE 'candidate-observation:%')",[&a.intent_id],|r|r.get::<_,bool>(0))?,"candidate original effect remains blocked")?;
             let t = check(tx,&a)?;
             require(nonempty(&reason),"attempt settlement reason missing")?;
             settled_native(tx,&a.intent_id)?;
@@ -1237,6 +1312,7 @@ impl SqliteSessionRepository {
         start: CandidateAttemptStart,
     ) -> std::result::Result<CandidateAdmission, SessionDomainError> {
         self.joint_transaction(move |tx| {
+            require(!tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_recovery_blockers WHERE intent_id=?1 AND status='open' AND blocker_id LIKE 'candidate-observation:%')",[&a.intent_id],|r|r.get::<_,bool>(0))?,"candidate original effect remains blocked")?;
             let mut t = check(tx,&a)?;
             require(nonempty(&start.attempt_id) && nonempty(&start.result_scope),"attempt identity missing")?;
             if let Some(old) = tx.query_row("SELECT request_json FROM joint_candidate_attempts WHERE attempt_id=?1 AND intent_id=?2", params![start.attempt_id,a.intent_id], |row|row.get::<_,String>(0)).optional()? {
@@ -1646,6 +1722,7 @@ pub(super) fn finish_compensation(tx: &Transaction<'_>, a: &JointAdmission) -> R
         stage == "compensating",
         "candidate compensation not prepared",
     )?;
+    require(!tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_recovery_blockers WHERE intent_id=?1 AND status='open')",[&a.intent_id],|r|r.get::<_,bool>(0))?,"candidate original effect remains blocked")?;
     settled_native(tx, &a.intent_id)?;
     for (binding, generation) in &t.binding_generations {
         let created: String = tx.query_row(
@@ -1704,6 +1781,7 @@ pub(super) fn begin_compensation(tx: &Transaction<'_>, a: &JointAdmission) -> Re
         stage != "published",
         "published candidate cannot use creation compensation",
     )?;
+    require(!tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_recovery_blockers WHERE intent_id=?1 AND status='open')",[&a.intent_id],|r|r.get::<_,bool>(0))?,"candidate original effect remains blocked")?;
     settled_native(tx, &a.intent_id)?;
     let refs: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_refs r JOIN joint_bindings b ON b.id=r.binding_id WHERE b.creation_intent=?1)", [&a.intent_id], |row|row.get(0))?;
     require(!refs, "candidate compensation has public references")?;

@@ -33,6 +33,13 @@ impl Fixture {
             base_environment: BTreeMap::from([
                 ("XG_TEST_SCENARIO".into(), scenario.into()),
                 (
+                    "XG_TEST_CANDIDATE_STATE".into(),
+                    root.path()
+                        .join("candidate-state.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (
                     "XG_TEST_TRACE".into(),
                     root.path().join("trace").to_string_lossy().into_owned(),
                 ),
@@ -1316,3 +1323,6 @@ async fn candidate_failed_fork_query_rejects_foreign_partial_ownership_after_reo
         }
     }
 }
+
+#[path = "support/candidate_recovery.rs"]
+mod recovery_tests;

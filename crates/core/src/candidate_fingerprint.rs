@@ -85,3 +85,59 @@ mod tests {
         );
     }
 }
+
+pub(crate) fn parameter_digest(value: &serde_json::Value) -> serde_json::Result<String> {
+    fn write(value: &serde_json::Value, out: &mut String) -> serde_json::Result<()> {
+        match value {
+            serde_json::Value::Object(map) => {
+                out.push('{');
+                let mut keys: Vec<_> = map.keys().collect();
+                keys.sort_unstable();
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(key)?);
+                    out.push(':');
+                    write(&map[key], out)?;
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(values) => {
+                out.push('[');
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write(value, out)?;
+                }
+                out.push(']');
+            }
+            _ => out.push_str(&serde_json::to_string(value)?),
+        }
+        Ok(())
+    }
+    let mut canonical = String::new();
+    write(value, &mut canonical)?;
+    Ok(sha256(canonical.as_bytes()))
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_parameter_fingerprint_is_independent_of_key_order_and_context() {
+    let value = serde_json::json!({"b":[2,1],"a":{"z":true,"x":"é"}});
+    let permuted: serde_json::Value =
+        serde_json::from_str(r#"{"a":{"x":"é","z":true},"b":[2,1]}"#).unwrap();
+    assert_eq!(
+        parameter_digest(&value).unwrap(),
+        "sha256:69b600899e8a9f185b12feb09eb804811fd44f1696cc0b0f39eb9720f241b699"
+    );
+    assert_eq!(
+        parameter_digest(&value).unwrap(),
+        parameter_digest(&permuted).unwrap()
+    );
+    assert_ne!(
+        parameter_digest(&value).unwrap(),
+        parameter_digest(&serde_json::json!({"b":[1,2],"a":{"z":true,"x":"é"}})).unwrap()
+    );
+}
