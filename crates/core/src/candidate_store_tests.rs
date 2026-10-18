@@ -2706,3 +2706,6 @@ async fn candidate_recovered_uncertain_steps_reject_unsent_after_reopening() {
         );
     }
 }
+
+#[path = "candidate_ownership_tests.rs"]
+mod ownership_tests;

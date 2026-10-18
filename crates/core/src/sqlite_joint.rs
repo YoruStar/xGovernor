@@ -731,7 +731,7 @@ impl SqliteSessionRepository {
                 for resource in incoming {
                     if !outcome.resources.contains(&resource) {outcome.resources.push(resource);}
                 }
-                if old==outcome {return Ok(());}
+                if old==outcome {return Ok(true);}
                 if matches!(old.state,NativeOperationState::Completed|NativeOperationState::Failed|NativeOperationState::NotSent) {return Err(conflict("joint terminal result changed"));}
             }
             if outcome.state==NativeOperationState::Completed && native.effect==NativeEffect::Create && outcome.resources.is_empty() {
@@ -758,8 +758,17 @@ impl SqliteSessionRepository {
             let unsettled:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND (outcome_json IS NULL OR json_extract(outcome_json,'$.state') IN ('unknown','needs_recovery','failed')))",
                 [&admission.intent_id],|r|r.get(0))?;
             let next=if unsettled {"unknown"}else{"accepted"};
-            tx.execute("UPDATE joint_operations SET stage=CASE WHEN stage='compensating' THEN stage ELSE ?1 END WHERE id=?2",params![next,admission.intent_id])?;Ok(())
-        }).await
+            tx.execute("UPDATE joint_operations SET stage=CASE WHEN stage='compensating' THEN stage ELSE ?1 END WHERE id=?2",params![next,admission.intent_id])?;Ok(true)
+        // Quarantine evidence and restored charges must commit before returning the conflict.
+        }).await.and_then(|recorded| {
+            if recorded {
+                Ok(())
+            } else {
+                Err(SessionDomainError::Conflict {
+                    message: "NativeIdentityConflict: result quarantined".into(),
+                })
+            }
+        })
     }
 
     pub async fn publish_joint_session(

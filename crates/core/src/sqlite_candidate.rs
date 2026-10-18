@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 #[path = "candidate_integrity.rs"]
 mod integrity;
+#[path = "candidate_ownership.rs"]
+mod ownership;
 use crate::candidate_store::fingerprint::sha256;
 
 const SCHEMA: &str = include_str!("candidate_schema.sql");
@@ -115,6 +117,11 @@ fn token(tx: &Transaction<'_>, a: &JointAdmission) -> Result<CandidateAdmission>
 }
 
 fn check(tx: &Transaction<'_>, a: &JointAdmission) -> Result<CandidateAdmission> {
+    ownership::unblocked(tx, a)?;
+    check_fenced(tx, a)
+}
+
+fn check_fenced(tx: &Transaction<'_>, a: &JointAdmission) -> Result<CandidateAdmission> {
     let t = token(tx, a)?;
     let (stage, delegated): (String, Option<String>) = tx.query_row(
         "SELECT state,delegated_by FROM joint_candidate_intents WHERE intent_id=?1",
@@ -758,9 +765,12 @@ pub(super) fn record_result(
     uuid: &str,
     digest: &str,
     mut outcome: JointNativeOutcome,
-) -> Result<()> {
-    let t = check(tx, a)?;
+) -> Result<bool> {
+    let t = check_fenced(tx, a)?;
     let step = read_step(tx, a, name)?;
+    if step.native.effect != NativeEffect::Create {
+        ownership::unblocked(tx, a)?;
+    }
     if let Some(request_id) = outcome
         .payload
         .get("request")
@@ -789,11 +799,12 @@ pub(super) fn record_result(
         |r| r.get(0),
     )?;
     let observed = outcome.resources.clone();
-    if let Some(old) = old {
-        let previous: JointNativeOutcome = decode(&old)?;
-        if step.native.effect == NativeEffect::Create {
-            integrity::recover_legacy_claim(tx, a, &step, &previous, &outcome)?;
-        }
+    let previous = old
+        .as_deref()
+        .map(decode::<JointNativeOutcome>)
+        .transpose()?;
+    let mut replay = false;
+    if let Some(previous) = previous.as_ref() {
         let old = previous;
         let incoming = std::mem::replace(&mut outcome.resources, old.resources.clone());
         for resource in &incoming {
@@ -801,16 +812,15 @@ pub(super) fn record_result(
                 outcome.resources.push(resource.clone());
             }
         }
-        if old == outcome {
-            return Ok(());
-        }
+        replay = *old == outcome;
         require(
-            !matches!(
-                old.state,
-                NativeOperationState::Completed
-                    | NativeOperationState::Failed
-                    | NativeOperationState::NotSent
-            ),
+            replay
+                || !matches!(
+                    old.state,
+                    NativeOperationState::Completed
+                        | NativeOperationState::Failed
+                        | NativeOperationState::NotSent
+                ),
             "candidate terminal result changed",
         )?;
     }
@@ -832,6 +842,15 @@ pub(super) fn record_result(
             outcome.state != NativeOperationState::Completed || !outcome.resources.is_empty(),
             "completed create lacks identity",
         )?;
+        if !ownership::admit_result(tx, a, &step, &outcome)? {
+            return Ok(false);
+        }
+        if let Some(previous) = previous.as_ref() {
+            integrity::recover_legacy_claim(tx, a, &step, previous, &outcome)?;
+        }
+        if replay {
+            return Ok(true);
+        }
         integrity::attach_claimed_resources(tx, a, &step, &outcome)?;
         for resource in &observed {
             require(
@@ -845,7 +864,7 @@ pub(super) fn record_result(
             )?;
             tx.execute("INSERT INTO joint_objects VALUES(?1,?2,?3,?4,?5,0) ON CONFLICT(binding_id,generation,kind,native_id) DO UPDATE SET absent=0", params![step.target_binding.binding_id,generation,root_key,resource.kind,resource.id])?;
             tx.execute(
-                "INSERT OR IGNORE INTO joint_native_lineage VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,?8)",
+                "INSERT INTO joint_native_lineage VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,?8) ON CONFLICT(root_id,kind,native_id) DO NOTHING",
                 params![
                     root_key,
                     resource.kind,
@@ -869,6 +888,9 @@ pub(super) fn record_result(
                 )?;
             }
         }
+    }
+    if replay {
+        return Ok(true);
     }
     if step.native.effect == NativeEffect::ObserveAbsence
         && outcome.state == NativeOperationState::Completed
@@ -930,7 +952,7 @@ pub(super) fn record_result(
         "UPDATE joint_operations SET stage=?1 WHERE id=?2",
         params![if unsettled { "unknown" } else { "accepted" }, a.intent_id],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 impl SqliteSessionRepository {
@@ -1481,6 +1503,7 @@ pub(super) fn publish_session(
     a: &JointAdmission,
     record: SessionRecord,
 ) -> Result<SessionRecord> {
+    ownership::unblocked(tx, a)?;
     let (_, stage, old) = operation(tx, a)?;
     let publication = JointPublication::Session {
         record: record.clone(),
@@ -1565,6 +1588,7 @@ pub(super) fn publish_checkpoint(
     a: &JointAdmission,
     record: crate::JointCheckpointRecord,
 ) -> Result<crate::JointCheckpointRecord> {
+    ownership::unblocked(tx, a)?;
     let (_, stage, old) = operation(tx, a)?;
     let publication = JointPublication::Checkpoint {
         record: record.clone(),

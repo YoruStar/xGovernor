@@ -1226,3 +1226,93 @@ async fn candidate_legacy_pending_creations_resume_queries_and_keep_partial_capa
         second.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn candidate_failed_fork_query_rejects_foreign_partial_ownership_after_reopen() {
+    for kind in ["child", "branch"] {
+        let f = Fixture::new("candidate-failed-fork");
+        let first = f.config.connect().await.unwrap();
+        let a = opening(&f, &first).await;
+        let id = if kind == "child" {
+            "fixture-private-child"
+        } else {
+            "fixture-private-branch"
+        };
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        db.execute("INSERT INTO joint_bindings SELECT 'foreign-owner',owner_kind,revision,runtime_kind,tenant_key,'root-binding:foreign-root',1,'active',creation_intent,NULL FROM joint_bindings WHERE id='live'",[]).unwrap();
+        db.execute("INSERT INTO joint_objects VALUES('foreign-owner',1,'root-binding:foreign-root',?1,?2,0)",rusqlite::params![kind,id]).unwrap();
+        db.execute("INSERT INTO joint_native_lineage VALUES('root-binding:foreign-root',?1,?2,'foreign-owner',1,'foreign-root',NULL,NULL,NULL)",rusqlite::params![kind,id]).unwrap();
+        let scalar = |sql: &str| db.query_row(sql, [], |row| row.get::<_, u64>(0)).unwrap();
+        let charged =
+            scalar("SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'");
+        let bridge = CandidateManagementOperation::new(&first, f.repo.clone());
+        assert!(bridge.execute(a.joint.clone(), "fork").await.is_err());
+        let _ = first.close().await;
+        for _ in 0..2 {
+            let second = f.config.connect().await.unwrap();
+            let repo = Arc::new(SqliteSessionRepository::open(&f.root.path().join("db")).unwrap());
+            let error = CandidateManagementOperation::new(&second, repo.clone())
+                .execute(a.joint.clone(), "fork")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:?}").contains("NativeIdentityConflict"),
+                "{error:?}"
+            );
+            let pending = repo.get_candidate_operation(a.joint.clone()).await.unwrap();
+            let (step, outcome) = pending
+                .steps
+                .iter()
+                .find(|(s, _)| s.native.step == "fork")
+                .unwrap();
+            assert_eq!(
+                outcome.as_ref().unwrap().state,
+                NativeOperationState::Unknown
+            );
+            assert!(outcome.as_ref().unwrap().resources.is_empty());
+            assert_eq!(
+                scalar("SELECT count(*) FROM joint_objects WHERE binding_id='live'"),
+                0
+            );
+            assert_eq!(
+                scalar("SELECT count(*) FROM joint_native_lineage WHERE owner_binding_id='live'"),
+                0
+            );
+            assert_eq!(scalar("SELECT count(*) FROM joint_resource_allocations WHERE owner_binding_id='live' AND kind='replica' AND object_key IS NOT NULL"),0);
+            assert_eq!(scalar("SELECT count(*) FROM joint_objects WHERE binding_id='foreign-owner' AND absent=0"),1);
+            assert_eq!(
+                scalar("SELECT sum(units) FROM joint_resource_allocations WHERE state!='released'"),
+                charged
+            );
+            assert_eq!(
+                scalar("SELECT count(*) FROM joint_fences WHERE holder='open' AND kind='root'"),
+                1
+            );
+            assert!(scalar("SELECT count(*) FROM joint_recovery_blockers WHERE status='open'") > 0);
+            assert!(repo
+                .begin_joint_compensation(a.joint.clone())
+                .await
+                .is_err());
+            assert!(repo
+                .finish_joint_compensation(a.joint.clone())
+                .await
+                .is_err());
+            assert!(repo
+                .claim_joint_native_send(a.joint.clone(), "fork".into())
+                .await
+                .is_err());
+            let trace = f.trace();
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|r| r["method"] == "thinkthread.fork")
+                    .count(),
+                1
+            );
+            assert!(trace.iter().any(|r| r["method"] == "operation.get"
+                && r["params"]["operationId"] == step.native.operation_id));
+            assert!(!trace.iter().any(|r| r["method"] == "thinkthread.remove"));
+            second.close().await.unwrap();
+        }
+    }
+}
