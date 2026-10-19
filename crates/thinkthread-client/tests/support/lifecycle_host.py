@@ -13,8 +13,8 @@ if candidate_state_file and os.path.exists(candidate_state_file):
 messages = {}
 starts = 0
 stops = 0
-state_file = os.environ.get("XG_TEST_STATE")
-if scenario.startswith("owner") and state_file and os.path.exists(state_file):
+state_file = os.environ.get("XG_TEST_STATE") or os.environ.get("XG_TEST_CANDIDATE_MESSAGES")
+if state_file and os.path.exists(state_file):
     with open(state_file) as source:
         stored = json.load(source)
         state = stored["state"]
@@ -35,6 +35,8 @@ def reply(req, result):
     if fault_path and os.path.exists(fault_path):
         with open(fault_path) as source:
             fault = json.load(source).get(req["method"], {})
+    if fault.get("after_message") and not messages:
+        fault = {}
     if any(req["params"].get(k) != v for k, v in fault.get("when", {}).items()):
         fault = {}
     if fault.get("drop"):
@@ -107,6 +109,7 @@ while True:
         if method == "thinkthread.get":
             target = params["thinkthreadId"]
             result = {**view(), "thinkthreadId":target, "state":candidate_states.get(target, state)}
+            if result["state"].lower() == "stopped": result["sessionState"] = "Stopped"
             if target == child:
                 result.update({"parentId":root,"fsBranchId":branch,"contentRevision":"41"})
         elif method == "thinkthread.fork":
@@ -182,7 +185,7 @@ while True:
     elif method == "message.send":
         mid = "message-1" if scenario == "duplicate-message" else "message-" + str(len(messages) + 1)
         marker = params["text"].split("exactly ", 1)[1].split(".", 1)[0] if "exactly " in params["text"] else "complete reply"
-        msg = {"messageId": mid, "recipientThinkthreadId": root,
+        msg = {"messageId": mid, "recipientThinkthreadId": params["recipientThinkthreadId"],
                "text": params["text"], "truncated": False, "state": "queued",
                "replyTruncated": False, "createdAtUnixMs": "1"}
         messages[mid] = (msg, marker)
@@ -222,7 +225,7 @@ while True:
         result = {"reached": reached, "thinkthreads": [] if state == "Absent" else [view()]}
         if scenario == "not-absent" and params["target"] == "absent": result = {"reached": False, "thinkthreads": [view()]}
     else: sys.exit(2)
-    if scenario.startswith("owner") and state_file and (scenario != "owner-concurrent" or method in ("thinkthread.create", "thinkthread.start", "thinkthread.stop", "thinkthread.remove")):
+    if state_file and (scenario != "owner-concurrent" or method in ("thinkthread.create", "thinkthread.start", "thinkthread.stop", "thinkthread.remove")):
         target = state_file + "." + str(os.getpid()) if scenario == "owner-concurrent" else state_file
         with open(target,"w") as sink: json.dump({"state":state,"messages":messages},sink)
         if scenario == "owner-concurrent": os.replace(target, state_file)

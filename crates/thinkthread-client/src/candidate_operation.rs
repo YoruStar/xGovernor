@@ -65,24 +65,34 @@ impl<'a> CandidateManagementOperation<'a> {
 
     pub async fn execute(&self, a: JointAdmission, name: &str) -> Result<JointNativeOutcome> {
         let result = self.execute_inner(a.clone(), name).await;
-        if result.is_err() {
-            if let Ok(pending) = self.repository.get_candidate_operation(a.clone()).await {
-                if let Some((step, Some(old))) =
-                    pending.steps.iter().find(|(s, _)| s.native.step == name)
-                {
-                    if !matches!(
-                        old.state,
-                        NativeOperationState::Completed
-                            | NativeOperationState::Failed
-                            | NativeOperationState::NotSent
-                    ) {
-                        let mut held = old.clone();
-                        held.payload["recovery_blocker"] =
-                            json!("unresolved or mismatched original observation");
-                        let _ = self.persist(a, &step.native, held).await;
+        if let Err(original) = result {
+            let pending = self.repository.get_candidate_operation(a.clone()).await?;
+            if let Some((step, Some(old))) =
+                pending.steps.iter().find(|(s, _)| s.native.step == name)
+            {
+                if !matches!(
+                    old.state,
+                    NativeOperationState::Completed
+                        | NativeOperationState::Failed
+                        | NativeOperationState::NotSent
+                ) {
+                    let mut held = old.clone();
+                    held.payload["recovery_blocker"] =
+                        json!("unresolved or mismatched original observation");
+                    if let Err(persistence) = self.persist(a, &step.native, held).await {
+                        return Err(DurableOperationError::RecoveryPersistence {
+                            original: Box::new(original),
+                            persistence: match persistence {
+                                DurableOperationError::Repository(error) => error,
+                                _ => SessionDomainError::Unavailable {
+                                    message: persistence.to_string(),
+                                },
+                            },
+                        });
                     }
                 }
             }
+            return Err(original);
         }
         result
     }

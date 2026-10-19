@@ -59,6 +59,12 @@ fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             include_str!("candidate_parameters.sql"),
             include_str!("candidate_parameters.sql"),
         ),
+        (
+            5,
+            "candidate-turn-targets-v5",
+            include_str!("candidate_turns.sql"),
+            include_str!("candidate_turns.sql"),
+        ),
     ];
     let stored = tx
         .prepare("SELECT version,name,checksum FROM joint_schema_migrations ORDER BY version")?
@@ -746,6 +752,21 @@ pub(super) fn claim(
     )?;
     if old.is_some() {
         return Ok(None);
+    }
+    let request = read_request(tx, &a.intent_id)?;
+    if step.native.effect == NativeEffect::Create {
+        let bounds = request
+            .policy
+            .resource_size_bounds
+            .as_ref()
+            .ok_or_else(|| conflict("unbounded legacy candidate cannot claim a new mutation"))?;
+        bounds
+            .disk_units(
+                &request.kind,
+                &request.policy.deployment_fingerprint,
+                request.policy.target_replicas,
+            )
+            .map_err(|e| conflict(&e.to_string()))?;
     }
     authorize(tx, a, &step)?;
     integrity::claim_allocation(tx, a, &step)?;
@@ -1871,6 +1892,10 @@ impl SqliteSessionRepository {
                 let body: String = tx.query_row("SELECT body FROM joint_candidate_fence_tokens WHERE intent_id=?1", [&c.intent_id], |row| row.get(0))?;
                 return decode(&body);
             }
+            let bounds=r.policy.resource_size_bounds.as_ref().ok_or_else(||conflict("trusted capacity bounds required before candidate admission"))?;
+            let required= u64::from(bounds.disk_units(&r.kind,&r.policy.deployment_fingerprint,r.policy.target_replicas).map_err(|e|conflict(&e.to_string()))?);
+            let reserved:u64=r.allocations.iter().filter(|a|a.kind=="disk").map(|a|u64::from(a.units)).sum();
+            require(reserved>=required,"calibrated peak disk reservation missing")?;
             let root = key(&r.root_binding.binding_id);
             let tenant = tenant_key(c.tenant_id.as_deref());
             let policy_json = encode(&r.policy)?;
@@ -1904,6 +1929,8 @@ impl SqliteSessionRepository {
                     generations.insert(source.binding_id.clone(),source_g);
                     let owned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_refs WHERE kind='session' AND public_id=?1 AND binding_id=?2)", params![c.source_runtime_id,source.binding_id], |row| row.get(0))?;
                     require(owned, "candidate source does not own Session")?;
+                    let idle:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_sessions WHERE runtime_id=?1 AND binding_id=?2 AND status IN ('idle','failed'))",params![c.source_runtime_id,source.binding_id],|row|row.get(0))?;
+                    require(idle,"candidate source has an active or unsettled turn")?;
                     let m = r.manifest.as_ref().ok_or_else(|| conflict("candidate manifest missing"))?;
                     require(m.candidate_binding_id == r.binding.binding_id && Some(&m.public_checkpoint_id) == c.checkpoint_id.as_ref() && Some(&m.source_runtime_id) == c.source_runtime_id.as_ref() && m.source_binding_id == source.binding_id && m.source_binding_generation == source_g && m.asset_scope_digest == r.policy.asset_scope_digest, "candidate manifest provenance mismatch")?;
                     insert_binding(tx,&r.binding,c,&root,"candidate",&r.root_binding.binding_id)?;
@@ -1945,5 +1972,226 @@ impl SqliteSessionRepository {
             append(tx,&t.joint,CandidateNativeStep { native:r.native,attempt_id:Some(attempt),sequence:0,target_binding:first_target,source_binding:r.source_binding })?;
             token(tx,&t.joint)
         }).await
+    }
+}
+
+/// Candidate turns use the existing turn journal, without a publication attempt.
+pub(super) fn lifecycle_operation(tx: &Transaction<'_>, a: &JointAdmission) -> Result<bool> {
+    let (request, _, _) = operation(tx, a)?;
+    Ok(request.context.operation != "turn")
+}
+fn turn_target(
+    tx: &Transaction<'_>,
+    r: &JointPrepareRequest,
+) -> Result<(String, String, String, u64, u64)> {
+    require(
+        r.context.operation == "turn"
+            && r.turn.is_some()
+            && r.exclusive_root
+            && r.native.len() == 1
+            && r.native[0].method == "message.send"
+            && r.native[0].effect == NativeEffect::Mutate
+            && !r.native[0].compensation,
+        "candidate admission requires typed ownership or an exact live turn",
+    )?;
+    let params = r.native[0]
+        .params
+        .as_object()
+        .ok_or_else(|| conflict("Message parameters must be an object"))?;
+    require(
+        params.len() == 2
+            && params
+                .get("recipientThinkthreadId")
+                .is_some_and(|v| v.is_string())
+            && params.get("text").is_some_and(|v| v.is_string())
+            && r.turn
+                .as_ref()
+                .is_some_and(|t| t.input_digest == r.native[0].digest),
+        "Message request fields or input digest changed",
+    )?;
+    let role:Option<(String,String,String,u64)> = tx.query_row("SELECT b.root_id,b.owner_kind,roles.root_binding_id,b.generation FROM joint_bindings b JOIN joint_binding_roles roles ON roles.binding_id=b.id WHERE b.id=?1 AND b.state='active' AND roles.role='live' AND b.revision=?2 AND b.tenant_key=?3 AND b.runtime_kind=?4",params![r.binding.binding_id,r.context.configuration_revision,tenant_key(r.context.tenant_id.as_deref()),r.context.runtime_kind],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
+    let (root, owner, root_binding, generation) =
+        role.ok_or_else(|| conflict("Message requires an active live binding"))?;
+    require(
+        root == r.root_id && owner == CANDIDATE_OWNER_KIND,
+        "Message Root or owner mismatch",
+    )?;
+    let (native_root,root_generation):(String,u64)=tx.query_row("SELECT native_root_id,runtime_generation FROM joint_root_state WHERE root_binding_id=?1 AND lifecycle_state='running' AND recovery_blocker_id IS NULL",[&root_binding],|row|Ok((row.get(0)?,row.get(1)?)))?;
+    let targets=tx.prepare("SELECT native_id FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND kind='child' AND absent=0")?.query_map(params![r.binding.binding_id,generation],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    require(
+        targets.len() == 1,
+        "Message live binding does not own exactly one Child",
+    )?;
+    let child = targets[0].clone();
+    let branch:String=tx.query_row("SELECT o.native_id FROM joint_objects o JOIN joint_native_lineage l ON l.owner_binding_id=o.binding_id AND l.kind='child' AND l.native_id=?1 WHERE o.binding_id=?2 AND o.generation=?3 AND o.kind='branch' AND o.absent=0 AND l.native_parent_id=?4",params![child,r.binding.binding_id,generation,native_root],|row|row.get(0))?;
+    require(
+        r.native[0].params["recipientThinkthreadId"] == child,
+        "Message recipient is not the exact live Child",
+    )?;
+    let blocked:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_recovery_blockers WHERE root_binding_id=?1 AND status='open' AND blocker_id!=?2)",params![root_binding,format!("candidate-message:{}",r.context.intent_id)],|row|row.get(0))?;
+    require(!blocked, "Message Root recovery blocked")?;
+    Ok((root_binding, child, branch, root_generation, generation))
+}
+pub(super) fn validate_turn_request(tx: &Transaction<'_>, r: &JointPrepareRequest) -> Result<()> {
+    turn_target(tx, r).map(|_| ())
+}
+pub(super) fn register_turn_target(
+    tx: &Transaction<'_>,
+    r: &JointPrepareRequest,
+    a: &JointAdmission,
+) -> Result<()> {
+    let (root, child, branch, root_generation, generation) = turn_target(tx, r)?;
+    let epoch = take_fence(
+        tx,
+        "source",
+        &format!("native:{child}"),
+        &r.root_id,
+        &tenant_key(r.context.tenant_id.as_deref()),
+        &a.intent_id,
+    )?;
+    tx.execute(
+        "INSERT INTO joint_candidate_turn_targets VALUES(?1,?2,?3,?4,?5,?6,?7,NULL)",
+        params![
+            a.intent_id,
+            root,
+            child,
+            branch,
+            root_generation,
+            generation,
+            epoch
+        ],
+    )?;
+    // A pending Message invalidates old Ready/capture observations before dispatch.
+    tx.execute(
+        "UPDATE joint_native_observations SET valid=0 WHERE exact_target=?1 AND valid=1",
+        [&child],
+    )?;
+    tx.execute("UPDATE joint_pair_evidence SET validity='invalid',invalid_reason='live Message admitted' WHERE native_child_id=?1 AND validity='valid'",[&child])?;
+    Ok(())
+}
+pub(super) fn check_turn_target(
+    tx: &Transaction<'_>,
+    r: &JointPrepareRequest,
+    a: &JointAdmission,
+) -> Result<()> {
+    let target = turn_target(tx, r)?;
+    let steps = tx
+        .prepare(
+            "SELECT intent_json,operation_id,digest FROM joint_native_steps WHERE intent_id=?1",
+        )?
+        .query_map([&a.intent_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    require(
+        steps.len() == 1,
+        "Message must retain exactly one native step",
+    )?;
+    let stored_native: JointNativeIntent = serde_json::from_str(&steps[0].0)?;
+    require(
+        stored_native == r.native[0]
+            && steps[0].1 == stored_native.operation_id
+            && steps[0].2 == stored_native.digest,
+        "Message stored step differs from the original request",
+    )?;
+    let stored:(String,String,String,u64,u64,u64)=tx.query_row("SELECT root_binding_id,native_child_id,branch_id,root_runtime_generation,binding_generation,native_source_epoch FROM joint_candidate_turn_targets WHERE intent_id=?1",[&a.intent_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))?;
+    require(
+        target == (stored.0, stored.1.clone(), stored.2, stored.3, stored.4),
+        "Message target generation changed",
+    )?;
+    let good:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_fences WHERE kind='source' AND id=?1 AND root_id=?2 AND epoch=?3 AND holder=?4)",params![format!("native:{}",stored.1),r.root_id,stored.5,a.intent_id],|row|row.get(0))?;
+    require(good, "Message exact Child fence changed")
+}
+
+impl SqliteSessionRepository {
+    pub async fn record_candidate_turn_observation(
+        &self,
+        a: JointAdmission,
+        message: serde_json::Value,
+        view: serde_json::Value,
+    ) -> std::result::Result<bool, SessionDomainError> {
+        self.joint_transaction(move |tx| {
+            let (r,stage,_)=operation(tx,&a)?;check_fences(tx,&r,&a)?;check_turn_target(tx,&r,&a)?;
+            require(stage!="settled","turn already settled")?;
+            let (_,child,branch,_,_)=turn_target(tx,&r)?;
+            let root:String=tx.query_row("SELECT native_root_id FROM joint_root_state WHERE root_binding_id=(SELECT root_binding_id FROM joint_candidate_turn_targets WHERE intent_id=?1)",[&a.intent_id],|row|row.get(0))?;
+            let outcome:String=tx.query_row("SELECT outcome_json FROM joint_native_steps WHERE intent_id=?1 AND step=?2",params![a.intent_id,r.native[0].step],|row|row.get(0))?;
+            let outcome:JointNativeOutcome=decode(&outcome)?;
+            require(outcome.resources.iter().any(|o|o.kind=="message" && Some(o.id.as_str())==message["messageId"].as_str()) && message["recipientThinkthreadId"]==child && message["text"]==r.native[0].params["text"] && message["truncated"]==false && ["completed","failed","cancelled"].contains(&message["state"].as_str().unwrap_or("")),"terminal Message identity mismatch")?;
+            require(view["thinkthreadId"]==child && view["rootId"]==root && view["parentId"]==root && view["fsBranchId"]==branch,"turn observation target changed")?;
+            let ready=view["state"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("running")) && view["sessionState"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("ready")) && view["needsRecovery"]==false;
+            tx.execute("UPDATE joint_candidate_turn_targets SET observation_json=?1 WHERE intent_id=?2",params![encode(&serde_json::json!({"message":message,"view":view,"ready":ready}))?,a.intent_id])?;
+            if ready {
+                tx.execute("UPDATE joint_recovery_blockers SET status='resolved',resolution_evidence_id=?1 WHERE blocker_id=?2",params![sha256(encode(&(message,view))?.as_bytes()),format!("candidate-message:{}",a.intent_id)])?;
+            } else { block_turn(tx,&r,&a,"terminal Message lacks fresh Ready")?; }
+            Ok(ready)
+        }).await
+    }
+}
+
+pub(super) fn require_turn_ready(
+    tx: &Transaction<'_>,
+    r: &JointPrepareRequest,
+    a: &JointAdmission,
+    terminal: &JointTurnTerminal,
+) -> Result<()> {
+    check_turn_target(tx, r, a)?;
+    let blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM joint_recovery_blockers WHERE intent_id=?1 AND status='open')",
+        [&a.intent_id],
+        |row| row.get(0),
+    )?;
+    require(!blocked, "Message observation remains blocked")?;
+    let raw: Option<String> = tx.query_row(
+        "SELECT observation_json FROM joint_candidate_turn_targets WHERE intent_id=?1",
+        [&a.intent_id],
+        |row| row.get(0),
+    )?;
+    let proof: serde_json::Value =
+        decode(&raw.ok_or_else(|| conflict("turn has no settled Ready observation"))?)?;
+    require(
+        proof["ready"] == true
+            && proof["message"]["messageId"].as_str() == terminal.message_id.as_deref(),
+        "turn terminal cannot release a source without current Ready",
+    )?;
+    if terminal.failure.is_none() {
+        require(
+            proof["message"]["state"] == "completed"
+                && proof["message"]["replyTruncated"] == false
+                && proof["message"]["replyText"].as_str() == terminal.reply.as_deref(),
+            "turn reply is not the complete observed Message",
+        )?;
+    }
+    Ok(())
+}
+
+fn block_turn(
+    tx: &Transaction<'_>,
+    r: &JointPrepareRequest,
+    a: &JointAdmission,
+    reason: &str,
+) -> Result<()> {
+    let (root, _, _, _, _) = turn_target(tx, r)?;
+    let blocker = format!("candidate-message:{}", a.intent_id);
+    tx.execute("INSERT INTO joint_recovery_blockers VALUES(?1,?2,NULL,NULL,?3,NULL,?4,?5,'open',NULL) ON CONFLICT(blocker_id) DO UPDATE SET status='open',reason=excluded.reason,resolution_evidence_id=NULL",params![blocker,root,a.intent_id,r.native[0].operation_id,reason])?;
+    Ok(())
+}
+impl SqliteSessionRepository {
+    pub async fn block_candidate_turn(
+        &self,
+        a: JointAdmission,
+        reason: String,
+    ) -> std::result::Result<(), SessionDomainError> {
+        self.joint_transaction(move |tx| {
+            let (r, _, _) = operation(tx, &a)?;
+            check_fences(tx, &r, &a)?;
+            check_turn_target(tx, &r, &a)?;
+            block_turn(tx, &r, &a, &reason)
+        })
+        .await
     }
 }

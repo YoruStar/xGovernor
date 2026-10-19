@@ -173,6 +173,26 @@ fn open_request(f: &Fixture, client: &sdk::ThinkThreadClient) -> CandidatePrepar
             fault_limit: 3,
             max_primary_attempts: 3,
             max_prerequisite_repair_attempts: 3,
+            resource_size_bounds: Some(
+                xgovernor_core::candidate_capacity::CandidateCapacityBounds {
+                    trusted: true,
+                    calibration_digest: format!("sha256:{}", "0".repeat(64)),
+                    deployment_fingerprint: "fixture".into(),
+                    volume_bytes: 64 * 1024 * 1024,
+                    volume_inodes: 1000,
+                    root_bytes: 1,
+                    child_bytes: 1,
+                    cow_peak_bytes: 1,
+                    capture_peak_bytes: 1,
+                    reports_peak_bytes: 1,
+                    margin_bytes: 1024 * 1024,
+                    peak_inodes: 10,
+                    margin_inodes: 10,
+                    max_entries: 100,
+                    max_file_bytes: 1024,
+                    max_total_content_bytes: 8192,
+                },
+            ),
         },
         input_digest: "c".repeat(64),
         expected_binding_generation: 1,
@@ -930,7 +950,7 @@ async fn candidate_save_compensation_cannot_send_remove_for_the_public_source() 
 
 fn reopen_legacy_candidate(f: &mut Fixture) {
     let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
-    db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DROP TABLE joint_candidate_allocation_claims; UPDATE joint_resource_allocations SET attempt_id=NULL; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DELETE FROM joint_schema_migrations WHERE version>=2;").unwrap();
+    db.execute_batch("DROP TABLE joint_candidate_claim_recoveries; DROP TABLE joint_candidate_allocation_claims; UPDATE joint_resource_allocations SET attempt_id=NULL; ALTER TABLE joint_candidate_steps DROP COLUMN send_order; ALTER TABLE joint_candidate_steps DROP COLUMN result_order; ALTER TABLE joint_native_observations DROP COLUMN valid; ALTER TABLE joint_native_observations DROP COLUMN get_step; ALTER TABLE joint_native_observations DROP COLUMN get_order; DROP TABLE joint_candidate_turn_targets; DELETE FROM joint_schema_migrations WHERE version>=2;").unwrap();
     drop(db);
     f.repo = Arc::new(SqliteSessionRepository::open(&f.root.path().join("db")).unwrap());
 }

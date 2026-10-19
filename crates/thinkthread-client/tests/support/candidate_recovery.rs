@@ -18,6 +18,14 @@ fn controlled() -> Fixture {
             .to_string_lossy()
             .into_owned(),
     );
+    f.config.base_environment.insert(
+        "XG_TEST_CANDIDATE_MESSAGES".into(),
+        f.root
+            .path()
+            .join("messages.json")
+            .to_string_lossy()
+            .into_owned(),
+    );
     f
 }
 fn fault(f: &Fixture, v: Value) {
@@ -933,4 +941,357 @@ async fn candidate_checkpoint_domain_success_does_not_erase_a_failed_or_recovery
             c.close().await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn candidate_recovery_write_failure_is_visible_and_preserves_unknown_delivery() {
+    let f = controlled();
+    let c = f.config.connect().await.unwrap();
+    let a = opening(&f, &c).await;
+    let before = held(&f);
+    db(&f).execute_batch("CREATE TRIGGER reject_recovery_evidence BEFORE INSERT ON joint_recovery_blockers BEGIN SELECT RAISE(ABORT,'recovery evidence unavailable'); END;").unwrap();
+    fault(&f, json!({"thinkthread.fork":{"drop":true}}));
+    let error = CandidateManagementOperation::new(&c, f.repo.clone())
+        .execute(a.joint.clone(), "fork")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, xgovernor_thinkthread_client::durable_operation::DurableOperationError::RecoveryPersistence { .. }));
+    assert!(error
+        .to_string()
+        .contains("recovery evidence persistence failed"));
+    let charged = held(&f);
+    assert_eq!(
+        (charged.0, charged.1, charged.2),
+        (before.0, before.1, before.2)
+    );
+    assert_eq!(charged.3, before.3 + 1);
+    let before = charged;
+    c.close().await.unwrap();
+    let r = reopened(&f);
+    let pending = r.get_candidate_operation(a.joint.clone()).await.unwrap();
+    let (step, outcome) = pending
+        .steps
+        .iter()
+        .find(|(s, _)| s.native.step == "fork")
+        .unwrap();
+    assert_eq!(
+        outcome.as_ref().unwrap().state,
+        NativeOperationState::Unknown
+    );
+    assert_eq!(held(&f), before);
+    assert_eq!(count(&f,"SELECT count(*) FROM joint_native_steps WHERE outcome_json IS NOT NULL AND step='fork'"),1);
+    assert!(r.begin_joint_compensation(a.joint.clone()).await.is_err());
+    assert!(r.finish_joint_compensation(a.joint.clone()).await.is_err());
+    assert_eq!(
+        r.claim_joint_native_send(a.joint.clone(), "fork".into())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        f.trace()
+            .iter()
+            .filter(|v| v["method"] == "thinkthread.fork")
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.trace()
+            .iter()
+            .filter(|v| v["method"] == "thinkthread.remove")
+            .count(),
+        0
+    );
+    assert!(!step.native.operation_id.is_empty());
+    // Once storage is available again, only the original query may settle delivery.
+    db(&f)
+        .execute_batch("DROP TRIGGER reject_recovery_evidence")
+        .unwrap();
+    fault(&f, json!({}));
+    let c = f.config.connect().await.unwrap();
+    let resolved = CandidateManagementOperation::new(&c, r.clone())
+        .execute(a.joint.clone(), "fork")
+        .await
+        .unwrap();
+    assert_eq!(resolved.state, NativeOperationState::Completed);
+    assert_eq!(resolved.resources.len(), 2);
+    assert_eq!(held(&f), before);
+    assert_eq!(
+        f.trace()
+            .iter()
+            .filter(|v| v["method"] == "thinkthread.fork")
+            .count(),
+        1
+    );
+    c.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn candidate_child_message_uses_shared_receipt_and_keeps_fences_until_fresh_ready() {
+    use xgovernor_thinkthread_client::candidate_message::CandidateMessages;
+    let f = controlled();
+    let c = f.config.connect().await.unwrap();
+    let a = live(&f, &c).await;
+    f.repo
+        .select_candidate_attempt(a.joint.clone(), a.active_attempt_id.clone())
+        .await
+        .unwrap();
+    let session = f
+        .repo
+        .publish_joint_session(a.joint.clone(), record())
+        .await
+        .unwrap();
+    let mut context = open_request(&f, &c).context;
+    context.intent_id = "message-turn".into();
+    context.operation = "turn".into();
+    context.source_runtime_id = Some("public".into());
+    context.target_runtime_id = None;
+    c.close().await.unwrap();
+    let owner = CandidateMessages::new(
+        f.config.clone(),
+        "fixture-v1".into(),
+        "candidate-fixture".into(),
+        350,
+    )
+    .unwrap();
+    let request: session_protocol::SessionTurnRequest = serde_json::from_value(
+        json!({"runtime_id":"public","text":"hello","client_request_id":"request"}),
+    )
+    .unwrap();
+    let admitted = owner
+        .admit(
+            context.clone(),
+            session.clone(),
+            request.clone(),
+            "turn".into(),
+            f.repo.clone(),
+        )
+        .await
+        .unwrap();
+    let before = held(&f);
+    let r = reopened(&f);
+    let pending = r
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.admission == admitted.admission)
+        .unwrap();
+    fault(
+        &f,
+        json!({"thinkthread.get":{"after_message":true,"when":{"thinkthreadId":"fixture-private-child"},"patch":[change(&["sessionState"],json!("processing"))]}}),
+    );
+    assert!(owner.resume(pending, r.clone()).await.is_err());
+    assert_eq!(held(&f), before);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM joint_turns WHERE terminal_json IS NOT NULL"
+        ),
+        0
+    );
+    assert_eq!(count(&f,"SELECT count(*) FROM joint_candidate_turn_targets WHERE json_extract(observation_json,'$.ready')=0 AND json_extract(observation_json,'$.message.state')='completed'"),1);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM joint_fences WHERE holder='message-turn'"
+        ),
+        2
+    );
+    assert_eq!(
+        f.trace()
+            .iter()
+            .filter(|v| v["method"] == "message.send")
+            .count(),
+        1
+    );
+    drop(r);
+    fault(&f, json!({}));
+    let r = reopened(&f);
+    let pending = r
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.admission == admitted.admission)
+        .unwrap();
+    let terminal = owner.resume(pending, r.clone()).await.unwrap();
+    assert_eq!(terminal.reply, Some("complete reply".into()));
+    assert!(terminal.failure.is_none());
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM joint_fences WHERE holder='message-turn'"
+        ),
+        0
+    );
+    let mut replay = context;
+    replay.intent_id = "replay-turn".into();
+    let old = owner
+        .admit(replay, session, request, "other-turn".into(), r.clone())
+        .await
+        .unwrap();
+    assert_eq!(old.identity.turn_id, "turn");
+    assert_eq!(old.terminal, Some(terminal));
+    assert_eq!(
+        f.trace()
+            .iter()
+            .filter(|v| v["method"] == "message.send")
+            .count(),
+        1
+    );
+    assert!(f
+        .trace()
+        .iter()
+        .filter(|v| v["method"] == "message.send")
+        .all(|v| v["params"]["recipientThinkthreadId"] == "fixture-private-child"));
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM joint_candidate_intents WHERE kind='turn'"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn candidate_child_removal_and_absence_never_release_a_branch_or_checkpoint() {
+    let f = controlled();
+    let c = f.config.connect().await.unwrap();
+    let a = capture(&f, &c).await;
+    let bridge = CandidateManagementOperation::new(&c, f.repo.clone());
+    assert_eq!(
+        bridge
+            .execute(a.joint.clone(), "capture")
+            .await
+            .unwrap()
+            .state,
+        NativeOperationState::Completed
+    );
+    let before = held(&f);
+    f.repo
+        .begin_joint_compensation(a.joint.clone())
+        .await
+        .unwrap();
+    for (i, name, method, params, effect) in [
+        (
+            40,
+            "stop-owned-child",
+            "thinkthread.stop",
+            json!({"thinkthreadIds":["fixture-private-child"],"force":false}),
+            NativeEffect::Mutate,
+        ),
+        (
+            41,
+            "get-stopped-owned-child",
+            "thinkthread.get",
+            json!({"thinkthreadId":"fixture-private-child"}),
+            NativeEffect::Mutate,
+        ),
+        (
+            42,
+            "remove-owned-child",
+            "thinkthread.remove",
+            json!({"thinkthreadIds":["fixture-private-child"],"force":false}),
+            NativeEffect::Remove,
+        ),
+        (
+            43,
+            "observe-owned-child-absence",
+            "thinkthread.get",
+            json!({"thinkthreadId":"fixture-private-child"}),
+            NativeEffect::ObserveAbsence,
+        ),
+    ] {
+        let mut n = native(&c, name, method, params, effect.clone());
+        n.compensation = true;
+        f.repo
+            .append_candidate_native_step(
+                a.joint.clone(),
+                CandidateNativeStep {
+                    native: n,
+                    attempt_id: Some(a.active_attempt_id.clone()),
+                    sequence: i,
+                    target_binding: binding("live"),
+                    source_binding: None,
+                },
+            )
+            .await
+            .unwrap();
+        if effect == NativeEffect::ObserveAbsence {
+            fault(
+                &f,
+                json!({"thinkthread.get":{"error":{"code":"ThinkThreadNotFound","message":"absent","retryable":false,"delivery":"accepted"}}}),
+            );
+        }
+        let result = bridge.execute(a.joint.clone(), name).await.unwrap();
+        assert_eq!(result.state, NativeOperationState::Completed);
+        if method == "thinkthread.get" && effect != NativeEffect::ObserveAbsence {
+            let view = &result.payload["view"];
+            f.repo
+                .record_candidate_observation(
+                    a.joint.clone(),
+                    CandidateObservation {
+                        observation_id: "cleanup-stopped".into(),
+                        target_binding_id: "live".into(),
+                        native_id: "fixture-private-child".into(),
+                        branch_id: Some("fixture-private-branch".into()),
+                        native_parent_id: Some("fixture-owned-root".into()),
+                        root_runtime_generation: 1,
+                        state: "stopped".into(),
+                        session_ready: false,
+                        needs_recovery: false,
+                        original_step: name.into(),
+                        result_digest: CandidateObservation::digest_for_view(view).unwrap(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM joint_objects WHERE kind='child' AND absent=1"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM joint_objects WHERE kind IN ('branch','checkpoint') AND absent=0"
+        ),
+        2
+    );
+    assert_eq!(held(&f), before);
+    assert!(f
+        .repo
+        .finish_joint_compensation(a.joint.clone())
+        .await
+        .is_err());
+    c.close().await.unwrap();
+    let r = reopened(&f);
+    assert!(r.finish_joint_compensation(a.joint.clone()).await.is_err());
+    assert_eq!(held(&f), before);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM joint_resource_allocations WHERE state='released'"
+        ),
+        0
+    );
+    assert_eq!(
+        f.trace()
+            .iter()
+            .filter(|v| v["method"] == "thinkthread.remove")
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.trace()
+            .iter()
+            .filter(|v| v["method"] == "checkpoint.remove")
+            .count(),
+        0
+    );
 }

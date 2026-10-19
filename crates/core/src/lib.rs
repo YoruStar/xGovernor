@@ -3,6 +3,8 @@
 //! Nothing in this crate is serialized by the HTTP transport directly.
 
 pub mod application;
+pub mod candidate_capacity;
+pub mod candidate_manifest;
 pub mod candidate_store;
 pub mod domain;
 pub mod joint_lifecycle;

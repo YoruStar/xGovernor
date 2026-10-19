@@ -16,6 +16,11 @@ pub enum DurableOperationError {
     Sdk(#[from] sdk::ManagementError),
     #[error("durable Management operation rejected: {0}")]
     Identity(&'static str),
+    #[error("{original}; recovery evidence persistence failed: {persistence}")]
+    RecoveryPersistence {
+        original: Box<DurableOperationError>,
+        persistence: SessionDomainError,
+    },
 }
 
 /// Uses only persisted intent inputs. This bridge neither publishes Sessions nor repairs Roots.
@@ -55,6 +60,21 @@ impl<'a> DurableManagementOperation<'a> {
             .find(|(n, _)| n.step == step)
             .cloned()
             .ok_or(DurableOperationError::Identity("native step not found"))?;
+        if admission.binding.owner_kind == xgovernor_core::CANDIDATE_OWNER_KIND
+            && pending.request.context.operation == "turn"
+            && (pending.native.len() != 1
+                || pending.request.native.len() != 1
+                || pending.request.native[0] != native
+                || pending
+                    .request
+                    .turn
+                    .as_ref()
+                    .is_none_or(|t| t.input_digest != native.digest))
+        {
+            return Err(DurableOperationError::Identity(
+                "candidate Message differs from its original request",
+            ));
+        }
         if ![
             "thinkthread.create",
             "thinkthread.start",
@@ -133,10 +153,14 @@ impl<'a> DurableManagementOperation<'a> {
                     || serde_json::to_value(&req)
                         .map_err(|_| DurableOperationError::Identity("Message encoding"))?
                         != native.params
-                    || !binding
-                        .objects
-                        .iter()
-                        .any(|o| o.kind == "root" && o.id == req.recipient_thinkthread_id)
+                    || !binding.objects.iter().any(|o| {
+                        (o.kind == "root"
+                            && admission.binding.owner_kind != xgovernor_core::CANDIDATE_OWNER_KIND
+                            || o.kind == "child"
+                                && admission.binding.owner_kind
+                                    == xgovernor_core::CANDIDATE_OWNER_KIND)
+                            && o.id == req.recipient_thinkthread_id
+                    })
                 {
                     return Err(DurableOperationError::Identity(
                         "Message target is not owned",

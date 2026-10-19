@@ -67,6 +67,8 @@ pub struct CandidatePolicy {
     pub fault_limit: u32,
     pub max_primary_attempts: u32,
     pub max_prerequisite_repair_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_size_bounds: Option<crate::candidate_capacity::CandidateCapacityBounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

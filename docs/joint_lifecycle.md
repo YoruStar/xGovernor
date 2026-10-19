@@ -215,3 +215,52 @@ capture/stop order of an old verified pair. Such an unpublished checkpoint keeps
 its owner, fence and capacity and is refused while the audited backing associations
 or full ordered proof are missing. Terminal legacy captures are not assigned
 fabricated send/result ordering during migration.
+
+
+## Candidate live turns and bounded reports
+
+Candidate live Messages reuse `joint_turns`, the existing native dispatch claim,
+receipt identity and terminal projection. `CandidateMessages` is an explicit
+administrator adapter; it does not register a runtime or implement bootstrap,
+save, load, repair or automatic reconciliation. A turn must resolve to the one
+owned live Child and private branch. Root, candidate replicas and foreign targets
+cannot acquire a turn admission. Root and exact Child fences remain held across
+unknown delivery or a terminal Message without a current Ready view. Durable
+terminal/Ready observations bind the original Message, Child, branch and local
+Root generation. Only a matching complete terminal can settle the shared turn
+journal and release those fences. Persistence failures propagate to the caller.
+
+New candidate creation admissions require deployment-bound physical capacity
+evidence and a sufficient disk reservation. Missing, untrusted, overflowing or
+incomplete bounds reject the transaction before bindings or native steps are
+created. Existing admitted journals remain readable and queryable, but absent
+capacity evidence cannot authorize another creation send. The configuration
+must come from a separately verified, fixed-size/inode deployment and a measured
+scope; these types do not provision a volume or validate a calibration themselves.
+
+`candidate_manifest` validates the five finite collector budgets, ordered report
+pages, exact identity/fence binding, persistent deadline, explicit ending and full
+canonical hash. Invalid pages poison the job; reconnecting does not reset time or
+turn partial pages into valid evidence. File bytes, type, mode, uid/gid, directory
+structure and symlink bytes participate in equivalence. Hardlink topology and
+mtime differences remain visible in the full comparison. Unknown ACL/xattrs,
+invalid metadata, unknown types or incomplete content reject the report.
+
+The fixed collector script in the experimental Agent package requires UID/GID
+65534, empty supplementary groups, zero capability sets and no-new-privileges.
+It reads the complete scope without following links, fails on unreadable or
+changing objects, and places its bounded report outside workload scope in a
+separately managed directory. Transport chunks may be compressed; decompressed
+bytes are still subject to the finite logical-page and complete-report limits,
+while the exec response has its own smaller wire-output bound. A controller must
+verify deployment hashes and privileges before dispatch, persist the job/pages
+and managed storage ownership, validate the complete result and only then record
+candidate evidence. The report primitives and script do not install that owner
+or provide native filesystem equivalence evidence by themselves.
+
+A successful Child removal and an exact Child NotFound do not establish absence
+of its private branch or any checkpoint. Those remaining objects retain their
+owners and capacity. The pinned Management SDK exposes Child and checkpoint
+lookups; its API does not expose an independent branch lookup. Agent POSIX branch
+queries use a separate execution-bound authority. This adapter does not acquire
+that authority or add a Host-to-Agent control channel.

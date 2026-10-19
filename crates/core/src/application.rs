@@ -3292,6 +3292,21 @@ pub trait SessionRepository: Send + Sync {
     ) -> Result<Option<crate::JointTurnTerminal>, SessionDomainError> {
         Err(crate::unsupported_joint("turn_result"))
     }
+    async fn block_candidate_turn(
+        &self,
+        _admission: crate::JointAdmission,
+        _reason: String,
+    ) -> Result<(), SessionDomainError> {
+        Err(crate::unsupported_joint("block_candidate_turn"))
+    }
+    async fn record_candidate_turn_observation(
+        &self,
+        _admission: crate::JointAdmission,
+        _message: serde_json::Value,
+        _view: serde_json::Value,
+    ) -> Result<bool, SessionDomainError> {
+        Err(crate::unsupported_joint("candidate_turn_observation"))
+    }
     async fn finish_joint_turn(
         &self,
         _admission: crate::JointAdmission,

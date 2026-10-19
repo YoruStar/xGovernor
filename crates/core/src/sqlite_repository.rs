@@ -421,6 +421,22 @@ impl SessionRepository for SqliteSessionRepository {
     ) -> Result<Option<crate::JointTurnTerminal>, SessionDomainError> {
         SqliteSessionRepository::joint_turn_result(self, admission).await
     }
+    async fn block_candidate_turn(
+        &self,
+        admission: crate::JointAdmission,
+        reason: String,
+    ) -> Result<(), SessionDomainError> {
+        SqliteSessionRepository::block_candidate_turn(self, admission, reason).await
+    }
+    async fn record_candidate_turn_observation(
+        &self,
+        admission: crate::JointAdmission,
+        message: serde_json::Value,
+        view: serde_json::Value,
+    ) -> Result<bool, SessionDomainError> {
+        SqliteSessionRepository::record_candidate_turn_observation(self, admission, message, view)
+            .await
+    }
     async fn finish_joint_turn(
         &self,
         admission: crate::JointAdmission,
