@@ -264,3 +264,21 @@ owners and capacity. The pinned Management SDK exposes Child and checkpoint
 lookups; its API does not expose an independent branch lookup. Agent POSIX branch
 queries use a separate execution-bound authority. This adapter does not acquire
 that authority or add a Host-to-Agent control channel.
+
+`CandidateSessionOwner` is an explicit, unregistered owner for one controlled
+Root family. Bootstrap scans the immutable deployment import with finite entry,
+record, file, content and time limits before native creation. Unknown attributes
+or an unreadable or changing import reject admission. Its deployment-seed block
+chain identifies the import; it is separate from the Host manifest and session
+artifact digests. Assembly remains responsible for the exclusive volume, fixed
+profile, measured scope and resource limits.
+
+Bootstrap records Root creation, starts, private fork and exact Ready observations
+through the candidate journal. Root objects belong to the Root binding; only the
+live Child binding becomes a public Session. Reopening the complete same input
+uses the admitted steps and original operation IDs. Publication failure preserves
+ownership and reservations. A failed fork without both result identities retains
+the Root fence, recovery blocker and peak reservation; it cannot authorize another
+fork or release capacity. The owner delegates live Child turns to the existing
+durable Message journal. Save, load, repair and close are not enabled by this
+bootstrap implementation.

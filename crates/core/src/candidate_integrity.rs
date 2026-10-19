@@ -291,7 +291,10 @@ fn get_evidence(
             .map(str::to_ascii_lowercase)
             .as_deref()
             == Some(o.state.as_str())
-            && o.session_ready == (view["sessionState"] == "Ready")
+            && o.session_ready
+                == view["sessionState"]
+                    .as_str()
+                    .is_some_and(|state| state.eq_ignore_ascii_case("ready"))
             && view["needsRecovery"].as_bool() == Some(o.needs_recovery),
         "observation state or Ready differs from durable get",
     )?;

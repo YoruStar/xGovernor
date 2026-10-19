@@ -4,6 +4,7 @@
 
 pub mod candidate_message;
 pub mod candidate_operation;
+pub mod candidate_owner;
 pub mod durable_operation;
 pub mod message;
 pub mod root_owner;

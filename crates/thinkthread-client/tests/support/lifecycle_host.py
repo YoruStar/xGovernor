@@ -113,7 +113,7 @@ while True:
             if target == child:
                 result.update({"parentId":root,"fsBranchId":branch,"contentRevision":"41"})
         elif method == "thinkthread.fork":
-            if scenario in ("candidate-drop-fork", "candidate-failed-fork", "candidate-branch-only"): sys.exit(0)
+            if scenario in ("candidate-drop-fork", "candidate-failed-fork", "candidate-branch-only", "candidate-empty-fork"): sys.exit(0)
             result = {"operation":handle(params), **fork_result(params)}
         elif method == "thinkthread.start":
             candidate_states[params["thinkthreadId"]] = "Running"
@@ -145,6 +145,10 @@ while True:
                 result["result"] = {"thinkthreadId":original["params"]["thinkthreadId"],"changed":True}
             elif original["method"] in ("thinkthread.stop", "thinkthread.remove"):
                 result["result"] = {"targets":[{"thinkthreadId":original["params"]["thinkthreadIds"][0],"accepted":True,"changed":True,"status":"stopped" if original["method"].endswith("stop") else "removed"}]}
+        if scenario == "candidate-empty-fork" and method == "operation.get":
+            result["state"] = "failed"
+            result.pop("result", None)
+            result["error"] = {"code":"ChildDerivationFailed", "delivery":"accepted", "message":"Child could not be materialized", "retryable":False}
         if candidate_state_file:
             with open(candidate_state_file,"w") as output:
                 json.dump(candidate_states,output)
