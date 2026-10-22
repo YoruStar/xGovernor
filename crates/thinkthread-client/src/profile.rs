@@ -183,7 +183,22 @@ pub struct ExperimentPermit {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ExperimentalCandidateSavePermitV1 {
+    pub approval_ref: String,
+    pub principal: String,
+    pub tenant_key: String,
+    pub profile_revision: String,
+    pub release_ref: String,
+    pub expires_at_ms: u64,
+    pub environment_scope: String,
+    pub policy: JointCandidateCountPolicyV1,
+    pub policy_digest: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_candidate_save: Option<ExperimentalCandidateSavePermitV1>,
     pub profile_id: String,
     pub revision: String,
     pub owner_kind: String,
@@ -523,6 +538,7 @@ impl ProfileRouter {
                 "secret_version_refs":profile.secret_version_refs,"release_ref":profile.release_ref,
                 "role":profile.role,"policy_digest":host_digest(&serde_json::to_value(&profile.policy).map_err(|_|denied())?),"usage_requirement":"unknown", "required_capabilities":profile.required_capabilities,
                 "release":profile.release,"declaration":profile.declaration,"host_sha256":revision.host_sha256,
+                "experimental_candidate_save":profile.experimental_candidate_save,
                 "state_root":revision.management.state_root,"runtime_root":revision.management.runtime_root,
                 "config_root":revision.management.config_root,"cache_root":revision.management.cache_root,
                 "working_directory":revision.management.working_directory,"fs_root":revision.management.fs_root,
@@ -539,7 +555,22 @@ impl ProfileRouter {
         }) {
             return Err(denied());
         }
-        let repository = guard.repository(budget)?;
+        let mut repository = guard.repository(budget)?;
+        let policies: Vec<_> = map
+            .values()
+            .filter_map(|r| {
+                r.profile
+                    .experimental_candidate_save
+                    .as_ref()
+                    .map(|p| p.policy.clone())
+            })
+            .collect();
+        if let Some(policy) = policies.first() {
+            if policies.iter().any(|p| p != policy) {
+                return Err(denied());
+            }
+            repository = repository.with_joint_candidate_transactions(policy.clone())?;
+        }
         guard.activate_default(
             &selected.profile.owner_kind,
             &selected.profile.runtime_kind,

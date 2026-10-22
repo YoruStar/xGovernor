@@ -29,6 +29,7 @@ fn budget() -> JointBudgetPolicy {
     [
         ("session", 4, 1),
         ("root", 4, 0),
+        ("checkpoint", 16, 0),
         ("operation", 4, 1),
         ("record_bytes", 4_000_000, 100_000),
     ]
@@ -158,6 +159,7 @@ impl Fixture {
             compatibility_evidence_ref: "alpha12/compatibility".into(),
         };
         ExecutionProfile {
+            experimental_candidate_save: None,
             profile_id: "research".into(),
             revision: name.into(),
             owner_kind: ROOT_OWNER_KIND.into(),
@@ -4598,3 +4600,4 @@ async fn all_lifecycle_entries_refuse_unavailable_persisted_revisions_before_sid
         }
     }
 }
+

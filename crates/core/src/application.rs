@@ -298,6 +298,7 @@ pub struct RuntimeRegistration {
     pub providers: Arc<HashMap<String, Arc<InstanceManager>>>,
     pub environment: Arc<dyn SessionEnvironmentNormalizer>,
     pub joint_lifecycle: Option<Arc<dyn crate::JointSessionLifecycle>>,
+    pub experimental_joint_checkpoint: bool,
 }
 
 impl RuntimeRegistration {
@@ -311,7 +312,13 @@ impl RuntimeRegistration {
             providers: Arc::new(providers),
             environment,
             joint_lifecycle: None,
+            experimental_joint_checkpoint: false,
         }
+    }
+
+    pub fn with_experimental_joint_checkpoint(mut self, enabled: bool) -> Self {
+        self.experimental_joint_checkpoint = enabled;
+        self
     }
 
     pub fn with_joint_lifecycle(mut self, owner: Arc<dyn crate::JointSessionLifecycle>) -> Self {
@@ -2206,19 +2213,26 @@ impl SessionApplication {
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
         let _guard = self.claim_operation(&request.runtime_id)?;
-        if !record
-            .capabilities
-            .runtime
-            .contains(&RuntimeCapability::StateExport)
+        let experimental = record.execution_backing.joint().is_some()
+            && self
+                .registration_for_record(&record)?
+                .experimental_joint_checkpoint;
+        if !experimental
+            && !record
+                .capabilities
+                .runtime
+                .contains(&RuntimeCapability::StateExport)
         {
             return Err(SessionDomainError::UnsupportedCapability {
                 family: crate::CapabilityFamily::Runtime,
                 capability: "state_export".into(),
             });
         }
-        self.ensure_runtime_attached(ctx, &record).await?;
-        self.refresh_docker_snapshot_capabilities(&mut record)
-            .await?;
+        if !experimental {
+            self.ensure_runtime_attached(ctx, &record).await?;
+            self.refresh_docker_snapshot_capabilities(&mut record)
+                .await?;
+        }
         if matches!(
             request.requested_scope,
             Some(session_protocol::SessionCheckpointScope::WorkspaceOnly)
@@ -2229,14 +2243,15 @@ impl SessionApplication {
         }
         let registration = self.registration_for_record(&record)?;
         let runtime = Arc::clone(&registration.runtime);
-        if !record
-            .capabilities
-            .runtime
-            .contains(&RuntimeCapability::Checkpoint)
-            || !record
+        if !experimental
+            && (!record
                 .capabilities
-                .sandbox
-                .contains(&crate::SandboxCapability::Snapshot)
+                .runtime
+                .contains(&RuntimeCapability::Checkpoint)
+                || !record
+                    .capabilities
+                    .sandbox
+                    .contains(&crate::SandboxCapability::Snapshot))
         {
             return Err(SessionDomainError::UnsupportedCapability {
                 family: crate::CapabilityFamily::Runtime,
