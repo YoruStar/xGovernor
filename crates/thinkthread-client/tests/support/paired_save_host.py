@@ -48,7 +48,10 @@ while True:
         checked=False
         if p.get("operationId") and method!="operation.get" and os.environ.get("XG_TEST_DB"):
             db=sqlite3.connect(os.environ["XG_TEST_DB"])
-            row=db.execute("SELECT n.intent_json,n.outcome_json,o.request_json FROM joint_native_steps n JOIN joint_operations o ON o.id=n.intent_id WHERE n.operation_id=?",[p["operationId"]]).fetchone()
+            if method=="message.cancel":
+                row=db.execute("SELECT c.native_json,c.outcome_json,o.request_json FROM joint_turn_cancels c JOIN joint_operations o ON o.id=c.intent_id WHERE json_extract(c.native_json,'$.operation_id')=?",[p["operationId"]]).fetchone()
+            else:
+                row=db.execute("SELECT n.intent_json,n.outcome_json,o.request_json FROM joint_native_steps n JOIN joint_operations o ON o.id=n.intent_id WHERE n.operation_id=?",[p["operationId"]]).fetchone()
             assert row is not None
             identity,outcome,prepared=(json.loads(v) for v in row)
             if prepared.get("candidate"):
@@ -128,6 +131,7 @@ while True:
             if sequence:
                 counts=state.setdefault("domain_queries",{});index=counts.get(p["requestId"],0)
                 r["state"]=sequence[min(index,len(sequence)-1)];counts[p["requestId"]]=index+1
+            if "request_result" in control and r["kind"]=="create":r["result"]=control["request_result"]
             if control.get("request_not_found"):error=dict(code="CheckpointRequestNotFound",message="unknown request",retryable=False,delivery="not_sent")
             result=dict(request=r,continuationMessage=None,continuationRecovery=None,recoveryBlocker=None)
         elif method=="checkpoint.remove":
@@ -139,15 +143,23 @@ while True:
             result=state["operations"].get(p["operationId"])
             if result is not None and result["method"]=="thinkthread.stop" and control.get("stop_domain"):
                 result=dict(result);result["state"]=control["stop_domain"]
+        elif method=="message.cancel":
+            message=state["messages"][p["messageId"]];message.update(state="cancelled",replyText=None,replyTruncated=False,completedAtUnixMs="2")
+            result=dict(operation=handle,message=message)
         elif method=="message.send":
             mid="message-"+operation
-            message=dict(messageId=mid,recipientThinkthreadId=p["recipientThinkthreadId"],text=p["text"],truncated=False,state="completed",createdAtUnixMs="1",completedAtUnixMs="2",replyText="fixture reply",replyTruncated=False)
+            message=dict(messageId=mid,recipientThinkthreadId=p["recipientThinkthreadId"],text=p["text"],truncated=False,state="awaiting_reply" if control.get("message_running") else "completed",createdAtUnixMs="1",completedAtUnixMs="2",replyText="fixture reply",replyTruncated=False)
             state["messages"][mid]=message
             result=dict(operation=handle,message=message)
         elif method in ("message.get","message.wait"): result=state["messages"][p["messageId"]]
         else: error=dict(code="UnsupportedMethod",message="fixture method unavailable",retryable=False,delivery="not_sent")
         if method=="thinkthread.fork" and result is not None and control.get("fork_field"):
             result[control["fork_field"]]=control["fork_value"]
+        if method=="operation.get" and result is not None:
+            result=dict(result)
+            if control.get("operation_state_method")==result["method"]:result["state"]=control["operation_state"]
+            if control.get("operation_result_method")==result["method"] and (not control.get("operation_backing_only") or result.get("result",{}).get("thinkthreadId")!=root_id):
+                result["result"]=control.get("operation_result")
         if operation and result is not None and method!="operation.get":
             raw={k:v for k,v in result.items() if k!="operation"}
             state["operations"][operation]=dict(operation=handle,method=method,state="succeeded",acceptedAt="2026-01-01T00:00:00Z",result=raw)

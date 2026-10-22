@@ -3226,3 +3226,327 @@ mod executable_fixture {
         "/../../tests/support/executable_fixture.rs"
     ));
 }
+
+#[tokio::test]
+async fn candidate_root_holds_preserve_host_writes_after_publication_and_reopen() {
+    let f = Fixture::new().await;
+    let resources = vec![
+        f.config.state_root.clone(),
+        f.config.runtime_root.clone(),
+        f.config.config_root.clone(),
+        f.config.cache_root.clone(),
+        f.config.working_directory.clone(),
+        f.config.fs_root.clone(),
+        f.config.home_directory.clone(),
+    ];
+    for p in &resources {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let locks = f.root.path().join("locks");
+    std::fs::create_dir(&locks).unwrap();
+    std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let budget: JointBudgetPolicy = [
+        ("session", 4),
+        ("root", 4),
+        ("checkpoint", 32),
+        ("operation", 64),
+        ("record_bytes", 16_000_000),
+    ]
+    .into_iter()
+    .map(|(k, total)| {
+        (
+            k.into(),
+            JointResourceBudget {
+                total,
+                recovery_reserve: 0,
+            },
+        )
+    })
+    .collect();
+    let guard = DeploymentGuard::acquire(
+        &f.root.path().join("db"),
+        "fixture",
+        &locks,
+        &resources,
+        &budget,
+    )
+    .unwrap();
+    guard.register_configuration("fixed","fixed-digest",&json!({"owner_kind":"candidate-fixture","runtime_kind":"fixture","state_root":f.config.state_root,"runtime_root":f.config.runtime_root,"policy_digest":"d".repeat(64),"declaration":{"declaration_id":"fixture"},"required_capabilities":[],"usage_requirement":"unknown"})).unwrap();
+    let policy = JointCandidateCountPolicyV1 {
+        policy_ref: "counts/v1".into(),
+        limits: [
+            ("root", 4),
+            ("live_child", 4),
+            ("backing_child", 4),
+            ("pending_child", 4),
+            ("proof_checkpoint", 4),
+            ("retained_checkpoint", 4),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect(),
+        retained_per_runtime: 8,
+        retained_per_source: 4,
+        active_per_runtime: 2,
+        active_per_target: 1,
+        max_primary_attempts: 8,
+        max_observations: 32,
+    };
+    let repo = Arc::new(
+        guard
+            .repository(budget.clone())
+            .unwrap()
+            .with_joint_transactions()
+            .with_joint_candidate_transactions(policy.clone())
+            .unwrap(),
+    );
+    let binding = JointBinding {
+        owner_kind: "candidate-fixture".into(),
+        binding_id: "saved-candidate".into(),
+        configuration_revision: "fixed".into(),
+    };
+    let root_binding = JointBinding {
+        binding_id: "root-binding".into(),
+        ..binding.clone()
+    };
+    let native = |seq: u32, action: &str, method: &str, target: &str| {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let checkpoint = method.starts_with("checkpoint.");
+        JointNativeIntent {
+            step: format!("{seq:04}-{action}"),
+            operation_id: uuid.clone(),
+            method: method.into(),
+            params: match method {
+                "thinkthread.fork" => {
+                    json!({"sourceThinkthreadId":target,"parentThinkthreadId":"native-root","fs":"private"})
+                }
+                "thinkthread.stop" => json!({"thinkthreadIds":[target],"force":false}),
+                _ => json!({"runtimeThinkthreadId":"native-root","thinkthreadId":target}),
+            },
+            digest: "a".repeat(64),
+            effect: if seq == 0 || seq == 1 || seq == 3 {
+                NativeEffect::Create
+            } else {
+                NativeEffect::Mutate
+            },
+            compensation: false,
+            journal: Some(JointStepIdentityV1 {
+                schema_version: 1,
+                seq,
+                logical_action: action.into(),
+                attempt_no: 1,
+                domain: if checkpoint {
+                    "checkpoint"
+                } else {
+                    "management"
+                }
+                .into(),
+                domain_request_id: if checkpoint {
+                    format!("req-{uuid}")
+                } else {
+                    uuid
+                },
+                target: JointNativeObject {
+                    kind: "child".into(),
+                    id: target.into(),
+                },
+            }),
+        }
+    };
+    let mut context = f.context("candidate-save");
+    context.operation = "checkpoint".into();
+    context.checkpoint_id = Some("saved-public".into());
+    let first = native(0, "source_capture", "checkpoint.create", "native-child");
+    let prepared = JointPrepareRequest {
+        context,
+        binding: binding.clone(),
+        root_id: "native-root".into(),
+        source_id: "live".into(),
+        exclusive_root: false,
+        parent_binding: Some(f.target.live_binding.clone()),
+        reservations: vec![JointResourceReservation {
+            kind: "checkpoint".into(),
+            units: 1,
+            limit: 0,
+        }],
+        native: vec![first.clone()],
+        publication_input: None,
+        turn: None,
+        candidate: Some(JointCandidatePrepareV1 {
+            schema_version: 1,
+            source_snapshot: f.record.clone(),
+            source_generation: 1,
+            source_native_id: "native-child".into(),
+            native_root_id: "native-root".into(),
+            root_binding,
+            root_generation: 1,
+            runtime_scope: crate::host::candidate_runtime_scope(&f.config).unwrap(),
+            policy: policy.clone(),
+        }),
+    };
+    let a = repo.prepare_joint_operation(prepared).await.unwrap();
+    for (seq, action, method, target) in [
+        (0, "source_capture", "checkpoint.create", "native-child"),
+        (1, "fork", "thinkthread.fork", "native-child"),
+        (2, "start", "thinkthread.start", "saved-backing"),
+        (3, "backing_capture", "checkpoint.create", "saved-backing"),
+        (4, "stop", "thinkthread.stop", "saved-backing"),
+    ] {
+        let n = if seq == 0 {
+            first.clone()
+        } else {
+            native(seq, action, method, target)
+        };
+        if seq != 0 {
+            repo.append_joint_native_step(a.clone(), n.clone())
+                .await
+                .unwrap();
+        }
+        let (result, fresh, capture) = if seq == 0 || seq == 3 {
+            let id = if seq == 0 {
+                "saved-proof"
+            } else {
+                "saved-retained"
+            };
+            (
+                json!({"kind":"created","checkpointId":id}),
+                None,
+                Some(JointCaptureEvidenceV1 {
+                    request_id: n.journal.as_ref().unwrap().domain_request_id.clone(),
+                    checkpoint_id: id.into(),
+                    source_id: target.into(),
+                    source_state: "Running".into(),
+                    content_revision: "1".into(),
+                    fs_kind: "private".into(),
+                    fs: f.config.fs_root.to_string_lossy().into(),
+                    branch_id: Some(
+                        if seq == 0 {
+                            "private-branch"
+                        } else {
+                            "saved-branch"
+                        }
+                        .into(),
+                    ),
+                    snapshot_id: format!("snapshot-{id}"),
+                    session_format: json!({"id":"fixture","version":1}),
+                    session_artifact_digest: "b".repeat(64),
+                    record: json!({"id":id}),
+                }),
+            )
+        } else if seq == 1 {
+            (
+                json!({"thinkthreadId":"saved-backing","sourceThinkthreadId":"native-child","parentThinkthreadId":"native-root","fsBranchId":"saved-branch"}),
+                Some(
+                    json!({"thinkthreadId":"saved-backing","rootId":"native-root","parentId":"native-root","fsBranchId":"saved-branch","derivation":{"sourceThinkthreadId":"native-child"}}),
+                ),
+                None,
+            )
+        } else if seq == 2 {
+            (
+                json!({"thinkthreadId":"saved-backing"}),
+                Some(
+                    json!({"thinkthreadId":"saved-backing","state":"Running","sessionState":"Ready"}),
+                ),
+                None,
+            )
+        } else {
+            (
+                json!({"targets":[{"thinkthreadId":"saved-backing","status":"stopped"}]}),
+                Some(json!({"thinkthreadId":"saved-backing","state":"Stopped"})),
+                None,
+            )
+        };
+        repo.record_joint_native_result(
+            a.clone(),
+            n.step.clone(),
+            n.operation_id.clone(),
+            n.digest.clone(),
+            JointNativeOutcome {
+                state: NativeOperationState::Completed,
+                resources: vec![],
+                payload: result.clone(),
+                query_attempts: 1,
+                observations: vec![JointStepObservationV1 {
+                    observation_id: format!("sample-{seq}"),
+                    origin: "query".into(),
+                    domain_request_id: n.journal.unwrap().domain_request_id,
+                    domain_state: "succeeded".into(),
+                    result,
+                    fresh_view: fresh,
+                    capture,
+                    partial: vec![],
+                    blocker: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    }
+    repo.publish_joint_checkpoint(
+        a,
+        JointCheckpointRecord {
+            checkpoint_id: "saved-public".into(),
+            source_runtime_id: "live".into(),
+            runtime_kind: "fixture".into(),
+            binding: binding.clone(),
+            workspace: f.record.workspace.clone(),
+            isolation: f.record.isolation.clone(),
+            capabilities: f.record.capabilities.clone(),
+            tenant_id: Some("a".into()),
+            owner_ref: "tenant/a".into(),
+            created_by: Some("fixture".into()),
+            created_at_ms: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let before = serde_json::to_value(
+        repo.get_joint_binding(binding.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .candidate,
+    )
+    .unwrap();
+    for index in 0..2 {
+        let repository: Arc<dyn SessionRepository> = if index == 0 {
+            repo.clone()
+        } else {
+            Arc::new(
+                guard
+                    .repository(budget.clone())
+                    .unwrap()
+                    .with_joint_transactions()
+                    .with_joint_candidate_transactions(policy.clone())
+                    .unwrap(),
+            )
+        };
+        let bytes = vec![0, 255, index];
+        let request = write(bytes.clone());
+        let access = f
+            .owner()
+            .prepare_host_operation(
+                f.context(&format!("after-save-{index}")),
+                f.record.clone(),
+                request.clone(),
+                repository.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(access.backend.write_host(request).await.unwrap(), 3);
+        assert_eq!(
+            before,
+            serde_json::to_value(
+                repository
+                    .get_joint_binding(binding.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .candidate
+            )
+            .unwrap()
+        );
+    }
+    assert_eq!(f.conn().query_row("SELECT count(*) FROM joint_cleanup_items_v1 WHERE native_id='saved-proof' AND state='pending'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+    assert_eq!(f.count("thinkthread.write"), 2);
+}

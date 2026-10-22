@@ -144,10 +144,38 @@ pub(crate) fn validate_prepare(
         return Err(conflict("candidate source or policy mismatch"));
     }
     c.policy.validate()?;
+    let configured: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='execution_configurations')",
+        [],
+        |r| r.get(0),
+    )?;
+    if configured {
+        let raw: String = tx.query_row(
+            "SELECT references_json FROM execution_configurations WHERE revision=?1",
+            [&c.root_binding.configuration_revision],
+            |r| r.get(0),
+        )?;
+        let refs: serde_json::Value = decode(&raw)?;
+        let state = refs["state_root"]
+            .as_str()
+            .ok_or_else(|| conflict("candidate Runtime identity absent"))?;
+        let runtime = refs["runtime_root"]
+            .as_str()
+            .ok_or_else(|| conflict("candidate Runtime transport identity absent"))?;
+        let ambiguous:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_configurations WHERE json_extract(references_json,'$.runtime_root')=?1 AND json_extract(references_json,'$.state_root')!=?2)",params![runtime,state],|r|r.get(0))?;
+        if ambiguous {
+            return Err(conflict("candidate Runtime has multiple state identities"));
+        }
+        if c.runtime_scope != format!("management/state-v1:{state}") {
+            return Err(conflict("candidate Runtime identity mismatch"));
+        }
+    }
+
     let first = request
         .native
         .first()
         .ok_or_else(|| conflict("candidate source capture missing"))?;
+    first.validate_candidate_identity()?;
     let identity = first
         .journal
         .as_ref()
@@ -186,17 +214,7 @@ pub(crate) fn validate_prepare(
     if !source_owned {
         return Err(conflict("candidate source is not owned"));
     }
-    for kind in ["root", "live_child"] {
-        let object_kind = if kind == "root" { "root" } else { "child" };
-        let n: u32 = tx.query_row(
-            "SELECT count(*) FROM joint_objects WHERE kind=?1 AND absent=0",
-            [object_kind],
-            |r| r.get(0),
-        )?;
-        if n > c.policy.limits[kind] {
-            return Err(conflict("candidate existing count exceeds policy"));
-        }
-    }
+    check_counts(tx, &c.runtime_scope, &c.policy)?;
     Ok(())
 }
 
@@ -278,8 +296,51 @@ pub(crate) fn prepare(
     Ok(())
 }
 fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -> Result<()> {
+    let configured: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='execution_configurations')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut roots = std::collections::BTreeSet::<String>::new();
+    if configured {
+        let mut stmt=tx.prepare("SELECT r.id,c.references_json FROM joint_roots r JOIN joint_bindings b ON b.id=r.binding_id LEFT JOIN execution_configurations c ON c.revision=b.revision")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (root, body) = row?;
+            let refs: serde_json::Value = decode(
+                body.as_deref()
+                    .ok_or_else(|| conflict("Runtime configuration missing"))?,
+            )?;
+            let state = refs["state_root"]
+                .as_str()
+                .ok_or_else(|| conflict("Runtime state identity missing"))?;
+            if scope == format!("management/state-v1:{state}") {
+                roots.insert(root);
+            }
+        }
+    } else {
+        // A bare repository has no verified Runtime partition. It can admit
+        // only one scope, so missing configuration cannot split its counts.
+        let other:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidates_v1 WHERE json_extract(provenance_json,'$.runtime_scope')!=?1)",[scope],|r|r.get(0))?;
+        if other {
+            return Err(conflict("unverified Runtime partition"));
+        }
+        roots = tx
+            .prepare("SELECT id FROM joint_roots")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    let roots = encode(&roots)?;
     let count = |kind: &str| -> Result<u64> {
-        Ok(tx.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE runtime_scope=?1 AND kind=?2 AND state!='released'",params![scope,kind],|r|r.get(0))?)
+        let reserved:u64=tx.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 a JOIN joint_bindings b ON b.id=a.binding_id WHERE b.root_id IN (SELECT value FROM json_each(?1)) AND a.kind=?2 AND a.state!='released'",params![roots,kind],|r|r.get(0))?;
+        let objects: u64 = if ["root", "live_child", "pending_child"].contains(&kind) {
+            tx.query_row("SELECT count(*) FROM joint_objects o WHERE o.absent=0 AND o.root_id IN (SELECT value FROM json_each(?1)) AND ((?2='root' AND o.kind='root') OR (o.kind='child' AND NOT EXISTS(SELECT 1 FROM joint_candidates_v1 k WHERE k.binding_id=o.binding_id) AND ((?2='live_child' AND EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings live ON live.id=s.binding_id WHERE s.binding_id=o.binding_id AND live.generation=o.generation)) OR (?2='pending_child' AND NOT EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings live ON live.id=s.binding_id WHERE s.binding_id=o.binding_id AND live.generation=o.generation))))) AND NOT EXISTS(SELECT 1 FROM joint_candidate_allocations_v1 a WHERE a.binding_id=o.binding_id AND a.native_kind=o.kind AND a.native_id=o.native_id AND a.kind=?2 AND a.state!='released')",params![roots,kind],|r|r.get(0))?
+        } else {
+            0
+        };
+        Ok(reserved + objects)
     };
     for (kind, limit) in &p.limits {
         if count(kind)? > u64::from(*limit) {
@@ -292,8 +353,8 @@ fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -
     {
         return Err(conflict("candidate Runtime count exceeded"));
     }
-    let retained:u64=tx.query_row("SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM joint_candidate_allocations_v1 WHERE runtime_scope=?1 AND kind IN ('retained_checkpoint','proof_checkpoint') AND state!='released' GROUP BY source_key)",[scope],|r|r.get(0))?;
-    let active:u64=tx.query_row("SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM joint_candidate_allocations_v1 WHERE runtime_scope=?1 AND kind='target_checkpoint' AND state!='released' GROUP BY target_key)",[scope],|r|r.get(0))?;
+    let retained:u64=tx.query_row("SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM joint_candidate_allocations_v1 a JOIN joint_bindings b ON b.id=a.binding_id WHERE b.root_id IN (SELECT value FROM json_each(?1)) AND a.kind IN ('retained_checkpoint','proof_checkpoint') AND a.state!='released' GROUP BY a.source_key)",[&roots],|r|r.get(0))?;
+    let active:u64=tx.query_row("SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM joint_candidate_allocations_v1 a JOIN joint_bindings b ON b.id=a.binding_id WHERE b.root_id IN (SELECT value FROM json_each(?1)) AND a.kind='target_checkpoint' AND a.state!='released' GROUP BY a.target_key)",[&roots],|r|r.get(0))?;
     if retained > u64::from(p.retained_per_source) || active > u64::from(p.active_per_target) {
         return Err(conflict("candidate target count exceeded"));
     }
@@ -321,19 +382,8 @@ pub(crate) fn validate_step(
     a: &JointAdmission,
     n: &JointNativeIntent,
 ) -> Result<()> {
-    let j = n
-        .journal
-        .as_ref()
-        .ok_or_else(|| conflict("candidate step identity missing"))?;
-    if j.schema_version != 1
-        || j.attempt_no == 0
-        || j.target.id.is_empty()
-        || j.domain_request_id.is_empty()
-        || (j.domain == "checkpoint" && j.domain_request_id != format!("req-{}", n.operation_id))
-        || (j.domain == "management" && j.domain_request_id != n.operation_id)
-    {
-        return Err(conflict("candidate step identity invalid"));
-    }
+    n.validate_candidate_identity()?;
+    let j = n.journal.as_ref().unwrap();
     if !n.compensation {
         let expected = ["source_capture", "fork", "start", "backing_capture", "stop"];
         if expected.get(j.seq as usize).copied() != Some(j.logical_action.as_str())
@@ -372,6 +422,7 @@ pub(crate) fn before_claim(
     a: &JointAdmission,
     n: &JointNativeIntent,
 ) -> Result<()> {
+    n.validate_candidate_identity()?;
     check_owner(tx, a)?;
     let k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate state missing"))?;
     if k.blocker.is_some() {
@@ -392,6 +443,7 @@ pub(crate) fn record(
     n: &JointNativeIntent,
     mut outcome: JointNativeOutcome,
 ) -> Result<()> {
+    n.validate_candidate_identity()?;
     let mut k =
         load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate state missing"))?;
     let j = n
@@ -432,6 +484,8 @@ pub(crate) fn record(
         return Err(conflict("candidate observation limit exceeded"));
     }
     let mut terminal: Option<&str> = None;
+    let mut identity_conflict = false;
+    let mut unverified_resources = std::collections::BTreeSet::new();
     let latest = outcome.observations.last().cloned();
     for o in &outcome.observations {
         if o.domain_request_id != j.domain_request_id {
@@ -454,6 +508,7 @@ pub(crate) fn record(
                 .result
                 .get("checkpointId")
                 .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
                 .or_else(|| {
                     o.result
                         .get("result")
@@ -461,6 +516,16 @@ pub(crate) fn record(
                         .and_then(|v| v.as_str())
                 })
             {
+                let old = if j.logical_action == "source_capture" {
+                    &k.source_proof_checkpoint_id
+                } else {
+                    &k.paired_checkpoint_id
+                };
+                if old.as_deref().is_some_and(|old| old != id) {
+                    identity_conflict = true;
+                    unverified_resources.insert(id.to_owned());
+                    continue;
+                }
                 let slot = if j.logical_action == "source_capture" {
                     k.source_proof_checkpoint_id = Some(id.into());
                     "proof"
@@ -498,20 +563,47 @@ pub(crate) fn record(
             own_slot(tx, a, slot, "checkpoint", &capture.checkpoint_id, &n.step)?;
         }
         if j.logical_action == "fork" {
-            if let Some(id) = o.result.get("thinkthreadId").and_then(|v| v.as_str()) {
+            if let Some(id) = o
+                .result
+                .get("thinkthreadId")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
                 // A reported creation must never transfer ownership of its
                 // source or lifecycle parent to a compensating candidate.
                 if id == k.provenance.source_native_id || id == k.lifecycle_parent_id {
                     k.blocker = Some("fork_identity_alias".into());
                     continue;
                 }
+                if k.backing_id.as_deref().is_some_and(|old| old != id) {
+                    identity_conflict = true;
+                    unverified_resources.insert(id.to_owned());
+                    if let Some(branch) = o.result["fsBranchId"].as_str() {
+                        unverified_resources.insert(branch.to_owned());
+                    }
+                    continue;
+                }
                 let branch = o
                     .result
                     .get("fsBranchId")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| conflict("private fork lacks branch"))?;
-                if k.backing_id.as_deref().is_some_and(|old| old != id) {
-                    return Err(conflict("candidate fork relation mismatch"));
+                    .filter(|v| !v.is_empty());
+                if branch.is_none() {
+                    k.backing_id = Some(id.into());
+                    own_slot(tx, a, "backing", "child", id, &n.step)?;
+                    k.blocker = Some("main_effect_identity_mismatch".into());
+                    continue;
+                }
+                let branch = branch.unwrap();
+                if k.backing_id.as_deref().is_some_and(|old| old != id)
+                    || k.backing_branch_id
+                        .as_deref()
+                        .is_some_and(|old| old != branch)
+                {
+                    identity_conflict = true;
+                    unverified_resources.insert(id.to_owned());
+                    unverified_resources.insert(branch.to_owned());
+                    continue;
                 }
                 k.backing_id = Some(id.into());
                 k.backing_branch_id = Some(branch.into());
@@ -548,8 +640,15 @@ pub(crate) fn record(
             k.blocker = latest.blocker;
         }
     }
+    if identity_conflict {
+        k.blocker = Some("main_effect_identity_mismatch".into());
+        outcome.state = NativeOperationState::NeedsRecovery;
+    }
     for resource in &outcome.resources {
-        if n.effect == NativeEffect::Create && k.blocker.as_deref() != Some("fork_identity_alias") {
+        if n.effect == NativeEffect::Create
+            && k.blocker.as_deref() != Some("fork_identity_alias")
+            && !unverified_resources.contains(&resource.id)
+        {
             own_object(tx, a, &k.logical_root_id, &resource.kind, &resource.id)?;
         }
     }

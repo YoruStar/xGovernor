@@ -660,6 +660,7 @@ impl SqliteSessionRepository {
                 params![admission.intent_id,step],|r|Ok((r.get(0)?,r.get(1)?)))?;
             let native:JointNativeIntent=decode(&intent)?;
             if native.compensation!=(stage=="compensating") {return Err(conflict("native dispatch phase mismatch"));}
+            if request.candidate.is_some() { native.validate_candidate_identity()?; }
             if outcome.is_some() {return Ok(None);}
             if request.candidate.is_some() { crate::sqlite_candidate::before_claim(tx,&admission,&native)?; }
             let unknown=JointNativeOutcome { query_attempts: 0,  observations: vec![], state:NativeOperationState::Unknown,resources:vec![],payload:serde_json::json!({"delivery":"sent_unknown"})};

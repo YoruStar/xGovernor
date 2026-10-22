@@ -158,3 +158,99 @@ pub struct JointOperationRecordV1 {
     pub operation: JointPendingOperation,
     pub publication: Option<JointPublication>,
 }
+
+impl JointNativeIntent {
+    /// Validates the immutable candidate journal before storage or recovery I/O.
+    pub fn validate_candidate_identity(&self) -> Result<(), SessionDomainError> {
+        let invalid = || SessionDomainError::Conflict {
+            message: "candidate step identity invalid".into(),
+        };
+        let j = self.journal.as_ref().ok_or_else(invalid)?;
+        let checkpoint = self.method.starts_with("checkpoint.");
+        let expected = match self.method.as_str() {
+            "checkpoint.create" if !self.compensation => "source_capture",
+            "thinkthread.fork" if !self.compensation => "fork",
+            "thinkthread.start" if !self.compensation => "start",
+            "thinkthread.stop" if !self.compensation => "stop",
+            "checkpoint.remove" | "thinkthread.stop" | "thinkthread.remove"
+                if self.compensation =>
+            {
+                j.logical_action.as_str()
+            }
+            _ => return Err(invalid()),
+        };
+        let effect = if matches!(
+            self.method.as_str(),
+            "checkpoint.create" | "thinkthread.fork"
+        ) {
+            NativeEffect::Create
+        } else if self.method.ends_with("remove") {
+            NativeEffect::Remove
+        } else {
+            NativeEffect::Mutate
+        };
+        if self.effect != effect {
+            return Err(invalid());
+        }
+        if j.schema_version != 1
+            || j.attempt_no == 0
+            || j.target.id.trim().is_empty()
+            || !["root", "child", "checkpoint"].contains(&j.target.kind.as_str())
+            || j.logical_action.trim().is_empty()
+            || j.seq == u32::MAX
+            || self.step.trim().is_empty()
+            || uuid::Uuid::parse_str(&self.operation_id).is_err()
+            || self.digest.len() != 64
+            || !self.digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || j.domain
+                != (if checkpoint {
+                    "checkpoint"
+                } else {
+                    "management"
+                })
+            || j.domain_request_id
+                != (if checkpoint {
+                    format!("req-{}", self.operation_id)
+                } else {
+                    self.operation_id.clone()
+                })
+        {
+            return Err(invalid());
+        }
+        let target_matches = match self.method.as_str() {
+            "thinkthread.fork" => {
+                self.params["sourceThinkthreadId"].as_str() == Some(j.target.id.as_str())
+            }
+            "thinkthread.start" | "checkpoint.create" => {
+                self.params["thinkthreadId"].as_str() == Some(j.target.id.as_str())
+            }
+            "checkpoint.remove" => {
+                self.params["checkpointId"].as_str() == Some(j.target.id.as_str())
+            }
+            "thinkthread.stop" | "thinkthread.remove" => self.params["thinkthreadIds"]
+                .as_array()
+                .is_some_and(|ids| ids.len() == 1 && ids[0].as_str() == Some(j.target.id.as_str())),
+            _ => false,
+        };
+        if !target_matches
+            || (checkpoint
+                && self.params["runtimeThinkthreadId"]
+                    .as_str()
+                    .is_none_or(str::is_empty))
+        {
+            return Err(invalid());
+        }
+        if !self.compensation {
+            let actions = ["source_capture", "fork", "start", "backing_capture", "stop"];
+            if j.attempt_no != 1
+                || actions.get(j.seq as usize).copied() != Some(j.logical_action.as_str())
+                || (j.logical_action != expected
+                    && !(self.method == "checkpoint.create"
+                        && j.logical_action == "backing_capture"))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}

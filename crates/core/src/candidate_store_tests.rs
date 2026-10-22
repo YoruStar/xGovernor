@@ -112,7 +112,18 @@ fn native_step(seq: u32, action: &str, method: &str, target: &str) -> JointNativ
         operation_id: uuid,
         digest: "a".repeat(64),
         method: method.into(),
-        params: json!({"runtimeThinkthreadId":"root-binding-source","thinkthreadId":target}),
+        params: match method {
+            "thinkthread.fork" => {
+                json!({"sourceThinkthreadId":target,"parentThinkthreadId":"root-binding-source","fs":"private"})
+            }
+            "thinkthread.stop" | "thinkthread.remove" => {
+                json!({"thinkthreadIds":[target],"force":false})
+            }
+            "checkpoint.remove" => {
+                json!({"runtimeThinkthreadId":"root-binding-source","checkpointId":target})
+            }
+            _ => json!({"runtimeThinkthreadId":"root-binding-source","thinkthreadId":target}),
+        },
         effect: if method == "checkpoint.create" || method == "thinkthread.fork" {
             NativeEffect::Create
         } else {
@@ -1287,4 +1298,45 @@ async fn candidate_unknown_record_versions_refuse_dispatch_without_repair() {
         assert!(SqliteSessionRepository::open(&temp.path().join("records.db")).is_err());
         assert_eq!(before, rows(&repo));
     }
+}
+
+#[tokio::test]
+async fn candidate_initial_and_persisted_journals_reject_unknown_or_missing_identity() {
+    for fault in [
+        "version", "domain", "request", "target", "action", "attempt",
+    ] {
+        let (_temp, repo, source, record) = fixture().await;
+        let mut req = save_request("invalid-first", &source, &record);
+        let j = req.native[0].journal.as_mut().unwrap();
+        match fault {
+            "version" => j.schema_version = 2,
+            "domain" => j.domain.clear(),
+            "request" => j.domain_request_id.clear(),
+            "target" => j.target.id.clear(),
+            "action" => j.logical_action.clear(),
+            _ => j.attempt_no = 0,
+        }
+        let before = rows(&repo);
+        assert!(repo.prepare_joint_operation(req).await.is_err(), "{fault}");
+        assert_eq!(before, rows(&repo));
+    }
+    let (temp, repo, source, record) = fixture().await;
+    let req = save_request("old-journal", &source, &record);
+    let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+    repo.conn.lock().unwrap().execute("UPDATE joint_native_steps SET intent_json=json_set(intent_json,'$.journal.schema_version',2)",[]).unwrap();
+    let before = rows(&repo);
+    assert!(repo
+        .claim_joint_native_send(a.clone(), req.native[0].step.clone())
+        .await
+        .is_err());
+    assert_eq!(before, rows(&repo));
+    drop(repo);
+    let repo = SqliteSessionRepository::open(&temp.path().join("records.db"))
+        .unwrap()
+        .with_joint_transactions();
+    assert!(repo
+        .claim_joint_native_send(a, req.native[0].step.clone())
+        .await
+        .is_err());
+    assert_eq!(before, rows(&repo));
 }

@@ -466,7 +466,11 @@ async fn native_experimental_candidate_worker() {
         assert_eq!(before, owned_snapshot::database(database_path));
         emit("upgrade-assembly", json!({"business_rows_unchanged":true}));
     }
-    let ids = Arc::new(Ids(AtomicU64::new(100)));
+    let ids = Arc::new(Ids(AtomicU64::new(if mode == "resume-blocked" {
+        1000
+    } else {
+        100
+    })));
     let application = SessionApplication::with_runtime_registry(
         ROOT_RUNTIME_KIND,
         [RuntimeRegistration::new(
@@ -484,7 +488,7 @@ async fn native_experimental_candidate_worker() {
     .unwrap();
     let ctx = SecurityContext::admin("operator");
     let source_id = input["source_id"].as_str().unwrap();
-    if mode == "open-save" {
+    if mode == "open-save" || mode == "open-blocked" {
         let request: session_protocol::SessionOpenRequest =
             serde_json::from_value(json!({"conversation_id":"native-save","sender_id":"operator"}))
                 .unwrap();
@@ -556,6 +560,10 @@ async fn native_experimental_candidate_worker() {
                 Err(error) => json!({"error":error.to_string()}),
             },
         );
+        if mode == "open-blocked" {
+            assert!(saved.is_err());
+            return;
+        }
         assert!(saved.is_ok(), "{saved:?}");
         let checkpoint = router
             .repository()
@@ -607,7 +615,7 @@ async fn native_experimental_candidate_worker() {
             json!({"candidate":k,"backing":backing,"retained":retained}),
         );
         client.close().await.unwrap();
-    } else if mode == "resume" {
+    } else if mode == "resume" || mode == "resume-blocked" {
         let pending = router
             .repository()
             .pending_joint_operations()
@@ -616,7 +624,19 @@ async fn native_experimental_candidate_worker() {
         for operation in pending {
             let result = router.reconcile(operation, router.repository()).await;
             emit("reconcile", json!({"ok":result.is_ok()}));
-            result.unwrap();
+            if mode == "resume-blocked" {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+        }
+        if mode == "resume-blocked" {
+            let before = owned_snapshot::database(database_path);
+            assert!(application
+                .checkpoint(&ctx, checkpoint(source_id))
+                .await
+                .is_err());
+            assert_eq!(before, owned_snapshot::database(database_path));
         }
     } else if mode == "save" {
         let saved = application.checkpoint(&ctx, checkpoint(source_id)).await;
@@ -1777,4 +1797,728 @@ async fn candidate_invalid_environment_and_source_session_preserve_all_rows() {
     }
     assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
     assert_eq!(calls, mutations(&f).len());
+}
+
+#[tokio::test]
+async fn candidate_start_requires_its_original_main_effect_and_recovers_without_resending() {
+    for result in [Value::Null, json!({}), json!({"thinkthreadId":"foreign"})] {
+        let f = fixture();
+        let router = f.router(profile(&f), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        control(
+            &f,
+            json!({"operation_result_method":"thinkthread.start","operation_result":result,"operation_backing_only":true}),
+        );
+        assert!(app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .is_err());
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT blocker_json FROM joint_candidates_v1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "main_effect_identity_mismatch"
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder IS NOT NULL",[],|r|r.get::<_,u32>(0)).unwrap(),2);
+        control(&f, json!({}));
+        for pending in router
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap()
+        {
+            router
+                .reconcile(pending, router.repository())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        let mut ids = BTreeSet::new();
+        for call in mutations(&f) {
+            assert!(ids.insert(call["params"]["operationId"].as_str().unwrap().to_owned()));
+        }
+    }
+}
+#[test]
+fn candidate_blockers_survive_all_runners_and_prevent_new_mutations() {
+    for (blocker, settings) in [
+        ("unconfirmed_request", json!({"request_not_found":true})),
+        (
+            "verification_pending",
+            json!({"view_field":"rootId","view_value":"foreign"}),
+        ),
+        (
+            "main_effect_identity_mismatch",
+            json!({"operation_result_method":"thinkthread.start","operation_result":{},"operation_backing_only":true}),
+        ),
+        (
+            "observation_budget_exhausted",
+            json!({"domain_state":"running"}),
+        ),
+        (
+            "unlocated_derivation",
+            json!({"fail_method":"thinkthread.fork","failure_code":"ChildDerivationCleanupRequired"}),
+        ),
+        (
+            "fork_identity_alias",
+            json!({"fork_field":"thinkthreadId","fork_value":"native-A"}),
+        ),
+        (
+            "conflicting_domain_terminal",
+            json!({"view_field":"rootId","view_value":"foreign"}),
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        process_input(root.path());
+        let control_path = root.path().join("A/state.json.control");
+        std::fs::write(&control_path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        wait_process(
+            root.path(),
+            start_process(root.path(), "open-blocked", false),
+            "open-blocked",
+        );
+        if blocker == "conflicting_domain_terminal" {
+            std::fs::write(&control_path,serde_json::to_vec(&json!({"operation_state_method":"thinkthread.fork","operation_state":"failed"})).unwrap()).unwrap();
+            wait_process(
+                root.path(),
+                start_process(root.path(), "resume-blocked", false),
+                "resume-blocked",
+            );
+        }
+        let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT blocker_json FROM joint_candidates_v1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            blocker
+        );
+        let identities: Vec<(String, String)> = db
+            .prepare("SELECT step,intent_json FROM joint_native_steps ORDER BY step")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let before = std::fs::read_to_string(root.path().join("A/trace")).unwrap();
+        let mutations_before = before
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["params"]["operationId"].is_string() && v["method"] != "operation.get")
+            .count();
+        drop(db);
+        for _ in 0..2 {
+            wait_process(
+                root.path(),
+                start_process(root.path(), "resume-blocked", false),
+                "resume-blocked",
+            );
+        }
+        let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT blocker_json FROM joint_candidates_v1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            blocker
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder IS NOT NULL",[],|r|r.get::<_,u32>(0)).unwrap(),2);
+        assert!(
+            db.query_row(
+                "SELECT count(*) FROM joint_candidate_allocations_v1 WHERE state!='released'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap()
+                > 0
+        );
+        assert!(db.query_row("SELECT coalesce(max(json_extract(outcome_json,'$.query_attempts')),0) FROM joint_native_steps",[],|r|r.get::<_,u32>(0)).unwrap()<=16);
+        assert!(db.query_row("SELECT count(*) FROM joint_native_steps n JOIN joint_candidates_v1 k ON k.save_intent_id=n.intent_id WHERE outcome_json IS NOT NULL AND coalesce(json_extract(intent_json,'$.compensation'),0)=0",[],|r|r.get::<_,u32>(0)).unwrap()<=5);
+        for (step, intent) in identities {
+            assert_eq!(
+                db.query_row(
+                    "SELECT intent_json FROM joint_native_steps WHERE step=?1",
+                    [step],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                intent
+            );
+        }
+        let after = std::fs::read_to_string(root.path().join("A/trace")).unwrap();
+        let mutations_after = after
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["params"]["operationId"].is_string() && v["method"] != "operation.get")
+            .count();
+        assert_eq!(mutations_before, mutations_after, "{blocker}");
+        eprintln!("persistent blocker={blocker} fresh_process_restarts=2 mutations=0 owner_fence_allocations=retained");
+    }
+}
+
+fn count_profile(f: &Fixture, counts: JointCandidateCountPolicyV1) -> ExecutionProfile {
+    let mut p = profile(f);
+    let permit = p.experimental_candidate_save.as_mut().unwrap();
+    permit.policy = counts;
+    permit.policy_digest = permit.policy.digest();
+    p
+}
+fn seed_count_object(f: &Fixture, kind: &str, index: u32) {
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let (binding, body): (String, String) = db
+        .query_row(
+            "SELECT binding_id,body FROM joint_sessions WHERE runtime_id='source'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let mut record: SessionRecord = serde_json::from_str(&body).unwrap();
+    let (owner,revision,runtime,tenant,root,intent):(String,String,String,String,String,String)=db.query_row("SELECT owner_kind,revision,runtime_kind,tenant_key,root_id,creation_intent FROM joint_bindings WHERE id=?1",[&binding],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap();
+    let id = format!("count-{kind}-{index}");
+    let logical_root = if kind == "root" {
+        format!("count-root-{index}")
+    } else {
+        root
+    };
+    db.execute(
+        "INSERT INTO joint_bindings VALUES(?1,?2,?3,?4,?5,?6,1,'active',?7,?8)",
+        rusqlite::params![
+            id,
+            owner,
+            revision,
+            runtime,
+            tenant,
+            logical_root,
+            intent,
+            if kind == "root" { None } else { Some(binding) }
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO joint_objects VALUES(?1,1,?2,?3,?1,0)",
+        rusqlite::params![
+            id,
+            logical_root,
+            if kind == "root" { "root" } else { "child" }
+        ],
+    )
+    .unwrap();
+    if kind == "root" {
+        db.execute(
+            "INSERT INTO joint_roots VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![logical_root, owner, revision, tenant, id],
+        )
+        .unwrap();
+    }
+    if kind == "live_child" {
+        record.runtime_id = id.clone();
+        record.execution_backing = SessionExecutionBacking::JointV1 {
+            binding: JointBinding {
+                owner_kind: owner,
+                binding_id: id.clone(),
+                configuration_revision: revision,
+            },
+        };
+        db.execute(
+            "INSERT INTO joint_sessions VALUES(?1,?1,NULL,'idle',1,?2)",
+            rusqlite::params![id, serde_json::to_string(&record).unwrap()],
+        )
+        .unwrap();
+    }
+}
+#[tokio::test]
+async fn candidate_owner_counts_each_kind_and_keeps_backing_out_of_live() {
+    for kind in [
+        "root",
+        "live_child",
+        "pending_child",
+        "backing_child",
+        "proof_checkpoint",
+        "retained_checkpoint",
+    ] {
+        let f = fixture();
+        let mut counts = policy();
+        counts.limits.insert(kind.into(), 1);
+        let router = f.router(count_profile(&f, counts), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let application = app(&f, &router, true);
+        if ["root", "live_child", "pending_child"].contains(&kind) {
+            let n = if kind == "root" { 1 } else { 2 };
+            for i in 0..n {
+                seed_count_object(&f, kind, i);
+            }
+        } else {
+            application
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await
+                .unwrap();
+        }
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let sent = mutations(&f).len();
+        assert!(
+            application
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await
+                .is_err(),
+            "{kind}"
+        );
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(sent, mutations(&f).len());
+    }
+    let f = fixture();
+    let mut counts = policy();
+    counts.limits.insert("live_child".into(), 1);
+    counts.limits.insert("backing_child".into(), 3);
+    counts.max_primary_attempts = 5;
+    let router = f.router(count_profile(&f, counts), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let application = app(&f, &router, true);
+    for _ in 0..3 {
+        application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM joint_candidates_v1 WHERE state='available'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(db.query_row("SELECT max(n) FROM (SELECT count(*) n FROM joint_native_steps WHERE outcome_json IS NOT NULL GROUP BY intent_id)",[],|r|r.get::<_,u32>(0)).unwrap(),5);
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let sent = mutations(&f).len();
+    assert!(application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .is_err());
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(sent, mutations(&f).len());
+}
+#[tokio::test]
+async fn candidate_runtime_counts_merge_configuration_variants_and_separate_other_runtimes() {
+    for shared in [true, false] {
+        let mut f = fixture();
+        if shared {
+            let a = f.configurations["A"].clone();
+            let b = f.configurations.get_mut("B").unwrap();
+            b.state_root = a.state_root;
+            b.runtime_root = a.runtime_root;
+            b.base_environment.insert(
+                "XG_TEST_STATE".into(),
+                a.base_environment["XG_TEST_STATE"].clone(),
+            );
+            b.base_environment
+                .insert("NON_RUNTIME_OPTION".into(), "variant".into());
+        }
+        let mut counts = policy();
+        if !shared {
+            counts.limits.insert("root".into(), 1);
+        }
+        counts.limits.insert("backing_child".into(), 1);
+        let a = count_profile(&f, counts.clone());
+        let mut b = f.profile("B");
+        let mut p = permit();
+        p.profile_revision = "B".into();
+        p.policy = counts;
+        p.policy_digest = p.policy.digest();
+        b.experimental_candidate_save = Some(p);
+        b.research_limits.wall_timeout_ms = 3000;
+        let router_b = f.router(b.clone(), true).unwrap();
+        f.open(&router_b, "B", "source-b").await.unwrap();
+        drop(router_b);
+        let router = ProfileRouter::assemble(
+            f.guard.clone(),
+            budget(),
+            vec![f.revision(a).unwrap(), f.revision(b).unwrap()],
+            "A".into(),
+            true,
+            f.clock.clone(),
+        )
+        .unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let application = app(&f, &router, true);
+        application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .unwrap();
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let sent = f
+            .trace()
+            .iter()
+            .filter(|v| v["params"]["operationId"].is_string() && v["method"] != "operation.get")
+            .count();
+        let saved = application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source-b"))
+            .await;
+        assert_eq!(saved.is_err(), shared, "shared={shared}: {saved:?}");
+        if shared {
+            assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+            assert_eq!(
+                sent,
+                f.trace()
+                    .iter()
+                    .filter(|v| v["params"]["operationId"].is_string()
+                        && v["method"] != "operation.get")
+                    .count()
+            );
+        }
+    }
+}
+#[test]
+fn candidate_unknown_persisted_journal_has_zero_recovery_mutations() {
+    let root = tempfile::tempdir().unwrap();
+    process_input(root.path());
+    std::fs::write(
+        root.path().join("A/state.json.control"),
+        serde_json::to_vec(&json!({"request_not_found":true})).unwrap(),
+    )
+    .unwrap();
+    wait_process(
+        root.path(),
+        start_process(root.path(), "open-blocked", false),
+        "open-blocked",
+    );
+    let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+    db.execute("UPDATE joint_native_steps SET intent_json=json_set(intent_json,'$.journal.schema_version',2)",[]).unwrap();
+    let before = owned_snapshot::database(&root.path().join("db"));
+    drop(db);
+    let trace = std::fs::read(root.path().join("A/trace")).unwrap();
+    wait_process(
+        root.path(),
+        start_process(root.path(), "resume-blocked", false),
+        "resume-blocked",
+    );
+    assert_eq!(before, owned_snapshot::database(&root.path().join("db")));
+    let after = std::fs::read_to_string(root.path().join("A/trace")).unwrap();
+    let old = String::from_utf8(trace).unwrap();
+    assert_eq!(
+        old.lines()
+            .filter(|l| l.contains("operationDigest"))
+            .count(),
+        after
+            .lines()
+            .filter(|l| l.contains("operationDigest"))
+            .count()
+    );
+}
+
+#[tokio::test]
+async fn candidate_owner_enforces_combined_retained_and_source_peaks() {
+    for per_source in [false, true] {
+        let f = fixture();
+        let mut counts = policy();
+        if per_source {
+            counts.retained_per_source = 1;
+        } else {
+            counts.retained_per_runtime = 2;
+        }
+        let router = f.router(count_profile(&f, counts), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let application = app(&f, &router, true);
+        application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .unwrap();
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let sent = mutations(&f).len();
+        assert!(application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .is_err());
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(sent, mutations(&f).len());
+    }
+}
+
+#[tokio::test]
+async fn candidate_receipt_replays_after_a_real_source_cancel() {
+    let f = fixture();
+    let router = f.router(profile(&f), true).unwrap();
+    let source = f.open(&router, "A", "source").await.unwrap();
+    let application = app(&f, &router, true);
+    let saved = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let checkpoint = router
+        .repository()
+        .get_joint_checkpoint(&saved.checkpoint_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let admission:JointAdmission=serde_json::from_str(&db.query_row("SELECT o.admission_json FROM joint_operations o JOIN joint_candidates_v1 k ON k.save_intent_id=o.id",[],|r|r.get::<_,String>(0)).unwrap()).unwrap();
+    let before = serde_json::to_value(
+        router
+            .repository()
+            .get_joint_binding(checkpoint.binding.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .candidate,
+    )
+    .unwrap();
+    control(&f, json!({"message_running":true}));
+    let config = f.configurations["A"].clone();
+    let create=serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"models":[],"allowSharedFs":false})).unwrap();
+    let owner = RootSessionOwner::new(config.clone(), create, "A".into(), 0, 0, 3000).unwrap();
+    let repository = router.repository();
+    let turn=owner.admit_message(f.ctx("A","turn","source"),source.clone(),serde_json::from_value(json!({"runtime_id":"source","text":"cancel this source turn","client_request_id":"after-save-cancel"})).unwrap(),"after-save-cancel".into(),repository.clone()).await.unwrap();
+    let client = config.connect().await.unwrap();
+    crate::durable_operation::DurableManagementOperation::new(&client, repository.clone())
+        .execute(turn.admission.clone(), "message")
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    router
+        .cancel_turn(
+            f.ctx("A", "cancel", "source"),
+            source,
+            Some(turn.identity.turn_id.clone()),
+            repository.clone(),
+        )
+        .await
+        .unwrap();
+    let pending = repository
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.admission.intent_id == turn.admission.intent_id)
+        .unwrap();
+    let terminal = owner
+        .resume_message(pending, repository.clone())
+        .await
+        .unwrap();
+    assert!(terminal.cancelled);
+    assert!(repository
+        .joint_workspace_boundary(turn.admission.binding)
+        .await
+        .unwrap()
+        .unsettled());
+    let calls = mutations(&f).len();
+    assert_eq!(
+        repository
+            .publish_joint_checkpoint(admission.clone(), checkpoint.clone())
+            .await
+            .unwrap(),
+        checkpoint
+    );
+    router
+        .reconcile(
+            repository
+                .get_joint_operation(admission)
+                .await
+                .unwrap()
+                .operation,
+            repository.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls, mutations(&f).len());
+    assert_eq!(
+        before,
+        serde_json::to_value(
+            repository
+                .get_joint_binding(checkpoint.binding)
+                .await
+                .unwrap()
+                .unwrap()
+                .candidate
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        mutations(&f)
+            .iter()
+            .filter(|v| v["method"] == "message.cancel")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn candidate_main_effects_reject_missing_fork_capture_and_wrong_remove_targets() {
+    for settings in [
+        json!({"operation_result_method":"thinkthread.fork","operation_result":null}),
+        json!({"operation_result_method":"thinkthread.fork","operation_result":{"thinkthreadId":"unlocated"}}),
+        json!({"request_result":null}),
+        json!({"request_result":{"kind":"removed","checkpointId":"unlocated"}}),
+        json!({"capture_field":"sessionFormat","capture_value":{"id":"different","version":1},"backing_only":true,"operation_result_method":"thinkthread.remove","operation_result":{"targets":[{"thinkthreadId":"foreign","status":"removed"}]}}),
+    ] {
+        let f = fixture();
+        let router = f.router(profile(&f), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        control(&f, settings.clone());
+        assert!(app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .is_err());
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            db.query_row(
+                "SELECT blocker_json IS NOT NULL FROM joint_candidates_v1",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap(),
+            "settings={settings}"
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder IS NOT NULL",[],|r|r.get::<_,u32>(0)).unwrap(),2);
+        let calls = mutations(&f).len();
+        for p in router
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap()
+        {
+            assert!(router.reconcile(p, router.repository()).await.is_err());
+        }
+        assert_eq!(calls, mutations(&f).len(), "{settings}");
+    }
+}
+
+#[tokio::test]
+async fn candidate_owner_limits_active_and_reserved_peaks_until_exact_compensation() {
+    for limit in ["active_runtime", "reserved_backing", "combined_retained"] {
+        let mut f = fixture();
+        let a = f.configurations["A"].clone();
+        let b = f.configurations.get_mut("B").unwrap();
+        b.state_root = a.state_root;
+        b.runtime_root = a.runtime_root;
+        b.base_environment.insert(
+            "XG_TEST_STATE".into(),
+            a.base_environment["XG_TEST_STATE"].clone(),
+        );
+        let mut counts = policy();
+        match limit {
+            "active_runtime" => counts.active_per_runtime = 1,
+            "reserved_backing" => {
+                counts.limits.insert("backing_child".into(), 1);
+            }
+            _ => counts.retained_per_runtime = 3,
+        }
+        let a = count_profile(&f, counts.clone());
+        let mut b = f.profile("B");
+        let mut permit = permit();
+        permit.profile_revision = "B".into();
+        permit.policy = counts;
+        permit.policy_digest = permit.policy.digest();
+        b.experimental_candidate_save = Some(permit);
+        b.research_limits.wall_timeout_ms = 3000;
+        let router_b = f.router(b.clone(), true).unwrap();
+        f.open(&router_b, "B", "source-b").await.unwrap();
+        drop(router_b);
+        let router = ProfileRouter::assemble(
+            f.guard.clone(),
+            budget(),
+            vec![f.revision(a).unwrap(), f.revision(b).unwrap()],
+            "A".into(),
+            true,
+            f.clock.clone(),
+        )
+        .unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let application = app(&f, &router, true);
+        control(&f, json!({"request_not_found":true}));
+        assert!(application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .is_err());
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let sent = f
+            .trace()
+            .iter()
+            .filter(|v| v["params"]["operationId"].is_string() && v["method"] != "operation.get")
+            .count();
+        assert!(
+            application
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source-b"))
+                .await
+                .is_err(),
+            "{limit}"
+        );
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(sent,f.trace().iter().filter(|v|v["params"]["operationId"].is_string()&&v["method"]!="operation.get").count());
+        control(
+            &f,
+            json!({"capture_field":"sessionFormat","capture_value":{"id":"different","version":1},"backing_only":true}),
+        );
+        for pending in router
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap()
+        {
+            router
+                .reconcile(pending, router.repository())
+                .await
+                .unwrap();
+        }
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_candidate_allocations_v1 WHERE state!='released'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
+        control(&f, json!({}));
+        application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source-b"))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn candidate_runtime_counts_reject_ambiguous_transport_state_partition() {
+    let mut f = fixture();
+    f.configurations.get_mut("B").unwrap().runtime_root =
+        f.configurations["A"].runtime_root.clone();
+    let a = profile(&f);
+    let mut b = f.profile("B");
+    let mut permit = permit();
+    permit.profile_revision = "B".into();
+    b.experimental_candidate_save = Some(permit);
+    b.research_limits.wall_timeout_ms = 3000;
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let calls = f.trace();
+    assert!(ProfileRouter::assemble(
+        f.guard.clone(),
+        budget(),
+        vec![f.revision(a).unwrap(), f.revision(b).unwrap()],
+        "A".into(),
+        true,
+        f.clock.clone()
+    )
+    .is_err());
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(calls, f.trace());
 }

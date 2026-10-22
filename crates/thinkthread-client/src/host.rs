@@ -15,6 +15,16 @@ pub fn management_config_digest(c: &ManagementConfig) -> String {
         &json!({"executable":c.host_executable,"state":c.state_root,"runtime":c.runtime_root,"config":c.config_root,"cache":c.cache_root,"working":c.working_directory,"fs":c.fs_root,"home":c.home_directory,"path":c.executable_search_path,"environment":c.base_environment}),
     )
 }
+pub(crate) fn candidate_runtime_scope(c: &ManagementConfig) -> Result<String, SessionDomainError> {
+    let state = std::fs::canonicalize(&c.state_root)
+        .map_err(|_| host_unavailable("candidate Runtime state root unavailable"))?;
+    if state != c.state_root {
+        return Err(host_unavailable(
+            "candidate Runtime state root must be canonical",
+        ));
+    }
+    Ok(format!("management/state-v1:{}", state.to_string_lossy()))
+}
 fn store(r: &Arc<dyn SessionRepository>) -> Result<&dyn HostRepository, SessionDomainError> {
     r.host_repository()
         .ok_or_else(|| unsupported_joint("host_repository"))

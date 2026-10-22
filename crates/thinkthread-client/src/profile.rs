@@ -502,9 +502,26 @@ impl ProfileRouter {
         joint_transactions: bool,
         clock: Arc<dyn Clock>,
     ) -> Result<Arc<Self>, SessionDomainError> {
+        let mut runtime_states = BTreeMap::new();
+        for revision in &revisions {
+            if revision.profile.experimental_candidate_save.is_some() {
+                crate::host::candidate_runtime_scope(&revision.management)?;
+                let runtime = std::fs::canonicalize(&revision.management.runtime_root)
+                    .map_err(|_| denied())?;
+                if runtime_states
+                    .insert(runtime, revision.management.state_root.clone())
+                    .is_some_and(|old| old != revision.management.state_root)
+                {
+                    return Err(denied());
+                }
+            }
+        }
         let mut map = BTreeMap::new();
         for revision in revisions {
             let profile = &revision.profile;
+            if profile.experimental_candidate_save.is_some() {
+                crate::host::candidate_runtime_scope(&revision.management)?;
+            }
             if profile.deployment_id != guard.deployment_id() || map.contains_key(&profile.revision)
             {
                 return Err(denied());

@@ -194,10 +194,7 @@ pub(crate) async fn save(
             native_root_id: native_root,
             root_binding,
             root_generation: root.generation,
-            runtime_scope: format!(
-                "management/{}",
-                crate::host::management_config_digest(config)
-            ),
+            runtime_scope: crate::host::candidate_runtime_scope(config)?,
             policy,
         }),
         context,
@@ -253,6 +250,10 @@ async fn run(
 ) -> Result<JointCheckpointRecord, SessionDomainError> {
     let a = pending.admission;
     let original = repository.get_joint_operation(a.clone()).await?;
+    for (native, _) in &original.operation.native {
+        native.validate_candidate_identity()?;
+    }
+
     if let Some(JointPublication::Checkpoint { record }) = original.publication {
         return Ok(record);
     }
@@ -263,6 +264,9 @@ async fn run(
         .as_ref()
         .ok_or_else(failure)?
         .clone();
+    if c.runtime_scope != crate::host::candidate_runtime_scope(config)? {
+        return Err(failure());
+    }
     let client = match config.connect().await {
         Ok(client) => client,
         Err(_) => {
@@ -513,6 +517,7 @@ async fn step(
     c: &JointCandidatePrepareV1,
     config: &ManagementConfig,
 ) -> Result<JointNativeOutcome, SessionDomainError> {
+    n.validate_candidate_identity()?;
     #[cfg(test)]
     boundary("persisted", n).await;
     if sdk::operation_digest(client.context(), &n.method, &n.params).map_err(|_| failure())?
@@ -717,6 +722,23 @@ async fn step(
         let mut capture = None;
         let mut fresh = None;
         if n.method == "checkpoint.create" {
+            if result["kind"] != "created"
+                || result["checkpointId"].as_str().is_none_or(str::is_empty)
+            {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "verification",
+                    "succeeded",
+                    result,
+                    None,
+                    None,
+                    Some("main_effect_identity_mismatch".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
             let id = result["checkpointId"].as_str().ok_or_else(failure)?;
             let record = client
                 .checkpoints()
@@ -787,6 +809,29 @@ async fn step(
             });
             fresh = Some(value(&v)?);
         } else if n.method == "thinkthread.fork" {
+            if [
+                "thinkthreadId",
+                "sourceThinkthreadId",
+                "parentThinkthreadId",
+                "fsBranchId",
+            ]
+            .iter()
+            .any(|field| result[*field].as_str().is_none_or(str::is_empty))
+            {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "verification",
+                    "succeeded",
+                    result,
+                    None,
+                    None,
+                    Some("main_effect_identity_mismatch".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
             let id = result["thinkthreadId"].as_str().ok_or_else(failure)?;
             if id == c.source_native_id || id == c.native_root_id {
                 return Err(failure());
@@ -838,13 +883,30 @@ async fn step(
                 &config.fs_root,
                 n.method == "thinkthread.start",
             )?;
+            if n.method == "thinkthread.start" && result["thinkthreadId"] != j.target.id {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "verification",
+                    "succeeded",
+                    result,
+                    Some(value(&v)?),
+                    None,
+                    Some("main_effect_identity_mismatch".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
             if n.method == "thinkthread.stop"
                 && (!v.state.eq_ignore_ascii_case("stopped")
                     || !result["targets"].as_array().is_some_and(|ts| {
-                        ts.iter().any(|t| {
-                            t["thinkthreadId"] == j.target.id
-                                && (t["status"] == "stopped" || t["status"] == "already_stopped")
-                        })
+                        ts.len() == 1
+                            && ts.iter().any(|t| {
+                                t["thinkthreadId"] == j.target.id
+                                    && (t["status"] == "stopped"
+                                        || t["status"] == "already_stopped")
+                            })
                     }))
             {
                 observe(
@@ -862,6 +924,32 @@ async fn step(
                 return current_outcome(repo, a, n).await;
             }
             fresh = Some(value(&v)?);
+        }
+        if n.effect == NativeEffect::Remove {
+            let matches = if n.method == "checkpoint.remove" {
+                result["kind"] == "removed" && result["checkpointId"] == j.target.id
+            } else {
+                result["targets"].as_array().is_some_and(|targets| {
+                    targets
+                        .iter()
+                        .any(|t| t["thinkthreadId"] == j.target.id && t["status"] == "removed")
+                })
+            };
+            if !matches {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "verification",
+                    "succeeded",
+                    result,
+                    None,
+                    None,
+                    Some("main_effect_identity_mismatch".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
         }
         let result_out = result.clone();
         observe(
