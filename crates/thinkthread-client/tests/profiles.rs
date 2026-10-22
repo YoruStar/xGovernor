@@ -146,16 +146,16 @@ impl Fixture {
             Capability::OrdinaryCancel,
         ]);
         let release = ReleaseBinding {
-            public_sdk_commit: "881ff5d49395bfe53904c2da2f8d6403db1b42fd".into(),
-            release_version: "alpha11/0.1.0-25".into(),
+            public_sdk_commit: "95876aafd4e6cb04593e536b8117f63683434a09".into(),
+            release_version: "alpha12/0.1.0-26".into(),
             architecture: "aarch64-unknown-linux-gnu".into(),
-            rpm_sha256: "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59".into(),
+            rpm_sha256: "0fb551a810bade016106405872c6164b7bc9c38d653e0c8c33c5e0ca52370d89".into(),
             management_fingerprint:
-                "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6".into(),
+                "108b79fe36a3c321e292fdee278edcc5162f1e03eb443a5613f835b4f3b54737".into(),
             builtin_extension_version_ref: "builtin-xiaoo/v7".into(),
             endside_version_ref: "deployment/endside-sha256".into(),
             session_format_ref: "deployment/session-format".into(),
-            compatibility_evidence_ref: "alpha11/compatibility".into(),
+            compatibility_evidence_ref: "alpha12/compatibility".into(),
         };
         ExecutionProfile {
             profile_id: "research".into(),
@@ -172,12 +172,12 @@ impl Fixture {
                 "MODEL_API_KEY".into(),
                 "model-secret/v1".into(),
             )]),
-            release_ref: "alpha11".into(),
+            release_ref: "alpha12".into(),
             release,
             declaration: CapabilityDeclaration {
-                declaration_id: "alpha11/public-mappings".into(),
+                declaration_id: "alpha12/public-mappings".into(),
                 schema_version: 1,
-                release_ref: "alpha11".into(),
+                release_ref: "alpha12".into(),
                 public_contract_refs: BTreeSet::from(["management/v2".into()]),
                 operation_subset: operations.clone(),
                 usage_mode: UsageMode::Unknown,
@@ -186,7 +186,7 @@ impl Fixture {
                 observation_mode: ObservationMode::TerminalOnly,
                 evidence_refs: operations
                     .iter()
-                    .map(|c| (c.clone(), "alpha11/matching-evidence".into()))
+                    .map(|c| (c.clone(), "alpha12/matching-evidence".into()))
                     .collect(),
             },
             workload: Workload::Research,
@@ -205,7 +205,7 @@ impl Fixture {
                 principal: "operator".into(),
                 tenant_key: ADMIN_OWNER_REF.into(),
                 profile_revision: name.into(),
-                release_ref: "alpha11".into(),
+                release_ref: "alpha12".into(),
                 workload: Workload::Research,
                 capability_subset: operations,
                 expires_at_ms: 1000,
@@ -549,6 +549,150 @@ async fn fixed_release_checks_every_field_and_missing_value() {
         }
     }
 }
+#[tokio::test]
+async fn previous_release_fields_and_evidence_are_rejected_without_side_effects() {
+    let f = Fixture::new();
+    let _old = f.stored_with_pending().await;
+    for (field, value) in [
+        (
+            "public_sdk_commit",
+            "881ff5d49395bfe53904c2da2f8d6403db1b42fd",
+        ),
+        ("release_version", "alpha11/0.1.0-25"),
+        (
+            "rpm_sha256",
+            "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
+        ),
+        (
+            "management_fingerprint",
+            "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+        ),
+    ] {
+        let mut value_json = serde_json::to_value(f.profile("B")).unwrap();
+        value_json["release"][field] = json!(value);
+        let profile = ExecutionProfile::parse(&value_json.to_string()).unwrap();
+        f.reject(profile.clone(), field).await;
+        let mut manifest = f.manifest("B");
+        manifest.release = profile.release.clone();
+        assert!(revision_with_manifest(&f, profile, &manifest).is_err());
+    }
+    for field in ["release_ref", "declaration", "permit", "evidence"] {
+        let mut profile = f.profile("B");
+        match field {
+            "release_ref" => profile.release_ref = "alpha11".into(),
+            "declaration" => profile.declaration.release_ref = "alpha11".into(),
+            "permit" => profile.experiment_allowlist[0].release_ref = "alpha11".into(),
+            "evidence" => {
+                profile
+                    .declaration
+                    .evidence_refs
+                    .insert(Capability::Message, "alpha11/message".into());
+            }
+            _ => unreachable!(),
+        }
+        f.reject(profile.clone(), field).await;
+        let mut manifest = f.manifest("B");
+        manifest.release_ref = profile.release_ref.clone();
+        manifest.declaration = profile.declaration.clone();
+        if field != "permit" {
+            assert!(revision_with_manifest(&f, profile, &manifest).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn persisted_previous_release_configuration_cannot_be_rebound_or_recovered() {
+    let f = Fixture::new();
+    let old = f.stored_with_pending().await;
+    let original = old.repository().get("existing").await.unwrap().unwrap();
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let original_refs: String = db
+        .query_row(
+            "SELECT references_json FROM execution_configurations WHERE revision='A'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let previous_refs = original_refs
+        .replace("alpha12", "alpha11")
+        .replace("0.1.0-26", "0.1.0-25")
+        .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
+        .replace(
+            RPM_SHA256,
+            "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
+        )
+        .replace(
+            xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
+            "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+        );
+    let mut previous_profile = serde_json::to_value(f.profile("A")).unwrap();
+    previous_profile["enabled"] = json!(false);
+    let previous_profile: Value = serde_json::from_str(
+        &previous_profile
+            .to_string()
+            .replace("alpha12", "alpha11")
+            .replace("0.1.0-26", "0.1.0-25")
+            .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
+            .replace(
+                RPM_SHA256,
+                "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
+            )
+            .replace(
+                xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
+                "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+            ),
+    )
+    .unwrap();
+    let template = json!({"agent":{"kind":"profile","name":"fixture"},"fs":f.configurations["A"].fs_root,"models":[],"allowSharedFs":false});
+    let template: xgovernor_thinkthread_client::sdk::ThinkThreadCreateRequest =
+        serde_json::from_value(template).unwrap();
+    let previous_digest = host_digest(&json!({"profile":previous_profile,"create":template}));
+    db.execute(
+        "UPDATE execution_configurations SET references_json=?1, digest=?2 WHERE revision='A'",
+        rusqlite::params![previous_refs, previous_digest],
+    )
+    .unwrap();
+    drop(db);
+    let before = f.snapshot();
+    let trace = f.trace();
+    assert!(f.router(f.profile("A"), true).is_err());
+    assert_eq!(before, f.snapshot());
+    let router = f.router(f.profile("B"), true).unwrap();
+    let before = f.snapshot();
+    assert!(f.open(&router, "A", "new").await.is_err());
+    assert!(router
+        .ensure_attached(&original, router.repository())
+        .await
+        .is_err());
+    let pending = router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(router
+        .reconcile(pending[0].clone(), router.repository())
+        .await
+        .is_err());
+    assert_eq!(before, f.snapshot());
+    assert_eq!(trace, f.trace());
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let (digest, reread): (String, String) = db
+        .query_row(
+            "SELECT digest,references_json FROM execution_configurations WHERE revision='A'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(previous_digest, digest);
+    assert_eq!(previous_refs, reread);
+    assert_eq!(
+        router.repository().get("existing").await.unwrap(),
+        Some(original)
+    );
+    eprintln!("previous release SQLite references retained: {reread}");
+}
+
 #[tokio::test]
 async fn context_model_and_secret_versions_are_frozen_and_required() {
     let f = Fixture::new();
@@ -2056,7 +2200,7 @@ async fn matching_manifests_cannot_promote_unsupported_capabilities_or_old_evide
         p.declaration.operation_subset.insert(capability.clone());
         p.declaration
             .evidence_refs
-            .insert(capability.clone(), "alpha11/unsupported".into());
+            .insert(capability.clone(), "alpha12/unsupported".into());
         let mut manifest = f.manifest("B");
         manifest.declaration = p.declaration.clone();
         let before = f.snapshot();
@@ -3584,7 +3728,26 @@ async fn cancel_routes_by_original_revision_and_rejects_foreign_turns_without_a_
         )
         .await
         .is_err());
-    assert_eq!(f.trace(), before);
+    let sibling_connection = before
+        .iter()
+        .find(|entry| {
+            entry["method"] == "message.send"
+                && entry["params"]["recipientThinkthreadId"] == "native-B"
+        })
+        .unwrap()["connection"]
+        .clone();
+    let after = f.trace();
+    assert_eq!(&after[..before.len()], before.as_slice());
+    // The active sibling observer may poll on its already established connection.
+    for entry in &after[before.len()..] {
+        assert_eq!(entry["connection"], sibling_connection);
+        assert!(
+            (entry["method"] == "message.wait"
+                && entry["params"]["recipientThinkthreadId"] == "native-B")
+                || (entry["method"] == "thinkthread.get"
+                    && entry["params"]["thinkthreadId"] == "native-B")
+        );
+    }
     app.cancel(&ctx, "existing", Some(&turn.identity.turn_id))
         .await
         .unwrap();
@@ -4247,4 +4410,86 @@ async fn invalidated_sessions_replay_only_persisted_terminals() {
     assert_eq!(f.trace(), trace_after_replays);
     assert_eq!(owned_snapshot::database(&f.root.path().join("db")), before);
     eprintln!("invalidated replay: failed={failed_events:?}, cancelled={replayed_cancel:?}; zero additional Message operations and unchanged journal");
+}
+
+#[tokio::test]
+async fn optional_completion_preserves_message_admission_and_persisted_terminal() {
+    let mut expected = None;
+    for completion in [
+        Value::Null,
+        json!({"outcome":"exited","exitCode":0,"finishedAtMs":"1"}),
+        json!({"outcome":"cancelled","signal":15,"finishedAtMs":"2"}),
+        json!({"outcome":"start_failed","failureCode":"fixture","failureCategory":"execution","finishedAtMs":"3"}),
+        json!({"outcome":"runner_failed","finishedAtMs":"4"}),
+    ] {
+        let mut f = Fixture::new();
+        if !completion.is_null() {
+            f.configurations
+                .get_mut("A")
+                .unwrap()
+                .base_environment
+                .insert("XG_TEST_COMPLETION".into(), completion.to_string());
+        }
+        let view_control = f.root.path().join("view-control");
+        f.configurations
+            .get_mut("A")
+            .unwrap()
+            .base_environment
+            .insert(
+                "XG_TEST_VIEW_CONTROL".into(),
+                view_control.to_string_lossy().into(),
+            );
+        std::fs::write(&view_control, "Ready").unwrap();
+        let router = f.stored().await;
+        let session = router.repository().get("existing").await.unwrap().unwrap();
+        let request = serde_json::from_value(json!({"runtime_id":"existing","text":"return exactly kept-text.","client_request_id":"kept-id"})).unwrap();
+        let submission = router
+            .submit_turn(
+                f.ctx("A", "turn", "existing"),
+                session.clone(),
+                request,
+                "turn".into(),
+                router.repository(),
+            )
+            .await
+            .unwrap();
+        let terminal = submission.terminal.unwrap().await.unwrap();
+        assert_eq!(terminal.reply.as_deref(), Some("kept-text"));
+        let turn = router
+            .repository()
+            .get_joint_turn("existing".into(), "kept-id".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut value = serde_json::to_value(turn.terminal.unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("message_id");
+        assert!(value["completed_at_ms"].as_u64().unwrap() > 0);
+        value.as_object_mut().unwrap().remove("completed_at_ms");
+        if let Some(ref expected) = expected {
+            assert_eq!(&value, expected);
+        } else {
+            expected = Some(value);
+        }
+        let db = owned_snapshot::database(&f.root.path().join("db"));
+        let turns = serde_json::to_string(db.get("joint_turns").unwrap()).unwrap();
+        assert!(!turns.contains("completion"));
+        let owner = RootSessionOwner::new(f.configurations["A"].clone(), serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":f.configurations["A"].fs_root,"models":[],"allowSharedFs":false})).unwrap(), "A".into(),0,0,2000).unwrap();
+        std::fs::write(&view_control, "Processing").unwrap();
+        let before = f.snapshot();
+        let request = serde_json::from_value(
+            json!({"runtime_id":"existing","text":"rejected","client_request_id":"not-ready"}),
+        )
+        .unwrap();
+        assert!(owner
+            .submit_turn(
+                f.ctx("A", "turn", "existing"),
+                session,
+                request,
+                "rejected".into(),
+                router.repository()
+            )
+            .await
+            .is_err());
+        assert_eq!(before, f.snapshot());
+    }
 }

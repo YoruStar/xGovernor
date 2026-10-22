@@ -210,7 +210,12 @@ async fn missing_explicit_host_does_not_fall_back_to_discovery() {
 
 #[tokio::test]
 async fn incompatible_handshakes_and_refused_context_never_expose_operations() {
-    for scenario in ["bad-version", "bad-fingerprint", "bind-refused"] {
+    for scenario in [
+        "bad-version",
+        "bad-fingerprint",
+        "previous-fingerprint",
+        "bind-refused",
+    ] {
         let fixture = HostFixture::new(scenario);
         assert!(matches!(
             fixture.config.connect().await,

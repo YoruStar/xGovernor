@@ -56,7 +56,7 @@ while True:
         params = request["params"]
         respond(request, {
             "managementProtocolVersion": 3 if scenario == "bad-version" else 2,
-            "contractFingerprint": "0" * 64 if scenario == "bad-fingerprint" else params["contractFingerprint"],
+            "contractFingerprint": "0" * 64 if scenario == "bad-fingerprint" else "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6" if scenario == "previous-fingerprint" else params["contractFingerprint"],
             "hostVersion": "fixture", "hostBuildId": "fixture", "installationId": "fixture",
             "runtimeDefinitionSchemaRange": {"minimum": 1, "maximum": 1},
             "runtimeStateSchemaRange": {"minimum": 1, "maximum": 1},

@@ -23,9 +23,16 @@ def checkpoint_request(operation_id):
             "error":None,"acceptedAt":"1","finishedAt":"2","expiresAt":None}
 
 def view():
-    return {"thinkthreadId": root, "rootId": root, "state": state,
+    value = {"thinkthreadId": root, "rootId": root, "state": state,
             "sessionState": "Processing" if scenario == "owner-message-not-ready" else "Ready", "agent": "fixture", "fs": os.environ.get("XG_TEST_FS", "/fixture"),
             "contentRevision": "1", "needsRecovery": scenario == "needs-recovery"}
+
+    control_path = os.environ.get("XG_TEST_VIEW_CONTROL")
+    if control_path:
+        with open(control_path) as control: value["sessionState"] = control.read()
+    completion = os.environ.get("XG_TEST_COMPLETION")
+    if completion: value["completion"] = json.loads(completion)
+    return value
 
 def handle(params):
     return {"scope": "thinkthread", "operationId": params["operationId"],

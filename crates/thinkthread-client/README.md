@@ -1,8 +1,8 @@
 # ThinkThread Management client
 
-This crate provides a Host-side client for the pinned alpha11 Management SDK
-(`2.2.0`, protocol v2, Git revision
-`881ff5d49395bfe53904c2da2f8d6403db1b42fd`). It requires Rust 1.89 or newer.
+This crate provides a Host-side client for the pinned alpha12 Management SDK
+(`2.3.0`, protocol v2, Git revision
+`95876aafd4e6cb04593e536b8117f63683434a09`). It requires Rust 1.89 or newer.
 The default server does not assemble it as an execution backend.
 
 Construct `ManagementConfig` with an explicit Management Host executable,
@@ -52,7 +52,7 @@ model and executable references must already be provisioned in an isolated
 matching deployment. Environment values are read only for the named
 `context.environmentKeys`; do not put credential values in the JSON.
 
-Use a matching alpha11 installation and the Linux 6.12+ validation baseline.
+Use a matching alpha12 installation and the Linux 6.12+ validation baseline.
 The probe does not install a Runtime, create profiles, select a fallback Host,
 or infer binary provenance from a filename. Keep the selected environment and
 model credential files protected.
@@ -197,7 +197,7 @@ allowlist entry for the authenticated principal, tenant, revision, release,
 workload and capability subset. Administrator status alone grants no exception.
 Each Message open/turn and Host operation must itself appear in both the fixed
 declaration and its matching permit, even when workload requirements are empty.
-Evidence references must identify the fixed alpha11 release.
+Evidence references must identify the fixed alpha12 release.
 Research configuration must explicitly disable token fuse and retain finite wall
 and expansion bounds. Default MCTS workloads and `production_candidate` are
 refused. Required usage, hard policies, isolation, images, complete event streams

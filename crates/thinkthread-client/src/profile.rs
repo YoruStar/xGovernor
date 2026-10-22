@@ -12,8 +12,8 @@ use std::{
 };
 use xgovernor_core::*;
 
-pub const SDK_COMMIT: &str = "881ff5d49395bfe53904c2da2f8d6403db1b42fd";
-pub const RPM_SHA256: &str = "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59";
+pub const SDK_COMMIT: &str = "95876aafd4e6cb04593e536b8117f63683434a09";
+pub const RPM_SHA256: &str = "0fb551a810bade016106405872c6164b7bc9c38d653e0c8c33c5e0ca52370d89";
 fn denied() -> SessionDomainError {
     unsupported_joint("execution_profile")
 }
@@ -40,7 +40,7 @@ pub struct ReleaseBinding {
 impl ReleaseBinding {
     fn validate(&self) -> Result<(), SessionDomainError> {
         if self.public_sdk_commit != SDK_COMMIT
-            || self.release_version != "alpha11/0.1.0-25"
+            || self.release_version != "alpha12/0.1.0-26"
             || self.architecture != "aarch64-unknown-linux-gnu"
             || self.rpm_sha256 != RPM_SHA256
             || self.management_fingerprint != EXPECTED_CONTRACT_FINGERPRINT
@@ -268,7 +268,7 @@ impl ExecutionProfile {
             || !safe_ref(&self.deployment_id)
             || !safe_ref(&self.context_ref)
             || !safe_ref(&self.tt_profile_ref)
-            || self.release_ref != "alpha11"
+            || self.release_ref != "alpha12"
             || !safe_ref(&declaration.declaration_id)
             || declaration.public_contract_refs.is_empty()
             || !declaration.public_contract_refs.iter().all(|v| safe_ref(v))
@@ -294,7 +294,7 @@ impl ExecutionProfile {
             || declaration
                 .evidence_refs
                 .values()
-                .any(|v| !safe_ref(v) || !v.starts_with("alpha11/"))
+                .any(|v| !safe_ref(v) || !v.starts_with("alpha12/"))
         {
             return Err(denied());
         }

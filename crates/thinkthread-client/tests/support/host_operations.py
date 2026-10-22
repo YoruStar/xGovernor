@@ -63,6 +63,7 @@ while True:
                     'state': 'Running', 'sessionState': 'Ready', 'agent': 'fixture', 'fs': os.environ['XG_TEST_FS'],
                     'fsBranchId': 'other-branch' if scenario == 'get-wrong-branch' or (current.get('postcondition_read_seen') and current.get('postcondition_wrong_branch')) else 'private-branch',
                     'fsBranchState': current.get('postcondition_branch_state', 'attached') if current.get('postcondition_read_seen') else 'attached',
+                    **({'completion': current['completion']} if current.get('completion') is not None else {}),
                     'contentRevision': str(current.get('revision', '1')), 'needsRecovery': bool(current.get('postcondition_read_seen') and current.get('postcondition_needs_recovery'))})
     elif method == 'thinkthread.read':
         if current.get('postcondition_read_error'):

@@ -172,7 +172,7 @@ impl Fixture {
             schema_version: 1,
             configuration_revision: "fixed".into(),
             deployment_id: "fixture".into(),
-            backend_release_ref: "alpha11 fixture; no native evidence".into(),
+            backend_release_ref: "alpha12/0.1.0-26".into(),
             sdk_fingerprint: sdk::MANAGEMENT_CONTRACT_FINGERPRINT.into(),
             frozen_host_config_digest: management_config_digest(&config),
             evidence_refs: vec!["typed-transport-fixture".into()],
@@ -2432,7 +2432,6 @@ async fn accepted_mutation_rejections_query_only_original_identity_and_require_p
             "failed-directory-get-error",
             "failed-directory-wrong-branch",
             "failed-directory-missing-branch-state",
-            "failed-directory-unpinned",
             "needs_recovery",
             "in_progress",
             "accepted",
@@ -2444,9 +2443,6 @@ async fn accepted_mutation_rejections_query_only_original_identity_and_require_p
             "missing-completed",
         ] {
             let f = Fixture::new().await;
-            if case != "failed-directory-unpinned" {
-                f.conn().execute("UPDATE joint_host_targets SET policy_json=json_set(policy_json,'$.backend_release_ref','alpha11/0.1.0-25')",[]).unwrap();
-            }
             let bytes = vec![0, 255, 7];
             let state = match case {
                 "in_progress" => "running",
@@ -2748,11 +2744,11 @@ mod execution_profiles {
             "ordinary_cancel"
         ]);
         let p:ExecutionProfile=serde_json::from_value(json!({
-            "profile_id":"host-research","revision":"fixed","owner_kind":"candidate-fixture","runtime_kind":"fixture","backing_schema":"joint_v1","deployment_id":"fixture","context_ref":"context/fixed","context_digest":management_config_digest(&f.config),"tt_profile_ref":"builtin-profile/fixed","model_refs":["model/fixed"],"secret_version_refs":{},"release_ref":"alpha11",
-            "release":{"public_sdk_commit":SDK_COMMIT,"release_version":"alpha11/0.1.0-25","architecture":"aarch64-unknown-linux-gnu","rpm_sha256":RPM_SHA256,"management_fingerprint":sdk::MANAGEMENT_CONTRACT_FINGERPRINT,"builtin_extension_version_ref":"builtin-xiaoo/v7","endside_version_ref":"deployment/endside","session_format_ref":"deployment/session-format","compatibility_evidence_ref":"alpha11/compatible"},
-            "declaration":{"declaration_id":"alpha11/public-mappings","schema_version":1,"release_ref":"alpha11","public_contract_refs":["management/v2"],"operation_subset":operations,"usage_mode":"unknown","policy_subset":"empty","cancel_mode":"ordinary_checkpoint_required","observation_mode":"terminal_only","evidence_refs":{"message":"alpha11/message","host_read":"alpha11/host-read","host_write":"alpha11/host-write","host_exec":"alpha11/host-exec","ordinary_cancel":"alpha11/cancel"}},
+            "profile_id":"host-research","revision":"fixed","owner_kind":"candidate-fixture","runtime_kind":"fixture","backing_schema":"joint_v1","deployment_id":"fixture","context_ref":"context/fixed","context_digest":management_config_digest(&f.config),"tt_profile_ref":"builtin-profile/fixed","model_refs":["model/fixed"],"secret_version_refs":{},"release_ref":"alpha12",
+            "release":{"public_sdk_commit":SDK_COMMIT,"release_version":"alpha12/0.1.0-26","architecture":"aarch64-unknown-linux-gnu","rpm_sha256":RPM_SHA256,"management_fingerprint":sdk::MANAGEMENT_CONTRACT_FINGERPRINT,"builtin_extension_version_ref":"builtin-xiaoo/v7","endside_version_ref":"deployment/endside","session_format_ref":"deployment/session-format","compatibility_evidence_ref":"alpha12/compatible"},
+            "declaration":{"declaration_id":"alpha12/public-mappings","schema_version":1,"release_ref":"alpha12","public_contract_refs":["management/v2"],"operation_subset":operations,"usage_mode":"unknown","policy_subset":"empty","cancel_mode":"ordinary_checkpoint_required","observation_mode":"terminal_only","evidence_refs":{"message":"alpha12/message","host_read":"alpha12/host-read","host_write":"alpha12/host-write","host_exec":"alpha12/host-exec","ordinary_cancel":"alpha12/cancel"}},
             "workload":"research","role":"research","policy":{},"required_capabilities":["host_read"],"research_limits":{"token_fuse_enabled":false,"wall_timeout_ms":1000,"expansion_bound":10},"enabled":true,"admission_mode":"experiment",
-            "experiment_allowlist":[{"approval_ref":"research/approval","principal":"fixture","tenant_key":"tenant/a","profile_revision":"fixed","release_ref":"alpha11","workload":"research","capability_subset":operations,"expires_at_ms":1000}]
+            "experiment_allowlist":[{"approval_ref":"research/approval","principal":"fixture","tenant_key":"tenant/a","profile_revision":"fixed","release_ref":"alpha12","workload":"research","capability_subset":operations,"expires_at_ms":1000}]
         })).unwrap();
         let manifest = DeploymentManifest {
             host_sha256: host_bytes_digest(&std::fs::read(&f.config.host_executable).unwrap()),
@@ -3070,4 +3066,112 @@ async fn cancelled_workspace_cannot_publish_artifact_evidence_after_host_complet
         .await
         .unwrap()
         .unsettled());
+}
+
+#[tokio::test]
+async fn previous_release_host_records_reject_prepare_and_recovery_unchanged() {
+    for (field, value) in [
+        ("backend_release_ref", "alpha11/0.1.0-25"),
+        ("backend_release_ref", "unverified/release"),
+        (
+            "sdk_fingerprint",
+            "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+        ),
+    ] {
+        let f = Fixture::new().await;
+        f.scenario("drop");
+        let access = f.access("persisted", write(vec![1])).await.unwrap();
+        assert!(access.backend.write_host(write(vec![1])).await.is_err());
+        drop(access);
+        let target_path = format!("$.{field}");
+        let intent_path = format!("$.prepared.policy.{field}");
+        f.conn()
+            .execute(
+                "UPDATE joint_host_targets SET policy_json=json_set(policy_json,?1,?2)",
+                rusqlite::params![target_path, value],
+            )
+            .unwrap();
+        f.conn()
+            .execute(
+                "UPDATE joint_host_intents SET body=json_set(body,?1,?2)",
+                rusqlite::params![intent_path, value],
+            )
+            .unwrap();
+        let before = f.snapshot();
+        let trace = f.trace();
+        assert!(f.access("new", read()).await.is_err());
+        assert!(f
+            .owner()
+            .recover_host("persisted".into(), repository(&f.root.path().join("db")))
+            .await
+            .is_err());
+        assert_eq!(before, f.snapshot());
+        assert_eq!(trace, f.trace());
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let target: String = db
+            .query_row("SELECT policy_json FROM joint_host_targets", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let intent: String = db
+            .query_row(
+                "SELECT body FROM joint_host_intents WHERE intent_id='persisted'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&target).unwrap()[field],
+            value
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&intent).unwrap()["prepared"]["policy"][field],
+            value
+        );
+        eprintln!("previous Host SQLite rows retained: {target} {intent}");
+    }
+}
+
+#[tokio::test]
+async fn optional_completion_does_not_change_host_results_or_artifact_records() {
+    let f = Fixture::new().await;
+    let mut expected = None;
+    let mut expected_failure_view = None;
+    for (index, completion) in [
+        Value::Null,
+        json!({"outcome":"exited","exitCode":0,"finishedAtMs":"1"}),
+        json!({"outcome":"cancelled","signal":15,"finishedAtMs":"2"}),
+        json!({"outcome":"start_failed","failureCode":"fixture","failureCategory":"execution","finishedAtMs":"3"}),
+        json!({"outcome":"runner_failed","finishedAtMs":"4"}),
+    ].into_iter().enumerate() {
+        std::fs::write(f.root.path().join("state.json"), b"{}").unwrap();
+        f.state(json!({"completion":completion}));
+        let request = write(vec![0, 255, 3]);
+        let write_access = f.access(&format!("write-{index}"), request.clone()).await.unwrap();
+        let written = write_access.backend.write_host(request).await.unwrap();
+        let read_access = f.access(&format!("read-{index}"), read()).await.unwrap();
+        let bytes = read_access.backend.files().read_bytes(ReadBytesRequest { path: BackendPath("artifact".into()) }).await.unwrap();
+        let execute_access = f.access(&format!("exec-{index}"), execute(exec())).await.unwrap();
+        let output = execute_access.backend.exec().exec(exec()).await.unwrap();
+        let intent = f.intent(&format!("read-{index}")).await;
+        let artifact = intent.artifact_evidence.unwrap();
+        let observed = json!({"written":written,"bytes":bytes,"output":{"stdout":output.stdout,"stderr":output.stderr,"exit_code":output.exit_code,"timed_out":output.timed_out},"artifact":{
+            "length":artifact.byte_length,"hash":artifact.sha256,"revision":artifact.content_revision_after,
+            "child":artifact.native_child_id,"branch":artifact.branch_id
+        }});
+        if let Some(ref expected) = expected { assert_eq!(&observed, expected); }
+        else { expected = Some(observed); }
+        f.state(json!({"completion":completion,"scenario":"accepted-error","error_code":"FileOperationFailed","delivery":"accepted","query_state":"failed","postcondition_read_error":"FileOperationFailed","postcondition_read_message":"filesystem branch: invalid execution policy: only regular file reads are supported"}));
+        let request = write(vec![1]);
+        let access = f.access(&format!("failed-{index}"), request.clone()).await.unwrap();
+        assert!(access.backend.write_host(request).await.is_err());
+        let failed = f.intent(&format!("failed-{index}")).await;
+        assert_eq!(failed.state, "failed");
+        assert!(failed.blocker_id.is_none());
+        let view = failed.recovery_evidence.iter().find(|e|e["kind"]=="failed_write_postcondition").unwrap()["observation"]["branch"]["view"].clone();
+        if let Some(ref expected) = expected_failure_view { assert_eq!(&view, expected); }
+        else { expected_failure_view = Some(view); }
+        let persisted = serde_json::to_string(&owned_snapshot::database(&f.root.path().join("db"))).unwrap();
+        assert!(!persisted.contains("completion"));
+    }
 }

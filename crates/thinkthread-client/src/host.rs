@@ -60,6 +60,7 @@ impl CandidateHostOwner {
         p.validate()?;
         if p.configuration_revision != self.revision
             || p.sdk_fingerprint != sdk::MANAGEMENT_CONTRACT_FINGERPRINT
+            || p.backend_release_ref != "alpha12/0.1.0-26"
             || p.frozen_host_config_digest != management_config_digest(&self.config)
         {
             return Err(host_unavailable("frozen Host configuration or SDK changed"));
@@ -660,7 +661,7 @@ impl CandidateHostBackend {
                     }
                     Err(error) => {
                         let recognized = matches!(&error, sdk::ManagementError::Rejected(body)
-                            if self.prepared.policy.backend_release_ref == "alpha11/0.1.0-25"
+                            if self.prepared.policy.backend_release_ref == "alpha12/0.1.0-26"
                                 && body.code == "FileOperationFailed"
                                 && body.delivery == sdk::Delivery::NotSent
                                 && body.details.is_none()
@@ -675,11 +676,17 @@ impl CandidateHostBackend {
                                 })
                                 .await
                             {
-                                Ok(view) => (
-                                    self.verify_view(&view).is_ok()
-                                        && view.fs_branch_state.as_deref() == Some("attached"),
-                                    json!({"view":view}),
-                                ),
+                                Ok(view) => {
+                                    let healthy = self.verify_view(&view).is_ok()
+                                        && view.fs_branch_state.as_deref() == Some("attached");
+                                    let mut evidence = json!({"view":view});
+                                    // Preserve the current-view evidence schema across SDK additions.
+                                    evidence["view"]
+                                        .as_object_mut()
+                                        .unwrap()
+                                        .remove("completion");
+                                    (healthy, evidence)
+                                }
                                 Err(error) => (false, json!({"error":error.to_string()})),
                             }
                         } else {
