@@ -133,6 +133,7 @@ impl JointSessionLifecycle for CandidateHostOwner {
             let digest = sdk::operation_digest(client.context(), &method, &params)
                 .map_err(|_| host_invalid("Host SDK digest failed"))?;
             native.push(JointNativeIntent {
+                journal: None,
                 step: format!("host-{}", native.len()),
                 operation_id: uuid::Uuid::new_v4().to_string(),
                 digest,

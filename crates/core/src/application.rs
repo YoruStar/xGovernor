@@ -3429,6 +3429,15 @@ pub trait SessionRepository: Send + Sync {
     fn host_repository(&self) -> Option<&dyn crate::HostRepository> {
         None
     }
+    fn supports_joint_candidate_transactions(&self) -> bool {
+        false
+    }
+    async fn get_joint_operation(
+        &self,
+        _admission: crate::JointAdmission,
+    ) -> Result<crate::JointOperationRecordV1, SessionDomainError> {
+        Err(crate::unsupported_joint("operation_lookup"))
+    }
     fn supports_joint_transactions(&self) -> bool {
         false
     }

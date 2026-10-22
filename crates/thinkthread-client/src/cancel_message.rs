@@ -104,6 +104,7 @@ impl RootSessionOwner {
                 .prepare_joint_cancel_native(
                     pending.admission.clone(),
                     JointNativeIntent {
+                        journal: None,
                         step: "cancel".into(),
                         operation_id: uuid::Uuid::new_v4().to_string(),
                         method: "message.cancel".into(),
@@ -161,6 +162,8 @@ impl RootSessionOwner {
                                 pending.admission.clone(),
                                 native,
                                 JointNativeOutcome {
+                                    query_attempts: 0,
+                                    observations: vec![],
                                     state: NativeOperationState::NotSent,
                                     resources: vec![],
                                     payload: serde_json::json!({"delivery":"not_sent"}),
@@ -220,6 +223,8 @@ impl RootSessionOwner {
                 pending.admission.clone(),
                 native,
                 JointNativeOutcome {
+                    query_attempts: 0,
+                    observations: vec![],
                     state,
                     resources: vec![],
                     payload: result,
@@ -256,6 +261,7 @@ impl RootSessionOwner {
                     .ok_or_else(unresolved)?
                     .clone(),
                 JointNativeIntent {
+                    journal: None,
                     step: "checkpoint_boundary".into(),
                     operation_id,
                     digest,

@@ -426,8 +426,8 @@ impl HostRepository for SqliteSessionRepository {
             let changed=tx.execute("UPDATE joint_fences SET epoch=epoch+1,holder=?1 WHERE kind='source' AND id=?2 AND root_id=?3 AND tenant_key=?4 AND holder IS NULL",params![c.intent_id,t.public_runtime_id,t.root_id,t.tenant_key])?;
             if changed!=1 {return Err(conflict("Host source is fenced"));}
             let epoch=tx.query_row("SELECT epoch FROM joint_fences WHERE kind='source' AND id=?1",[&t.public_runtime_id],|r|r.get(0))?;
-            let admission=JointAdmission {intent_id:c.intent_id.clone(),binding:t.live_binding.clone(),generation:t.binding_generation,root_epoch,source_epoch:Some(epoch)};
-            let request=JointPrepareRequest {context:c.clone(),binding:t.live_binding.clone(),root_id:t.root_id.clone(),source_id:t.public_runtime_id.clone(),exclusive_root:false,parent_binding:None,reservations:vec![],native:prepared.native.clone(),publication_input:None,turn:None};
+            let admission=JointAdmission { candidate_epoch: None, intent_id:c.intent_id.clone(),binding:t.live_binding.clone(),generation:t.binding_generation,root_epoch,source_epoch:Some(epoch)};
+            let request=JointPrepareRequest { candidate: None, context:c.clone(),binding:t.live_binding.clone(),root_id:t.root_id.clone(),source_id:t.public_runtime_id.clone(),exclusive_root:false,parent_binding:None,reservations:vec![],native:prepared.native.clone(),publication_input:None,turn:None};
             tx.execute("INSERT INTO joint_operations VALUES(?1,?2,?3,?4,?5,'prepared',NULL)",params![c.intent_id,encode(&request)?,encode(&admission)?,t.live_binding.binding_id,t.tenant_key])?;
             for n in &prepared.native {tx.execute("INSERT INTO joint_native_steps VALUES(?1,?2,?3,?4,?5,NULL)",params![c.intent_id,n.step,n.operation_id,n.digest,encode(n)?])?;}
             tx.execute("INSERT INTO joint_host_allocations VALUES(?1,?2,?3,'reserved')",params![c.intent_id,t.owner_ref,prepared.request.reserved_bytes()])?;
@@ -462,7 +462,7 @@ impl HostRepository for SqliteSessionRepository {
             h.state="executing".into();
             h.blocker_id=Some(format!("host:{}:unsettled",access.admission.intent_id));
             if !matches!(h.prepared.request,HostCanonicalRequestV1::Read{..}) {
-                let n=&h.prepared.native[step];let unknown=JointNativeOutcome {state:NativeOperationState::Unknown,resources:vec![],payload:json!({"delivery":"sent_unknown"})};
+                let n=&h.prepared.native[step];let unknown=JointNativeOutcome { query_attempts: 0,  observations: vec![], state:NativeOperationState::Unknown,resources:vec![],payload:json!({"delivery":"sent_unknown"})};
                 tx.execute("UPDATE joint_native_steps SET outcome_json=?1 WHERE intent_id=?2 AND step=?3 AND outcome_json IS NULL",params![encode(&unknown)?,access.admission.intent_id,n.step])?;
                 tx.execute("UPDATE joint_host_workspace SET epoch=epoch+1,dirty=1,active_intent=?1 WHERE binding_id=?2 AND generation=?3",params![access.admission.intent_id,access.admission.binding.binding_id,access.admission.generation])?;
             }
@@ -520,6 +520,8 @@ impl HostRepository for SqliteSessionRepository {
                     return Err(conflict("native history is immutable"));
                 }
                 let native = JointNativeOutcome {
+                    query_attempts: 0,
+                    observations: vec![],
                     state: observation.state.clone(),
                     resources: vec![],
                     payload: observation

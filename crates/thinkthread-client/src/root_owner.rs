@@ -112,6 +112,7 @@ impl RootSessionOwner {
         let digest = sdk::operation_digest(client.context(), method, &params)
             .map_err(|_| unavailable("native intent encoding failed"))?;
         Ok(JointNativeIntent {
+            journal: None,
             step: step.into(),
             operation_id: uuid::Uuid::new_v4().to_string(),
             digest,
@@ -525,6 +526,8 @@ impl RootSessionOwner {
                     native.operation_id.clone(),
                     native.digest.clone(),
                     JointNativeOutcome {
+                        query_attempts: 0,
+                        observations: vec![],
                         state: NativeOperationState::Completed,
                         resources: vec![root.clone()],
                         payload: json!({"absent":true}),
@@ -691,6 +694,7 @@ impl JointSessionLifecycle for RootSessionOwner {
                 .await
                 .map_err(|_| unavailable("Management preflight close failed"))?;
             let mut request = JointPrepareRequest {
+                candidate: None,
                 turn: None,
                 context,
                 binding: binding.clone(),

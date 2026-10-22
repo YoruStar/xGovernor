@@ -183,7 +183,7 @@ impl SqliteSessionRepository {
             let (request,stage,_)=operation(tx,&admission)?;
             if stage=="settled" {return Ok(false);}
             check_fences(tx,&request,&admission)?;
-            let unknown=JointNativeOutcome {state:NativeOperationState::Unknown,resources:vec![],payload:serde_json::json!({"delivery":"sent_unknown"})};
+            let unknown=JointNativeOutcome { query_attempts: 0,  observations: vec![], state:NativeOperationState::Unknown,resources:vec![],payload:serde_json::json!({"delivery":"sent_unknown"})};
             Ok(tx.execute("UPDATE joint_turn_cancels SET outcome_json=?1 WHERE intent_id=?2 AND native_json IS NOT NULL AND outcome_json IS NULL",params![encode(&unknown)?,admission.intent_id])?==1)
         }).await
     }

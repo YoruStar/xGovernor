@@ -92,6 +92,7 @@ impl RootSessionOwner {
             .map_err(|_| unavailable("Management close failed"))?;
         let admission = repository
             .prepare_joint_operation(JointPrepareRequest {
+                candidate: None,
                 context,
                 binding,
                 root_id: state.creation.root_id,
@@ -102,6 +103,7 @@ impl RootSessionOwner {
                 publication_input: None,
                 turn: Some(identity.clone()),
                 native: vec![JointNativeIntent {
+                    journal: None,
                     step: "message".into(),
                     operation_id: uuid::Uuid::new_v4().to_string(),
                     digest,

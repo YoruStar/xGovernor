@@ -735,6 +735,8 @@ async fn partial_create_identity_survives_empty_outcomes_and_restart_compensatio
                 native.operation_id.clone(),
                 native.digest.clone(),
                 JointNativeOutcome {
+                    query_attempts: 0,
+                    observations: vec![],
                     state: NativeOperationState::Accepted,
                     resources: vec![root.clone()],
                     payload: json!({"partial":"first"}),
@@ -748,6 +750,8 @@ async fn partial_create_identity_survives_empty_outcomes_and_restart_compensatio
                 native.operation_id.clone(),
                 native.digest.clone(),
                 JointNativeOutcome {
+                    query_attempts: 0,
+                    observations: vec![],
                     state: NativeOperationState::Unknown,
                     resources: vec![],
                     payload: json!({"result":null}),
@@ -776,6 +780,8 @@ async fn partial_create_identity_survives_empty_outcomes_and_restart_compensatio
             native.operation_id.clone(),
             native.digest.clone(),
             JointNativeOutcome {
+                query_attempts: 0,
+                observations: vec![],
                 state: NativeOperationState::Failed,
                 resources: vec![],
                 payload: json!({"terminal":"failed"}),
@@ -800,6 +806,8 @@ async fn partial_create_identity_survives_empty_outcomes_and_restart_compensatio
                 native.operation_id.clone(),
                 native.digest.clone(),
                 JointNativeOutcome {
+                    query_attempts: 0,
+                    observations: vec![],
                     state: NativeOperationState::Unknown,
                     resources: vec![],
                     payload: json!({})

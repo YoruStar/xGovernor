@@ -398,6 +398,8 @@ impl<'a> DurableManagementOperation<'a> {
                 ));
             }
             let outcome = JointNativeOutcome {
+                query_attempts: 0,
+                observations: vec![],
                 state,
                 resources,
                 payload: json!({"result":result}),
@@ -445,6 +447,8 @@ impl<'a> DurableManagementOperation<'a> {
             vec![]
         };
         let outcome = JointNativeOutcome {
+            query_attempts: 0,
+            observations: vec![],
             state,
             resources,
             payload: json!({"result":result}),

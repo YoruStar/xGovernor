@@ -409,13 +409,29 @@ impl DeploymentGuard {
         protected.extend(values.into_iter().filter(|s| !s.is_empty()));
         Ok(())
     }
-    fn install_content_guard(
+    pub(crate) fn install_content_guard(
         &self,
         repository: &SqliteSessionRepository,
     ) -> Result<(), SessionDomainError> {
         use rusqlite::{functions::FunctionFlags, types::ValueRef};
         let values = self.protected_values.clone();
         let connection = repository.conn.lock().map_err(|_| unavailable())?;
+        // Schema extensions must refresh both content and aggregate byte guards.
+        let triggers: Vec<String> = connection
+            .prepare("SELECT name FROM sqlite_temp_master WHERE type='trigger' AND (name IN ('bind_execution_admission','operation_capacity') OR name GLOB 'content_guard_[0-9]*' OR name GLOB 'data_capacity_[0-9]*')")
+            .map_err(|_| unavailable())?
+            .query_map([], |r| r.get(0))
+            .map_err(|_| unavailable())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|_| unavailable())?;
+        for trigger in triggers {
+            connection
+                .execute_batch(&format!(
+                    "DROP TRIGGER temp.\"{}\"",
+                    trigger.replace('"', "\"\"")
+                ))
+                .map_err(|_| unavailable())?;
+        }
         connection
             .create_scalar_function(
                 "safe_deployment_content",
@@ -884,6 +900,7 @@ mod tests {
             checkpoint_id: None,
         };
         let native = JointNativeIntent {
+            journal: None,
             step: "create".into(),
             operation_id: uuid::Uuid::new_v4().to_string(),
             digest: "0".repeat(64),
@@ -893,6 +910,7 @@ mod tests {
             compensation: false,
         };
         let request = JointPrepareRequest {
+            candidate: None,
             context,
             binding: binding.clone(),
             root_id: "original-root".into(),
@@ -916,6 +934,7 @@ mod tests {
             turn: None,
         };
         let admission = JointAdmission {
+            candidate_epoch: None,
             intent_id: "original-open".into(),
             binding: binding.clone(),
             generation: 1,
@@ -974,6 +993,8 @@ mod tests {
                 pending.native[0].digest,
                 serde_json::to_string(&pending.native[0]).unwrap(),
                 serde_json::to_string(&JointNativeOutcome {
+                    query_attempts: 0,
+                    observations: vec![],
                     state: NativeOperationState::Unknown,
                     resources: vec![],
                     payload: serde_json::json!({"delivery":"sent_unknown"})
@@ -1061,6 +1082,67 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    #[test]
+    fn candidate_schema_extension_keeps_content_and_byte_guards() {
+        let f = Fixture::new();
+        let guard = f.guard();
+        guard
+            .protect_values(["protected-candidate-value".into()])
+            .unwrap();
+        let policy = crate::JointCandidateCountPolicyV1 {
+            policy_ref: "counts/v1".into(),
+            limits: [
+                "root",
+                "live_child",
+                "backing_child",
+                "retained_checkpoint",
+                "proof_checkpoint",
+                "pending_child",
+            ]
+            .into_iter()
+            .map(|kind| (kind.into(), 4))
+            .collect(),
+            retained_per_runtime: 8,
+            retained_per_source: 4,
+            active_per_runtime: 2,
+            active_per_target: 1,
+            max_primary_attempts: 8,
+            max_observations: 32,
+        };
+        let repo = guard
+            .repository(budget(4))
+            .unwrap()
+            .with_joint_candidate_transactions(policy)
+            .unwrap();
+        let conn = repo.conn.lock().unwrap();
+        let error = conn
+            .execute(
+                "UPDATE joint_candidate_schema SET checksum='protected-candidate-value'",
+                [],
+            )
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("protected deployment content rejected"));
+        for table in [
+            "joint_candidate_schema",
+            "joint_candidates_v1",
+            "joint_candidate_allocations_v1",
+            "joint_cleanup_items_v1",
+        ] {
+            let guards: u32 = conn.query_row("SELECT count(*) FROM sqlite_temp_master WHERE type='trigger' AND tbl_name=?1 AND (name LIKE 'content_guard_%' OR name LIKE 'data_capacity_%')", [table], |r| r.get(0)).unwrap();
+            assert_eq!(guards, 4, "{table}");
+        }
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_temp_master WHERE name='data_capacity_0_INSERT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("main.\"joint_cleanup_items_v1\""));
+    }
+
     #[test]
     fn writer_child() {
         let Some(path) = std::env::var_os("WRITER_TEST_DB") else {

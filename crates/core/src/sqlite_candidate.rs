@@ -1,0 +1,723 @@
+//! Candidate bookkeeping shares the Session database and its writer transaction.
+use crate::{sqlite_joint::*, *};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+const SCHEMA: &str = "
+CREATE TABLE joint_candidate_schema(version INTEGER PRIMARY KEY CHECK(version=1),checksum TEXT NOT NULL);
+CREATE TABLE joint_candidates_v1(binding_id TEXT PRIMARY KEY REFERENCES joint_bindings(id),generation INTEGER NOT NULL,public_checkpoint_id TEXT NOT NULL UNIQUE,save_intent_id TEXT NOT NULL UNIQUE REFERENCES joint_operations(id),root_binding_id TEXT NOT NULL REFERENCES joint_bindings(id),root_generation INTEGER NOT NULL,lifecycle_parent_id TEXT NOT NULL,provenance_json TEXT NOT NULL,backing_id TEXT UNIQUE,backing_branch_id TEXT,paired_checkpoint_id TEXT UNIQUE,source_proof_checkpoint_id TEXT UNIQUE,state TEXT NOT NULL,verification_json TEXT NOT NULL,blocker_json TEXT);
+CREATE TABLE joint_candidate_allocations_v1(intent_id TEXT NOT NULL REFERENCES joint_operations(id),allocation_key TEXT NOT NULL,binding_id TEXT NOT NULL REFERENCES joint_bindings(id),generation INTEGER NOT NULL,kind TEXT NOT NULL,runtime_scope TEXT NOT NULL,source_key TEXT,target_key TEXT,state TEXT NOT NULL CHECK(state IN ('reserved','owned','released')),native_kind TEXT,native_id TEXT,origin_step TEXT,release_step TEXT,release_evidence_json TEXT,PRIMARY KEY(intent_id,allocation_key));
+CREATE UNIQUE INDEX joint_candidate_native_slot ON joint_candidate_allocations_v1(runtime_scope,native_kind,native_id) WHERE state!='released' AND native_id IS NOT NULL;
+CREATE INDEX joint_candidate_runtime_count ON joint_candidate_allocations_v1(runtime_scope,kind,state);
+CREATE INDEX joint_candidate_source_count ON joint_candidate_allocations_v1(runtime_scope,source_key,state);
+CREATE INDEX joint_candidate_target_count ON joint_candidate_allocations_v1(runtime_scope,target_key,state);
+CREATE TABLE joint_cleanup_items_v1(cleanup_id TEXT PRIMARY KEY,origin_intent_id TEXT NOT NULL REFERENCES joint_operations(id),origin_step TEXT NOT NULL,binding_id TEXT NOT NULL REFERENCES joint_bindings(id),generation INTEGER NOT NULL,root_binding_id TEXT NOT NULL REFERENCES joint_bindings(id),root_generation INTEGER NOT NULL,runtime_scope TEXT NOT NULL,resource_kind TEXT NOT NULL CHECK(resource_kind='proof_checkpoint'),native_id TEXT NOT NULL,allocation_key TEXT NOT NULL,state TEXT NOT NULL,holder_intent_id TEXT REFERENCES joint_operations(id),body TEXT NOT NULL,UNIQUE(origin_intent_id,resource_kind,native_id),FOREIGN KEY(origin_intent_id,allocation_key) REFERENCES joint_candidate_allocations_v1(intent_id,allocation_key));
+CREATE INDEX joint_candidate_cleanup_pending ON joint_cleanup_items_v1(state,runtime_scope);
+";
+
+pub(crate) fn validate_existing(conn: &Connection) -> rusqlite::Result<bool> {
+    let count: u32 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('joint_candidate_schema','joint_candidates_v1','joint_candidate_allocations_v1','joint_cleanup_items_v1')", [], |r| r.get(0))?;
+    if count == 0 {
+        return Ok(false);
+    }
+    if count != 4 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let versions: Vec<(u32, String)> = conn
+        .prepare("SELECT version,checksum FROM joint_candidate_schema")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if versions != vec![(1, host_bytes_digest(SCHEMA.as_bytes()))] {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    for statement in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let words: Vec<_> = statement.split_whitespace().collect();
+        let name = if words[1] == "UNIQUE" {
+            words[3]
+        } else {
+            words[2]
+        };
+        let name = name.split('(').next().unwrap();
+        let stored: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE name=?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if stored.as_deref().map(str::trim) != Some(statement) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    conn.prepare("SELECT binding_id,generation,public_checkpoint_id,save_intent_id,root_binding_id,root_generation,lifecycle_parent_id,provenance_json,backing_id,backing_branch_id,paired_checkpoint_id,source_proof_checkpoint_id,state,verification_json,blocker_json FROM joint_candidates_v1 LIMIT 0")?;
+    conn.prepare("SELECT intent_id,allocation_key,binding_id,generation,kind,runtime_scope,source_key,target_key,state,native_kind,native_id,origin_step,release_step,release_evidence_json FROM joint_candidate_allocations_v1 LIMIT 0")?;
+    conn.prepare("SELECT cleanup_id,origin_intent_id,origin_step,binding_id,generation,root_binding_id,root_generation,runtime_scope,resource_kind,native_id,allocation_key,state,holder_intent_id,body FROM joint_cleanup_items_v1 LIMIT 0")?;
+    Ok(true)
+}
+
+pub(crate) fn init(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    if !validate_existing(tx)? {
+        tx.execute_batch(SCHEMA)?;
+        tx.execute(
+            "INSERT INTO joint_candidate_schema VALUES(1,?1)",
+            [host_bytes_digest(SCHEMA.as_bytes())],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load(tx: &Connection, binding_id: &str) -> Result<Option<JointCandidateStateV1>> {
+    if !validate_existing(tx)? {
+        return Ok(None);
+    }
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT verification_json FROM joint_candidates_v1 WHERE binding_id=?1",
+            [binding_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.as_deref().map(decode).transpose()
+}
+fn store(tx: &Connection, k: &JointCandidateStateV1) -> Result<()> {
+    tx.execute("UPDATE joint_candidates_v1 SET backing_id=?2,backing_branch_id=?3,paired_checkpoint_id=?4,source_proof_checkpoint_id=?5,state=?6,verification_json=?7,blocker_json=?8 WHERE binding_id=?1 AND generation=?9", params![k.binding.binding_id,k.backing_id,k.backing_branch_id,k.paired_checkpoint_id,k.source_proof_checkpoint_id,k.state,encode(k)?,k.blocker,k.generation])?;
+    Ok(())
+}
+fn candidate(request: &JointPrepareRequest) -> Result<&JointCandidatePrepareV1> {
+    request
+        .candidate
+        .as_ref()
+        .ok_or_else(|| conflict("candidate preparation missing"))
+}
+
+pub(crate) fn validate_prepare(
+    tx: &Transaction<'_>,
+    request: &JointPrepareRequest,
+    policy: Option<&JointCandidateCountPolicyV1>,
+) -> Result<()> {
+    let c = candidate(request)?;
+    if !validate_existing(tx)?
+        || policy != Some(&c.policy)
+        || c.schema_version != 1
+        || request.context.operation != "checkpoint"
+        || request.exclusive_root
+        || request.parent_binding.as_ref() != c.source_snapshot.execution_backing.joint()
+        || request.source_id != c.source_snapshot.runtime_id
+        || c.source_native_id.is_empty()
+        || c.native_root_id.is_empty()
+        || c.runtime_scope.is_empty()
+        || c.root_binding.owner_kind != request.binding.owner_kind
+        || c.root_binding.configuration_revision != request.binding.configuration_revision
+    {
+        return Err(conflict("candidate source or policy mismatch"));
+    }
+    c.policy.validate()?;
+    let first = request
+        .native
+        .first()
+        .ok_or_else(|| conflict("candidate source capture missing"))?;
+    let identity = first
+        .journal
+        .as_ref()
+        .ok_or_else(|| conflict("candidate initial identity missing"))?;
+    if request.native.len() != 1
+        || first.method != "checkpoint.create"
+        || first.effect != NativeEffect::Create
+        || identity.seq != 0
+        || identity.logical_action != "source_capture"
+        || identity.target.id != c.source_native_id
+        || identity.domain_request_id != format!("req-{}", first.operation_id)
+    {
+        return Err(conflict("invalid candidate initial step"));
+    }
+
+    let source: String = tx.query_row("SELECT s.body FROM joint_sessions s JOIN joint_bindings b ON b.id=s.binding_id WHERE s.runtime_id=?1 AND b.generation=?2 AND b.state='active' AND b.root_id=?3",params![request.source_id,c.source_generation,request.root_id],|r|r.get(0))?;
+    if encode(&decode::<SessionRecord>(&source)?)? != encode(&c.source_snapshot)?
+        || !matches!(
+            c.source_snapshot.status,
+            SessionStatus::Idle | SessionStatus::Failed
+        )
+        || c.source_snapshot.last_error.as_deref() == Some("message_execution_invalidated")
+    {
+        return Err(conflict("candidate source snapshot changed"));
+    }
+    let turn: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM joint_turns WHERE runtime_id=?1 AND terminal_json IS NULL)",
+        [&request.source_id],
+        |r| r.get(0),
+    )?;
+    let root: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_roots r JOIN joint_bindings b ON r.binding_id=b.id JOIN joint_objects o ON o.binding_id=b.id AND o.generation=b.generation WHERE r.id=?1 AND b.id=?2 AND b.generation=?3 AND b.state='active' AND o.kind='root' AND o.native_id=?4 AND o.absent=0)",params![request.root_id,c.root_binding.binding_id,c.root_generation,c.native_root_id],|r|r.get(0))?;
+    if turn || !root {
+        return Err(conflict("candidate Root or active turn mismatch"));
+    }
+    let source_owned: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND native_id=?3 AND kind IN ('root','child') AND absent=0)",params![request.parent_binding.as_ref().unwrap().binding_id,c.source_generation,c.source_native_id],|r|r.get(0))?;
+    if !source_owned {
+        return Err(conflict("candidate source is not owned"));
+    }
+    for kind in ["root", "live_child"] {
+        let object_kind = if kind == "root" { "root" } else { "child" };
+        let n: u32 = tx.query_row(
+            "SELECT count(*) FROM joint_objects WHERE kind=?1 AND absent=0",
+            [object_kind],
+            |r| r.get(0),
+        )?;
+        if n > c.policy.limits[kind] {
+            return Err(conflict("candidate existing count exceeds policy"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare(
+    tx: &Transaction<'_>,
+    request: &JointPrepareRequest,
+    admission: &mut JointAdmission,
+) -> Result<()> {
+    let c = candidate(request)?;
+    let k = JointCandidateStateV1 {
+        schema_version: 1,
+        public_checkpoint_id: request.context.checkpoint_id.clone().unwrap(),
+        binding: admission.binding.clone(),
+        generation: admission.generation,
+        save_intent_id: admission.intent_id.clone(),
+        root_binding: c.root_binding.clone(),
+        root_generation: c.root_generation,
+        logical_root_id: request.root_id.clone(),
+        lifecycle_parent_id: c.native_root_id.clone(),
+        provenance: c.clone(),
+        backing_id: None,
+        backing_branch_id: None,
+        paired_checkpoint_id: None,
+        source_proof_checkpoint_id: None,
+        source_capture: None,
+        backing_capture: None,
+        state: "preparing".into(),
+        blocker: None,
+        owner_intent_id: Some(admission.intent_id.clone()),
+        owner_epoch: 1,
+    };
+    tx.execute("INSERT INTO joint_candidates_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,NULL,'preparing',?9,NULL)",params![k.binding.binding_id,k.generation,k.public_checkpoint_id,k.save_intent_id,k.root_binding.binding_id,k.root_generation,k.lifecycle_parent_id,encode(c)?,encode(&k)?])?;
+    tx.execute(
+        "INSERT INTO joint_fences VALUES('candidate',?1,?2,?3,1,?4)",
+        params![
+            k.binding.binding_id,
+            request.root_id,
+            tenant_key(request.context.tenant_id.as_deref()),
+            admission.intent_id
+        ],
+    )?;
+    admission.candidate_epoch = Some(1);
+    let pending = format!("pending/{}", admission.intent_id);
+    for (key, kind, source, target) in [
+        ("backing", "backing_child", None, None),
+        (
+            "proof",
+            "proof_checkpoint",
+            Some(c.source_native_id.as_str()),
+            None,
+        ),
+        (
+            "retained",
+            "retained_checkpoint",
+            Some(pending.as_str()),
+            None,
+        ),
+        ("runtime_transaction", "active_checkpoint", None, None),
+        (
+            "source_transaction",
+            "target_checkpoint",
+            None,
+            Some(c.source_native_id.as_str()),
+        ),
+        (
+            "backing_transaction",
+            "target_checkpoint",
+            None,
+            Some(pending.as_str()),
+        ),
+    ] {
+        tx.execute("INSERT INTO joint_candidate_allocations_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reserved',NULL,NULL,NULL,NULL,NULL)",params![admission.intent_id,key,k.binding.binding_id,k.generation,kind,c.runtime_scope,source,target])?;
+    }
+    check_counts(tx, &c.runtime_scope, &c.policy)?;
+    tx.execute(
+        "UPDATE joint_operations SET admission_json=?2 WHERE id=?1",
+        params![admission.intent_id, encode(admission)?],
+    )?;
+    Ok(())
+}
+fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -> Result<()> {
+    let count = |kind: &str| -> Result<u64> {
+        Ok(tx.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE runtime_scope=?1 AND kind=?2 AND state!='released'",params![scope,kind],|r|r.get(0))?)
+    };
+    for (kind, limit) in &p.limits {
+        if count(kind)? > u64::from(*limit) {
+            return Err(conflict("candidate resource count exceeded"));
+        }
+    }
+    if count("proof_checkpoint")? + count("retained_checkpoint")?
+        > u64::from(p.retained_per_runtime)
+        || count("active_checkpoint")? > u64::from(p.active_per_runtime)
+    {
+        return Err(conflict("candidate Runtime count exceeded"));
+    }
+    let retained:u64=tx.query_row("SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM joint_candidate_allocations_v1 WHERE runtime_scope=?1 AND kind IN ('retained_checkpoint','proof_checkpoint') AND state!='released' GROUP BY source_key)",[scope],|r|r.get(0))?;
+    let active:u64=tx.query_row("SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM joint_candidate_allocations_v1 WHERE runtime_scope=?1 AND kind='target_checkpoint' AND state!='released' GROUP BY target_key)",[scope],|r|r.get(0))?;
+    if retained > u64::from(p.retained_per_source) || active > u64::from(p.active_per_target) {
+        return Err(conflict("candidate target count exceeded"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_owner(tx: &Connection, a: &JointAdmission) -> Result<()> {
+    let k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate state missing"))?;
+    let (epoch, holder): (u64, Option<String>) = tx.query_row(
+        "SELECT epoch,holder FROM joint_fences WHERE kind='candidate' AND id=?1",
+        [&a.binding.binding_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if a.candidate_epoch != Some(epoch)
+        || holder.as_deref() != Some(&a.intent_id)
+        || k.generation != a.generation
+    {
+        return Err(conflict("candidate owner changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_step(
+    tx: &Connection,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+) -> Result<()> {
+    let j = n
+        .journal
+        .as_ref()
+        .ok_or_else(|| conflict("candidate step identity missing"))?;
+    if j.schema_version != 1
+        || j.attempt_no == 0
+        || j.target.id.is_empty()
+        || j.domain_request_id.is_empty()
+        || (j.domain == "checkpoint" && j.domain_request_id != format!("req-{}", n.operation_id))
+        || (j.domain == "management" && j.domain_request_id != n.operation_id)
+    {
+        return Err(conflict("candidate step identity invalid"));
+    }
+    if !n.compensation {
+        let expected = ["source_capture", "fork", "start", "backing_capture", "stop"];
+        if expected.get(j.seq as usize).copied() != Some(j.logical_action.as_str())
+            || j.attempt_no != 1
+        {
+            return Err(conflict("candidate primary sequence invalid"));
+        }
+    }
+    let old: Option<String> = tx
+        .query_row(
+            "SELECT intent_json FROM joint_native_steps WHERE intent_id=?1 AND step=?2",
+            params![a.intent_id, n.step],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(old) = old {
+        return if decode::<JointNativeIntent>(&old)? == *n {
+            Ok(())
+        } else {
+            Err(conflict("candidate step changed"))
+        };
+    }
+    let seq:Option<u32>=tx.query_row("SELECT max(json_extract(intent_json,'$.journal.seq')) FROM joint_native_steps WHERE intent_id=?1",[&a.intent_id],|r|r.get(0))?;
+    if j.seq != seq.map_or(0, |x| x + 1) {
+        return Err(conflict("candidate step order changed"));
+    }
+    let unsettled:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND (outcome_json IS NULL OR json_extract(outcome_json,'$.state') IN ('accepted','unknown','needs_recovery')))",[&a.intent_id],|r|r.get(0))?;
+    if unsettled {
+        return Err(conflict("candidate predecessor is not settled"));
+    }
+    Ok(())
+}
+
+pub(crate) fn before_claim(
+    tx: &Connection,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+) -> Result<()> {
+    check_owner(tx, a)?;
+    let k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate state missing"))?;
+    if k.blocker.is_some() {
+        return Err(conflict("candidate has a persistent blocker"));
+    }
+    if !n.compensation {
+        let sent:u32=tx.query_row("SELECT count(*) FROM joint_native_steps WHERE intent_id=?1 AND outcome_json IS NOT NULL AND coalesce(json_extract(intent_json,'$.compensation'),0)=0",[&a.intent_id],|r|r.get(0))?;
+        if sent >= k.provenance.policy.max_primary_attempts {
+            return Err(conflict("candidate attempt limit exceeded"));
+        }
+    }
+    check_counts(tx, &k.provenance.runtime_scope, &k.provenance.policy)
+}
+
+pub(crate) fn record(
+    tx: &Transaction<'_>,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+    mut outcome: JointNativeOutcome,
+) -> Result<()> {
+    let mut k =
+        load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate state missing"))?;
+    let j = n
+        .journal
+        .as_ref()
+        .ok_or_else(|| conflict("candidate step identity missing"))?;
+    let is_query = outcome.observations.iter().any(|o| o.origin == "query");
+    let old: Option<String> = tx.query_row(
+        "SELECT outcome_json FROM joint_native_steps WHERE intent_id=?1 AND step=?2",
+        params![a.intent_id, n.step],
+        |r| r.get(0),
+    )?;
+    if let Some(raw) = old {
+        let old: JointNativeOutcome = decode(&raw)?;
+        outcome.query_attempts = old.query_attempts.saturating_add(u32::from(is_query));
+        for o in old.resources {
+            if !outcome.resources.contains(&o) {
+                outcome.resources.push(o);
+            }
+        }
+        let incoming = std::mem::take(&mut outcome.observations);
+        outcome.observations = old.observations;
+        for o in incoming {
+            if !outcome
+                .observations
+                .iter()
+                .any(|x| x.observation_id == o.observation_id)
+            {
+                outcome.observations.push(o);
+            }
+        }
+    }
+    if outcome.query_attempts >= k.provenance.policy.max_observations {
+        outcome.state = NativeOperationState::NeedsRecovery;
+        k.blocker = Some("observation_budget_exhausted".into());
+    }
+    if outcome.observations.len() > k.provenance.policy.max_observations as usize {
+        return Err(conflict("candidate observation limit exceeded"));
+    }
+    let mut terminal: Option<&str> = None;
+    let latest = outcome.observations.last().cloned();
+    for o in &outcome.observations {
+        if o.domain_request_id != j.domain_request_id {
+            return Err(conflict("candidate request identity mismatch"));
+        }
+        if ["succeeded", "failed"].contains(&o.domain_state.as_str()) {
+            if terminal.is_some_and(|old| old != o.domain_state) {
+                k.blocker = Some("conflicting_domain_terminal".into());
+            }
+            terminal = Some(&o.domain_state);
+        }
+
+        for resource in &o.partial {
+            if !outcome.resources.contains(resource) {
+                outcome.resources.push(resource.clone());
+            }
+        }
+        if ["source_capture", "backing_capture"].contains(&j.logical_action.as_str()) {
+            if let Some(id) = o
+                .result
+                .get("checkpointId")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    o.result
+                        .get("result")
+                        .and_then(|v| v.get("checkpointId"))
+                        .and_then(|v| v.as_str())
+                })
+            {
+                let slot = if j.logical_action == "source_capture" {
+                    k.source_proof_checkpoint_id = Some(id.into());
+                    "proof"
+                } else {
+                    k.paired_checkpoint_id = Some(id.into());
+                    "retained"
+                };
+                own_slot(tx, a, slot, "checkpoint", id, &n.step)?;
+            }
+        }
+        if let Some(capture) = &o.capture {
+            if capture.request_id != j.domain_request_id
+                || capture.source_id != j.target.id
+                || capture.source_state != "Running"
+                || capture.checkpoint_id.is_empty()
+                || capture.snapshot_id.is_empty()
+                || capture.session_artifact_digest.is_empty()
+                || capture.content_revision.is_empty()
+            {
+                return Err(conflict("candidate capture evidence mismatch"));
+            }
+            let (slot, dest) = if j.logical_action == "source_capture" {
+                k.source_proof_checkpoint_id = Some(capture.checkpoint_id.clone());
+                ("proof", &mut k.source_capture)
+            } else if j.logical_action == "backing_capture" {
+                k.paired_checkpoint_id = Some(capture.checkpoint_id.clone());
+                ("retained", &mut k.backing_capture)
+            } else {
+                return Err(conflict("capture action changed"));
+            };
+            if dest.as_ref().is_some_and(|old| old != capture) {
+                return Err(conflict("candidate capture changed"));
+            }
+            *dest = Some(capture.clone());
+            own_slot(tx, a, slot, "checkpoint", &capture.checkpoint_id, &n.step)?;
+        }
+        if j.logical_action == "fork" {
+            if let Some(id) = o.result.get("thinkthreadId").and_then(|v| v.as_str()) {
+                let branch = o
+                    .result
+                    .get("fsBranchId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| conflict("private fork lacks branch"))?;
+                if o.result["sourceThinkthreadId"] != k.provenance.source_native_id
+                    || o.result["parentThinkthreadId"] != k.lifecycle_parent_id
+                    || k.backing_id.as_deref().is_some_and(|old| old != id)
+                {
+                    return Err(conflict("candidate fork relation mismatch"));
+                }
+                k.backing_id = Some(id.into());
+                k.backing_branch_id = Some(branch.into());
+                own_slot(tx, a, "backing", "child", id, &n.step)?;
+                own_object(tx, a, &k.logical_root_id, "branch", branch)?;
+                tx.execute("UPDATE joint_candidate_allocations_v1 SET source_key=?2 WHERE intent_id=?1 AND allocation_key='retained'",params![a.intent_id,id])?;
+                tx.execute("UPDATE joint_candidate_allocations_v1 SET target_key=?2 WHERE intent_id=?1 AND allocation_key='backing_transaction'",params![a.intent_id,id])?;
+            }
+        }
+        if n.effect == NativeEffect::Remove && o.domain_state == "succeeded" {
+            let removed = if n.method == "checkpoint.remove" {
+                o.result["kind"] == "removed" && o.result["checkpointId"] == j.target.id
+            } else {
+                o.result["targets"].as_array().is_some_and(|targets| {
+                    targets
+                        .iter()
+                        .any(|t| t["thinkthreadId"] == j.target.id && t["status"] == "removed")
+                })
+            };
+            if removed {
+                release_object(tx, a, &j.target, n, &encode(o)?)?;
+            }
+        }
+    }
+    if let Some(latest) = latest {
+        if !matches!(
+            k.blocker.as_deref(),
+            Some("conflicting_domain_terminal" | "observation_budget_exhausted")
+        ) {
+            k.blocker = latest.blocker;
+        }
+    }
+    for resource in &outcome.resources {
+        if n.effect == NativeEffect::Create {
+            own_object(tx, a, &k.logical_root_id, &resource.kind, &resource.id)?;
+        }
+    }
+    for o in &outcome.observations {
+        if o.result["derivationCleaned"] == true {
+            let code = o.result["error"]["code"].as_str().unwrap_or("");
+            if n.method != "thinkthread.fork"
+                || o.domain_state != "failed"
+                || !["ChildDerivationFailed", "FsDerivationFailed"].contains(&code)
+                || o.result["freshError"] != "ThinkThreadNotFound"
+            {
+                return Err(conflict("invalid derivation cleanup evidence"));
+            }
+            for (kind, field) in [
+                ("attempted_child", "thinkthreadId"),
+                ("attempted_fs_snapshot", "fsSnapshotId"),
+            ] {
+                if let Some(id) = o.result["error"]["details"][field].as_str() {
+                    own_object(tx, a, &k.logical_root_id, kind, id)?;
+                    tx.execute("UPDATE joint_objects SET absent=1 WHERE binding_id=?1 AND generation=?2 AND kind=?3 AND native_id=?4",params![a.binding.binding_id,a.generation,kind,id])?;
+                }
+            }
+            tx.execute("UPDATE joint_candidate_allocations_v1 SET state='released',release_step=?2,release_evidence_json=?3 WHERE intent_id=?1 AND allocation_key='backing'",params![a.intent_id,n.step,encode(o)?])?;
+        }
+    }
+    if k.blocker.is_some() {
+        k.state = "blocked".into();
+        outcome.state = NativeOperationState::NeedsRecovery;
+    }
+    check_counts(tx, &k.provenance.runtime_scope, &k.provenance.policy)?;
+    tx.execute(
+        "UPDATE joint_native_steps SET outcome_json=?3 WHERE intent_id=?1 AND step=?2",
+        params![a.intent_id, n.step, encode(&outcome)?],
+    )?;
+    tx.execute("UPDATE joint_operations SET stage=CASE WHEN stage='compensating' THEN stage ELSE 'accepted' END WHERE id=?1",[&a.intent_id])?;
+    store(tx, &k)
+}
+fn own_object(tx: &Connection, a: &JointAdmission, root: &str, kind: &str, id: &str) -> Result<()> {
+    tx.execute("INSERT INTO joint_objects VALUES(?1,?2,?3,?4,?5,0) ON CONFLICT(binding_id,generation,kind,native_id) DO NOTHING",params![a.binding.binding_id,a.generation,root,kind,id])?;
+    Ok(())
+}
+fn own_slot(
+    tx: &Connection,
+    a: &JointAdmission,
+    key: &str,
+    kind: &str,
+    id: &str,
+    step: &str,
+) -> Result<()> {
+    let k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate missing"))?;
+    let changed=tx.execute("UPDATE joint_candidate_allocations_v1 SET state='owned',native_kind=?3,native_id=?4,origin_step=?5 WHERE intent_id=?1 AND allocation_key=?2 AND state!='released' AND (native_id IS NULL OR native_id=?4)",params![a.intent_id,key,kind,id,step])?;
+    if changed != 1 {
+        return Err(conflict("candidate allocation mismatch"));
+    }
+    own_object(tx, a, &k.logical_root_id, kind, id)
+}
+fn release_object(
+    tx: &Connection,
+    a: &JointAdmission,
+    target: &JointNativeObject,
+    n: &JointNativeIntent,
+    evidence: &str,
+) -> Result<()> {
+    let changed=tx.execute("UPDATE joint_objects SET absent=1 WHERE binding_id=?1 AND generation=?2 AND kind=?3 AND native_id=?4",params![a.binding.binding_id,a.generation,target.kind,target.id])?;
+    if changed != 1 {
+        return Err(conflict("candidate deletion does not own target"));
+    }
+    tx.execute("UPDATE joint_candidate_allocations_v1 SET state='released',release_step=?3,release_evidence_json=?4 WHERE intent_id=?1 AND native_kind=?5 AND native_id=?2",params![a.intent_id,target.id,n.step,evidence,target.kind])?;
+    if target.kind == "child" {
+        let k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate missing"))?;
+        if k.backing_id.as_deref() == Some(&target.id) {
+            tx.execute("UPDATE joint_objects SET absent=1 WHERE binding_id=?1 AND generation=?2 AND kind='branch' AND native_id=?3",params![a.binding.binding_id,a.generation,k.backing_branch_id])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn publish(tx: &Transaction<'_>, a: &JointAdmission) -> Result<()> {
+    check_owner(tx, a)?;
+    let mut k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate missing"))?;
+    let source = k
+        .source_capture
+        .as_ref()
+        .ok_or_else(|| conflict("source capture missing"))?;
+    let backing = k
+        .backing_capture
+        .as_ref()
+        .ok_or_else(|| conflict("backing capture missing"))?;
+    if k.blocker.is_some()
+        || k.backing_id.as_deref() != Some(&backing.source_id)
+        || k.backing_branch_id != backing.branch_id
+        || source.source_id != k.provenance.source_native_id
+        || source.session_format != backing.session_format
+        || source.session_artifact_digest != backing.session_artifact_digest
+    {
+        return Err(conflict("candidate pair verification failed"));
+    }
+    let stopped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND json_extract(intent_json,'$.journal.logical_action')='stop' AND json_extract(outcome_json,'$.state')='completed' AND EXISTS(SELECT 1 FROM json_each(json_extract(outcome_json,'$.observations')) WHERE json_extract(value,'$.domain_state')='succeeded' AND lower(json_extract(value,'$.fresh_view.state'))='stopped' AND json_extract(value,'$.fresh_view.thinkthreadId')=?2))",params![a.intent_id,k.backing_id],|r|r.get(0))?;
+    if !stopped {
+        return Err(conflict("candidate stop is not verified"));
+    }
+    let proof = k
+        .source_proof_checkpoint_id
+        .clone()
+        .ok_or_else(|| conflict("candidate proof missing"))?;
+    if k.paired_checkpoint_id.as_ref() == Some(&proof) {
+        return Err(conflict("candidate proof aliases retained checkpoint"));
+    }
+    let cleanup = JointCleanupItemV1 {
+        schema_version: 1,
+        cleanup_id: format!("{}/source-proof", a.intent_id),
+        origin_intent_id: a.intent_id.clone(),
+        origin_step: "0000-source_capture".into(),
+        binding: a.binding.clone(),
+        generation: a.generation,
+        root_binding: k.root_binding.clone(),
+        root_generation: k.root_generation,
+        logical_root_id: k.logical_root_id.clone(),
+        native_root_id: k.lifecycle_parent_id.clone(),
+        runtime_scope: k.provenance.runtime_scope.clone(),
+        resource_kind: "proof_checkpoint".into(),
+        native_id: proof,
+        allocation_key: "proof".into(),
+        reason: "source_proof".into(),
+        state: "pending".into(),
+        holder_intent_id: None,
+        remove_steps: vec![],
+        blocker: None,
+    };
+    tx.execute("INSERT INTO joint_cleanup_items_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'proof_checkpoint',?9,'proof','pending',NULL,?10)",params![cleanup.cleanup_id,a.intent_id,cleanup.origin_step,a.binding.binding_id,a.generation,k.root_binding.binding_id,k.root_generation,cleanup.runtime_scope,cleanup.native_id,encode(&cleanup)?])?;
+    tx.execute(
+        "INSERT INTO joint_refs VALUES('proof_cleanup',?1,?2)",
+        params![cleanup.cleanup_id, k.root_binding.binding_id],
+    )?;
+    tx.execute("UPDATE joint_candidate_allocations_v1 SET state='released' WHERE intent_id=?1 AND kind IN ('active_checkpoint','target_checkpoint')",[&a.intent_id])?;
+    k.state = "available".into();
+    k.owner_intent_id = None;
+    store(tx, &k)
+}
+
+pub(crate) fn finish_compensation(tx: &Transaction<'_>, a: &JointAdmission) -> Result<()> {
+    let mut k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate missing"))?;
+    if k.blocker.is_some() {
+        return Err(conflict("candidate effects are not located"));
+    }
+    tx.execute(
+        "UPDATE joint_candidate_allocations_v1 SET state='released' WHERE intent_id=?1",
+        [&a.intent_id],
+    )?;
+    k.state = "compensated".into();
+    k.owner_intent_id = None;
+    store(tx, &k)
+}
+
+pub(crate) fn unprotected_refs(tx: &Connection, binding: &str) -> Result<u64> {
+    if !validate_existing(tx)? {
+        return Ok(tx.query_row(
+            "SELECT count(*) FROM joint_refs WHERE binding_id=?1",
+            [binding],
+            |r| r.get(0),
+        )?);
+    }
+    Ok(tx.query_row("SELECT count(*) FROM joint_refs r WHERE r.binding_id=?1 AND NOT ((r.kind='binding' AND EXISTS(SELECT 1 FROM joint_candidates_v1 k JOIN joint_bindings b ON b.id=k.binding_id WHERE k.binding_id=r.public_id AND k.root_binding_id=r.binding_id AND k.generation=b.generation AND k.state!='compensated')) OR (r.kind='proof_cleanup' AND EXISTS(SELECT 1 FROM joint_cleanup_items_v1 c WHERE c.cleanup_id=r.public_id AND c.root_binding_id=r.binding_id AND c.state!='done')))",[binding],|r|r.get(0))?)
+}
+
+impl SqliteSessionRepository {
+    pub fn with_joint_candidate_transactions(
+        mut self,
+        policy: JointCandidateCountPolicyV1,
+    ) -> std::result::Result<Self, SessionDomainError> {
+        policy.validate()?;
+        #[cfg(unix)]
+        if self.deployment.is_none() {
+            return Err(unsupported_joint("candidate_deployment"));
+        }
+        {
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|_| unsupported_joint("candidate_schema"))?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| unsupported_joint("candidate_schema"))?;
+            crate::sqlite_repository::verify_writer(
+                &tx,
+                #[cfg(unix)]
+                self.deployment.as_deref(),
+            )
+            .map_err(|_| unsupported_joint("candidate_writer"))?;
+            init(&tx).map_err(|_| unsupported_joint("candidate_schema"))?;
+            tx.commit()
+                .map_err(|_| unsupported_joint("candidate_schema"))?;
+        }
+        #[cfg(unix)]
+        self.deployment
+            .as_ref()
+            .ok_or_else(|| unsupported_joint("candidate_deployment"))?
+            .install_content_guard(&self)?;
+        self.candidate_policy = Some(policy);
+        Ok(self)
+    }
+    pub async fn get_joint_operation(
+        &self,
+        admission: JointAdmission,
+    ) -> std::result::Result<JointOperationRecordV1, SessionDomainError> {
+        self.joint_transaction(move|tx|{
+            let (request,stage,publication)=operation(tx,&admission)?;
+            let rows=tx.prepare("SELECT intent_json,outcome_json FROM joint_native_steps WHERE intent_id=?1 ORDER BY step")?.query_map([&admission.intent_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let native=rows.into_iter().map(|(n,o)|Ok((decode(&n)?,o.as_deref().map(decode).transpose()?))).collect::<Result<_>>()?;
+            Ok(JointOperationRecordV1 {operation:JointPendingOperation{request,admission,stage,native},publication:publication.as_deref().map(decode).transpose()?})
+        }).await
+    }
+}

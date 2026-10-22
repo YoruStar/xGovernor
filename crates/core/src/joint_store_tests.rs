@@ -115,6 +115,7 @@ fn request(
         });
     }
     JointPrepareRequest {
+        candidate: None,
         turn: None,
         context: JointOperationContext {
             intent_id: id.into(),
@@ -150,6 +151,7 @@ fn request(
         reservations,
         publication_input: None,
         native: vec![JointNativeIntent {
+            journal: None,
             step: "native".into(),
             operation_id: format!(
                 "00000000-0000-4000-8000-{:012x}",
@@ -195,6 +197,8 @@ async fn result(
         n.operation_id.clone(),
         n.digest.clone(),
         JointNativeOutcome {
+            query_attempts: 0,
+            observations: vec![],
             state,
             resources,
             payload: serde_json::Value::Null,
@@ -429,6 +433,8 @@ async fn source_fences_and_partial_creation_compensation_survive_restart() {
             req.native[0].operation_id.clone(),
             req.native[0].digest.clone(),
             JointNativeOutcome {
+                query_attempts: 0,
+                observations: vec![],
                 state: NativeOperationState::Failed,
                 resources: vec![object(&req.binding)],
                 payload: serde_json::Value::Null
@@ -533,6 +539,8 @@ async fn retained_references_prevent_close_until_exact_absence_is_committed() {
             n.operation_id.clone(),
             n.digest.clone(),
             JointNativeOutcome {
+                query_attempts: 0,
+                observations: vec![],
                 state: NativeOperationState::Completed,
                 resources: vec![object(&source.binding)],
                 payload: serde_json::Value::Null
@@ -1090,6 +1098,8 @@ async fn terminal_observations_are_idempotent_after_retaining_partial_identities
     )
     .await;
     let failed = JointNativeOutcome {
+        query_attempts: 0,
+        observations: vec![],
         state: NativeOperationState::Failed,
         resources: vec![],
         payload: serde_json::json!({"failure":"P"}),
@@ -1198,3 +1208,6 @@ async fn terminal_observations_are_idempotent_after_retaining_partial_identities
         vec![root]
     );
 }
+
+#[path = "candidate_store_tests.rs"]
+mod candidate;

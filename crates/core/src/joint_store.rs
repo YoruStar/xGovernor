@@ -23,6 +23,8 @@ pub struct JointNativeObject {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointNativeIntent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<crate::JointStepIdentityV1>,
     pub step: String,
     pub operation_id: String,
     pub digest: String,
@@ -47,6 +49,10 @@ pub enum NativeOperationState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointNativeOutcome {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub query_attempts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<crate::JointStepObservationV1>,
     pub state: NativeOperationState,
     pub resources: Vec<JointNativeObject>,
     pub payload: Value,
@@ -77,6 +83,8 @@ pub type JointBudgetPolicy = BTreeMap<String, JointResourceBudget>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointPrepareRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<crate::JointCandidatePrepareV1>,
     pub context: JointOperationContext,
     pub binding: JointBinding,
     pub root_id: String,
@@ -94,6 +102,8 @@ pub struct JointPrepareRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointAdmission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_epoch: Option<u64>,
     pub intent_id: String,
     pub binding: JointBinding,
     pub generation: u64,
@@ -121,6 +131,8 @@ pub enum JointPublication {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointBindingState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<crate::JointCandidateStateV1>,
     pub binding: JointBinding,
     pub generation: u64,
     pub stage: String,
@@ -167,4 +179,8 @@ pub struct JointTurnRecord {
     pub identity: JointTurnIdentity,
     pub admission: JointAdmission,
     pub terminal: Option<JointTurnTerminal>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }

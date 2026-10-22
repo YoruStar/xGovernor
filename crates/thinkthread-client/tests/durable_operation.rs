@@ -104,6 +104,7 @@ async fn competing_senders_recover_original_uuid_after_claimant_disappears() {
     let create:sdk::ThinkThreadCreateRequest=serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":f.config.fs_root,"models":[],"allowSharedFs":false})).unwrap();
     let params = serde_json::to_value(create).unwrap();
     let native = JointNativeIntent {
+        journal: None,
         step: "create".into(),
         operation_id: uuid::Uuid::new_v4().to_string(),
         digest: sdk::operation_digest(client.context(), "thinkthread.create", &params).unwrap(),
@@ -113,6 +114,7 @@ async fn competing_senders_recover_original_uuid_after_claimant_disappears() {
         compensation: false,
     };
     let request = JointPrepareRequest {
+        candidate: None,
         turn: None,
         context: JointOperationContext {
             intent_id: "opening".into(),
@@ -318,6 +320,7 @@ async fn competing_senders_recover_original_uuid_after_claimant_disappears() {
     );
     let params = json!({"thinkthreadId":"fixture-owned-root"});
     let start = JointNativeIntent {
+        journal: None,
         step: "start".into(),
         operation_id: uuid::Uuid::new_v4().to_string(),
         digest: sdk::operation_digest(client.context(), "thinkthread.start", &params).unwrap(),

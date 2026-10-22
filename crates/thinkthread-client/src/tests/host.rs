@@ -1217,6 +1217,8 @@ async fn cleanup_suspension_is_atomic_persistent_and_rejects_direct_legacy_entri
                 n.operation_id,
                 n.digest,
                 JointNativeOutcome {
+                    query_attempts: 0,
+                    observations: vec![],
                     state: NativeOperationState::Completed,
                     resources: vec![],
                     payload: Value::Null
@@ -1572,6 +1574,7 @@ async fn durable_claim_survives_process_exit_and_fences_turn_and_capture() {
             c.checkpoint_id = Some("checkpoint".into());
         }
         let mut request = JointPrepareRequest {
+            candidate: None,
             context: c,
             binding: f.target.live_binding.clone(),
             root_id: "native-root".into(),
@@ -1580,6 +1583,7 @@ async fn durable_claim_survives_process_exit_and_fences_turn_and_capture() {
             parent_binding: None,
             reservations: vec![],
             native: vec![JointNativeIntent {
+                journal: None,
                 step: "capture".into(),
                 operation_id: uuid::Uuid::new_v4().to_string(),
                 digest: "a".repeat(64),
@@ -1885,6 +1889,7 @@ fn close_request(f: &Fixture, id: &str) -> JointPrepareRequest {
     let mut context = f.context(id);
     context.operation = "close".into();
     JointPrepareRequest {
+        candidate: None,
         context,
         binding: f.target.live_binding.clone(),
         root_id: f.target.root_id.clone(),
@@ -1893,6 +1898,7 @@ fn close_request(f: &Fixture, id: &str) -> JointPrepareRequest {
         parent_binding: None,
         reservations: vec![],
         native: vec![JointNativeIntent {
+            journal: None,
             step: "delete-child".into(),
             operation_id: uuid::Uuid::new_v4().to_string(),
             digest: "a".repeat(64),

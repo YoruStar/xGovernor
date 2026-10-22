@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex};
 pub struct SqliteSessionRepository {
     pub(crate) conn: Arc<Mutex<Connection>>,
     joint_transactions: bool,
+    pub(crate) candidate_policy: Option<crate::JointCandidateCountPolicyV1>,
     #[cfg(unix)]
     pub(crate) deployment: Option<Arc<crate::DeploymentGuard>>,
     pub(crate) joint_budget_policy: crate::JointBudgetPolicy,
@@ -64,6 +65,7 @@ impl SqliteSessionRepository {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             joint_transactions: false,
+            candidate_policy: None,
             #[cfg(unix)]
             deployment: None,
             joint_budget_policy: Default::default(),
@@ -78,6 +80,7 @@ impl SqliteSessionRepository {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             joint_transactions: false,
+            candidate_policy: None,
             #[cfg(unix)]
             deployment: None,
             joint_budget_policy: Default::default(),
@@ -133,6 +136,7 @@ impl SqliteSessionRepository {
         if deployment_registered(&conn)? {
             crate::sqlite_host::validate_schema(&conn)?;
             crate::sqlite_cancel::validate_existing_schema(&conn)?;
+            crate::sqlite_candidate::validate_existing(&conn)?;
             return Ok(());
         }
         conn.execute_batch(
@@ -180,6 +184,7 @@ impl SqliteSessionRepository {
         if !has_execution {
             conn.execute_batch("ALTER TABLE sessions ADD COLUMN execution_json TEXT NOT NULL DEFAULT '{\"kind\":\"split_v1\"}';")?;
         }
+        crate::sqlite_candidate::validate_existing(&conn)?;
         crate::sqlite_joint::init(&conn)?;
         crate::sqlite_host::init(&conn)?;
         conn.commit()?;
@@ -343,6 +348,15 @@ fn read_session(conn: &Connection, id: &str) -> Result<Option<SessionRecord>, St
 impl SessionRepository for SqliteSessionRepository {
     fn host_repository(&self) -> Option<&dyn crate::HostRepository> {
         Some(self)
+    }
+    fn supports_joint_candidate_transactions(&self) -> bool {
+        self.candidate_policy.is_some() && self.joint_transactions
+    }
+    async fn get_joint_operation(
+        &self,
+        admission: crate::JointAdmission,
+    ) -> Result<crate::JointOperationRecordV1, SessionDomainError> {
+        SqliteSessionRepository::get_joint_operation(self, admission).await
     }
     fn supports_joint_transactions(&self) -> bool {
         self.joint_transactions
