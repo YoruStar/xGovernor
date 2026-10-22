@@ -2607,3 +2607,103 @@ fn candidate_recovery_rechecks_legacy_completed_start_evidence_before_advancing(
         }
     }
 }
+
+#[tokio::test]
+async fn candidate_owner_counts_other_root_create_before_its_response() {
+    for shared_runtime in [true, false] {
+        let mut f = fixture();
+        if shared_runtime {
+            let a = f.configurations["A"].clone();
+            let b = f.configurations.get_mut("B").unwrap();
+            b.state_root = a.state_root;
+            b.runtime_root = a.runtime_root;
+        }
+        let mut counts = policy();
+        counts.limits.insert("root".into(), 1);
+        let a = count_profile(&f, counts.clone());
+        let mut b = f.profile("B");
+        let mut permit = permit();
+        permit.profile_revision = "B".into();
+        permit.policy = counts;
+        permit.policy_digest = permit.policy.digest();
+        b.experimental_candidate_save = Some(permit);
+        b.research_limits.wall_timeout_ms = 3000;
+        let initial = f.router(a.clone(), true).unwrap();
+        f.open(&initial, "A", "source").await.unwrap();
+        drop(initial);
+        let router = ProfileRouter::assemble(
+            f.guard.clone(),
+            budget(),
+            vec![f.revision(a).unwrap(), f.revision(b).unwrap()],
+            "B".into(),
+            true,
+            f.clock.clone(),
+        )
+        .unwrap();
+        let state = &f.configurations["B"].base_environment["XG_TEST_STATE"];
+        let gate = std::path::PathBuf::from(format!("{state}.gate"));
+        std::fs::write(&gate, b"hold response").unwrap();
+        std::fs::write(
+            format!("{state}.control"),
+            serde_json::to_vec(
+                &json!({"gate_method":"thinkthread.create","release_gate_lock":true}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let reached = std::path::PathBuf::from(format!("{state}.gate.reached"));
+        let opened = f.open(&router, "B", "pending-source");
+        tokio::pin!(opened);
+        let until = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(until);
+        loop {
+            tokio::select! {
+                result=&mut opened=>panic!("create returned before response gate: {result:?}"),
+                _=&mut until=>panic!("create response gate was not reached"),
+                _=tokio::time::sleep(Duration::from_millis(10))=>{if reached.exists(){break;}}
+            }
+        }
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let (binding,operation,state):(String,String,String)=db.query_row("SELECT o.binding_id,n.operation_id,json_extract(n.outcome_json,'$.state') FROM joint_operations o JOIN joint_native_steps n ON n.intent_id=o.id WHERE json_extract(o.request_json,'$.context.target_runtime_id')='pending-source' AND n.step='create'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(state, "unknown");
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_objects WHERE binding_id=?1",
+                [&binding],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_reservations r JOIN joint_operations o ON o.id=r.intent_id WHERE o.binding_id=?1 AND r.kind='root' AND r.state='reserved'",[&binding],|r|r.get::<_,u32>(0)).unwrap(),1);
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let sent = mutations(&f).len();
+        let application = app(&f, &router, true);
+        let result = application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await;
+        assert_eq!(result.is_err(), shared_runtime, "{result:?}");
+        if shared_runtime {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("candidate resource count exceeded"));
+            assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+            assert_eq!(sent, mutations(&f).len());
+        }
+        std::fs::remove_file(&gate).unwrap();
+        opened.await.unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_objects WHERE binding_id=?1 AND kind='root' AND absent=0",[&binding],|r|r.get::<_,u32>(0)).unwrap(),1);
+        assert_eq!(
+            std::fs::read_to_string(&f.configurations["B"].base_environment["XG_TEST_TRACE"])
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .filter(|v| v["method"] == "thinkthread.create"
+                    && v["params"]["operationId"] == operation)
+                .count(),
+            1
+        );
+        eprintln!("concurrent Root create response held: shared_runtime={shared_runtime}, unknown persisted, reservation=1, objects=0; no replacement UUID");
+    }
+}

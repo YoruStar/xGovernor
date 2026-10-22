@@ -168,6 +168,7 @@ while True:
         if control.get("gate_method")==method and (not control.get("gate_target") or (control["gate_target"]=="root")== (target==root_id)) and (not control.get("gate_checkpoint_role") or control["gate_checkpoint_role"]==checkpoint_role):
             gate=state_path+".gate"
             with open(gate+".reached","w") as out:json.dump(dict(method=method,params=p,result=result,error=error),out)
+            if control.get("release_gate_lock"):fcntl.flock(lock,fcntl.LOCK_UN)
             until=time.monotonic()+30
             while os.path.exists(gate) and time.monotonic()<until:time.sleep(.02)
         if control.get("drop_method")==method:

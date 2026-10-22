@@ -302,6 +302,7 @@ fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -
         |r| r.get(0),
     )?;
     let mut roots = std::collections::BTreeSet::<String>::new();
+    let mut known_roots = std::collections::BTreeSet::<String>::new();
     if configured {
         let mut stmt=tx.prepare("SELECT r.id,c.references_json FROM joint_roots r JOIN joint_bindings b ON b.id=r.binding_id LEFT JOIN execution_configurations c ON c.revision=b.revision")?;
         let rows = stmt.query_map([], |r| {
@@ -309,6 +310,7 @@ fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -
         })?;
         for row in rows {
             let (root, body) = row?;
+            known_roots.insert(root.clone());
             let refs: serde_json::Value = decode(
                 body.as_deref()
                     .ok_or_else(|| conflict("Runtime configuration missing"))?,
@@ -332,15 +334,84 @@ fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
     }
-    let roots = encode(&roots)?;
-    let count = |kind: &str| -> Result<u64> {
-        let reserved:u64=tx.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 a JOIN joint_bindings b ON b.id=a.binding_id WHERE b.root_id IN (SELECT value FROM json_each(?1)) AND a.kind=?2 AND a.state!='released'",params![roots,kind],|r|r.get(0))?;
+    known_roots.extend(roots.iter().cloned());
+    let scoped_roots = roots;
+    let roots = encode(&scoped_roots)?;
+    // Count a binding's represented peak separately so creation reservations
+    // contribute only their unconsumed units, even after an observed deletion.
+    let represented = |kind: &str, binding: Option<&str>, consumed: bool| -> Result<u64> {
+        let reserved:u64=tx.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 a JOIN joint_bindings b ON b.id=a.binding_id WHERE b.root_id IN (SELECT value FROM json_each(?1)) AND a.kind=?2 AND (a.state!='released' OR (?4 AND a.native_id IS NOT NULL)) AND (?3 IS NULL OR b.id=?3)",params![roots,kind,binding,consumed],|r|r.get(0))?;
         let objects: u64 = if ["root", "live_child", "pending_child"].contains(&kind) {
-            tx.query_row("SELECT count(*) FROM joint_objects o WHERE o.absent=0 AND o.root_id IN (SELECT value FROM json_each(?1)) AND ((?2='root' AND o.kind='root') OR (o.kind='child' AND NOT EXISTS(SELECT 1 FROM joint_candidates_v1 k WHERE k.binding_id=o.binding_id) AND ((?2='live_child' AND EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings live ON live.id=s.binding_id WHERE s.binding_id=o.binding_id AND live.generation=o.generation)) OR (?2='pending_child' AND NOT EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings live ON live.id=s.binding_id WHERE s.binding_id=o.binding_id AND live.generation=o.generation))))) AND NOT EXISTS(SELECT 1 FROM joint_candidate_allocations_v1 a WHERE a.binding_id=o.binding_id AND a.native_kind=o.kind AND a.native_id=o.native_id AND a.kind=?2 AND a.state!='released')",params![roots,kind],|r|r.get(0))?
+            tx.query_row("SELECT count(*) FROM joint_objects o WHERE (?4 OR o.absent=0) AND o.root_id IN (SELECT value FROM json_each(?1)) AND (?3 IS NULL OR o.binding_id=?3) AND ((?2='root' AND o.kind='root') OR (o.kind='child' AND ?2 IN ('live_child','pending_child') AND NOT EXISTS(SELECT 1 FROM joint_candidates_v1 k WHERE k.binding_id=o.binding_id) AND ((?4 OR (?2='live_child' AND EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings live ON live.id=s.binding_id WHERE s.binding_id=o.binding_id AND live.generation=o.generation)) OR (?2='pending_child' AND NOT EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings live ON live.id=s.binding_id WHERE s.binding_id=o.binding_id AND live.generation=o.generation)))))) AND NOT EXISTS(SELECT 1 FROM joint_candidate_allocations_v1 a WHERE a.binding_id=o.binding_id AND a.native_kind=o.kind AND a.native_id=o.native_id AND a.kind=?2 AND (a.state!='released' OR (?4 AND a.native_id IS NOT NULL)))",params![roots,kind,binding,consumed],|r|r.get(0))?
         } else {
             0
         };
-        Ok(reserved + objects)
+        reserved
+            .checked_add(objects)
+            .ok_or_else(|| conflict("candidate count overflow"))
+    };
+    let mut unconsumed = std::collections::BTreeMap::<String, u64>::new();
+    let mut reservations=tx.prepare("SELECT r.intent_id,r.kind,r.units,r.state,o.binding_id,b.creation_intent,b.root_id FROM joint_reservations r LEFT JOIN joint_operations o ON o.id=r.intent_id LEFT JOIN joint_bindings b ON b.id=o.binding_id WHERE r.state!='released'")?;
+    let entries = reservations.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, u64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    for entry in entries {
+        let (intent, kind, units, state, binding, creation, root) = entry?;
+        let (Some(binding), Some(creation), Some(root)) = (binding, creation, root) else {
+            return Err(conflict("reservation ownership is unknown"));
+        };
+        if !known_roots.contains(&root) {
+            return Err(conflict("reservation Runtime is unknown"));
+        }
+        if !scoped_roots.contains(&root) {
+            continue;
+        }
+        if !["reserved", "committed"].contains(&state.as_str()) || units == 0 || creation != intent
+        {
+            return Err(conflict("reservation creation identity is unknown"));
+        }
+        if kind == "session" {
+            // Root/direct reserves both the public Session and its native Root.
+            let root_units:u64=tx.query_row("SELECT coalesce(sum(units),0) FROM joint_reservations WHERE intent_id=?1 AND kind='root' AND state!='released'",[&intent],|r|r.get(0))?;
+            let published_child:u64=tx.query_row("SELECT count(*) FROM joint_objects o JOIN joint_sessions s ON s.binding_id=o.binding_id WHERE o.binding_id=?1 AND o.kind='child'",[&binding],|r|r.get(0))?;
+            if root_units < units && published_child < units {
+                return Err(conflict("Session reservation native peak is unknown"));
+            }
+            continue;
+        }
+        if kind == "checkpoint" {
+            // Candidate allocations already represent proof and retained peaks;
+            // the generic public checkpoint reservation adds no native object.
+            let candidate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidates_v1 WHERE save_intent_id=?1 AND binding_id=?2)",params![intent,binding],|r|r.get(0))?;
+            if !candidate {
+                return Err(conflict("checkpoint reservation native kind is unknown"));
+            }
+            continue;
+        }
+        if !p.limits.contains_key(&kind) {
+            return Err(conflict("reservation native kind is unknown"));
+        }
+        let remaining = units.saturating_sub(represented(&kind, Some(&binding), true)?);
+        if remaining > 0 && ["proof_checkpoint", "retained_checkpoint"].contains(&kind.as_str()) {
+            return Err(conflict("reservation checkpoint source is unknown"));
+        }
+        let total = unconsumed.entry(kind).or_default();
+        *total = total
+            .checked_add(remaining)
+            .ok_or_else(|| conflict("reservation count overflow"))?;
+    }
+    let count = |kind: &str| -> Result<u64> {
+        represented(kind, None, false)?
+            .checked_add(unconsumed.get(kind).copied().unwrap_or(0))
+            .ok_or_else(|| conflict("candidate count overflow"))
     };
     for (kind, limit) in &p.limits {
         if count(kind)? > u64::from(*limit) {

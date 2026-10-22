@@ -190,6 +190,7 @@ async fn record_step(
 }
 async fn ready(repo: &SqliteSessionRepository, req: &JointPrepareRequest, a: &JointAdmission) {
     let source = &req.native[0];
+    let c = req.candidate.as_ref().unwrap();
     record_step(
         repo,
         a,
@@ -205,25 +206,28 @@ async fn ready(repo: &SqliteSessionRepository, req: &JointPrepareRequest, a: &Jo
         (3, "backing_capture", "checkpoint.create"),
         (4, "stop", "thinkthread.stop"),
     ] {
-        let n = native_step(
+        let mut n = native_step(
             seq,
             action,
             method,
             if seq == 1 {
-                "root-binding-source"
+                &c.source_native_id
             } else {
                 "private-child"
             },
         );
+        if seq == 1 {
+            n.params = json!({"sourceThinkthreadId":c.source_native_id,"parentThinkthreadId":c.native_root_id,"fs":"private"});
+        }
         repo.append_joint_native_step(a.clone(), n.clone())
             .await
             .unwrap();
         let (result, capture, fresh) = match seq {
             1 => (
-                json!({"thinkthreadId":"private-child","sourceThinkthreadId":"root-binding-source","parentThinkthreadId":"root-binding-source","fsBranchId":"private-branch"}),
+                json!({"thinkthreadId":"private-child","sourceThinkthreadId":c.source_native_id,"parentThinkthreadId":c.native_root_id,"fsBranchId":"private-branch"}),
                 None,
                 Some(
-                    json!({"thinkthreadId":"private-child","rootId":"root-binding-source","parentId":"root-binding-source","fsBranchId":"private-branch","derivation":{"kind":"fork","sourceThinkthreadId":"root-binding-source"}}),
+                    json!({"thinkthreadId":"private-child","rootId":c.native_root_id,"parentId":c.native_root_id,"fsBranchId":"private-branch","derivation":{"kind":"fork","sourceThinkthreadId":c.source_native_id}}),
                 ),
             ),
             3 => (
@@ -940,9 +944,24 @@ async fn candidate_source_fence_excludes_independent_host_steps_and_turns() {
         crate::sqlite_candidate::init(&tx).unwrap();
         tx.commit().unwrap();
     }
-    let (root, _) =
+    let (root, root_record) =
         open_count_source(&repo, "hostroot", "root-live", "root-binding-hostroot").await;
-    let parent = checkpoint(&repo, "host-parent", &root).await;
+    let mut parent = save_request("host-parent", &root, &root_record);
+    parent.context.checkpoint_id = Some("host-parent".into());
+    let c = parent.candidate.as_mut().unwrap();
+    c.source_native_id = root.root_id.clone();
+    c.native_root_id = root.root_id.clone();
+    parent.native = vec![native_step(
+        0,
+        "source_capture",
+        "checkpoint.create",
+        &root.root_id,
+    )];
+    let prepared = repo.prepare_joint_operation(parent.clone()).await.unwrap();
+    ready(&repo, &parent, &prepared).await;
+    repo.publish_joint_checkpoint(prepared, public(&parent, &root_record))
+        .await
+        .unwrap();
     let live = request(
         "host-live",
         "load",
@@ -1363,4 +1382,261 @@ async fn candidate_publication_refuses_legacy_completed_start_without_its_main_e
         .await
         .is_err());
     assert_eq!(before, rows(&repo));
+}
+
+#[tokio::test]
+async fn candidate_counts_root_creation_reservations_until_objects_are_recorded() {
+    for phase in ["prepared", "unknown", "recorded", "published", "removed"] {
+        let (_temp, mut repo, source, record) = fixture().await;
+        let second = request(
+            "pending-root",
+            "open",
+            "",
+            "second-live",
+            "",
+            "second-root",
+            None,
+        );
+        let admission = repo.prepare_joint_operation(second.clone()).await.unwrap();
+        if phase != "prepared" {
+            assert!(repo
+                .claim_joint_native_send(admission.clone(), second.native[0].step.clone())
+                .await
+                .unwrap()
+                .is_some());
+        }
+        if ["recorded", "published", "removed"].contains(&phase) {
+            result(
+                &repo,
+                &admission,
+                &second.native[0],
+                NativeOperationState::Completed,
+                vec![JointNativeObject {
+                    kind: "root".into(),
+                    id: "second-native-root".into(),
+                }],
+            )
+            .await;
+        }
+        if phase == "published" {
+            let mut second_record = sample_record("second-live");
+            second_record.execution_backing = SessionExecutionBacking::JointV1 {
+                binding: second.binding.clone(),
+            };
+            repo.publish_joint_session(admission.clone(), second_record)
+                .await
+                .unwrap();
+        }
+        if phase == "removed" {
+            repo.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE joint_objects SET absent=1 WHERE binding_id=?1",
+                    [&second.binding.binding_id],
+                )
+                .unwrap();
+        }
+        let mut counts = policy();
+        counts.limits.insert("root".into(), 1);
+        repo.candidate_policy = Some(counts.clone());
+        let mut save = save_request("save", &source, &record);
+        save.candidate.as_mut().unwrap().policy = counts.clone();
+        let before = rows(&repo);
+        let saved = repo.prepare_joint_operation(save.clone()).await;
+        if phase == "removed" {
+            saved.unwrap();
+        } else {
+            assert!(
+                saved
+                    .unwrap_err()
+                    .to_string()
+                    .contains("candidate resource count exceeded"),
+                "{phase}"
+            );
+            assert_eq!(before, rows(&repo));
+            counts.limits.insert("root".into(), 2);
+            repo.candidate_policy = Some(counts.clone());
+            save.candidate.as_mut().unwrap().policy = counts;
+            repo.prepare_joint_operation(save).await.unwrap();
+        }
+        eprintln!("root creation phase={phase} unconsumed reservation counted; represented object not counted twice");
+    }
+}
+
+#[tokio::test]
+async fn candidate_legacy_reservations_count_units_and_refuse_unknown_usage() {
+    for fault in [
+        "partial-root",
+        "pending-child",
+        "unknown-kind",
+        "unknown-checkpoint-source",
+        "unknown-state",
+        "foreign-creation",
+        "missing-root",
+        "unclassified-checkpoint",
+    ] {
+        let (_temp, mut repo, source, record) = fixture().await;
+        let second = request(
+            "pending-root",
+            "open",
+            "",
+            "second-live",
+            "",
+            "second-root",
+            None,
+        );
+        let admission = repo.prepare_joint_operation(second.clone()).await.unwrap();
+        result(
+            &repo,
+            &admission,
+            &second.native[0],
+            NativeOperationState::Completed,
+            vec![JointNativeObject {
+                kind: "root".into(),
+                id: "second-native-root".into(),
+            }],
+        )
+        .await;
+        {
+            let conn = repo.conn.lock().unwrap();
+            match fault {
+                "partial-root" => {
+                    conn.execute("INSERT INTO joint_objects VALUES(?1,1,'second-root','child','second-child',0)",[&second.binding.binding_id]).unwrap();
+                    conn.execute(
+                        "UPDATE joint_reservations SET units=2 WHERE intent_id=?1 AND kind='root'",
+                        [&admission.intent_id],
+                    )
+                    .unwrap();
+                }
+                "pending-child" => {
+                    conn.execute(
+                        "INSERT INTO joint_reservations VALUES(?1,'pending_child',2,'reserved')",
+                        [&admission.intent_id],
+                    )
+                    .unwrap();
+                }
+                "unknown-checkpoint-source" => {
+                    conn.execute(
+                        "INSERT INTO joint_reservations VALUES(?1,'proof_checkpoint',1,'reserved')",
+                        [&admission.intent_id],
+                    )
+                    .unwrap();
+                }
+                "unknown-kind" => {
+                    conn.execute("INSERT INTO joint_reservations VALUES(?1,'unknown_native_kind',1,'reserved')",[&admission.intent_id]).unwrap();
+                }
+                "unknown-state" => {
+                    conn.execute("UPDATE joint_reservations SET state='unknown' WHERE intent_id=?1 AND kind='root'",[&admission.intent_id]).unwrap();
+                }
+                "foreign-creation" => {
+                    conn.execute(
+                        "UPDATE joint_bindings SET creation_intent='foreign' WHERE id=?1",
+                        [&second.binding.binding_id],
+                    )
+                    .unwrap();
+                }
+                "missing-root" => {
+                    conn.execute(
+                        "UPDATE joint_bindings SET root_id='unknown-root' WHERE id=?1",
+                        [&second.binding.binding_id],
+                    )
+                    .unwrap();
+                }
+                "unclassified-checkpoint" => {
+                    conn.execute(
+                        "INSERT INTO joint_reservations VALUES(?1,'checkpoint',1,'reserved')",
+                        [&admission.intent_id],
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+        let mut counts = policy();
+        counts.limits.insert("root".into(), 2);
+        counts.limits.insert("pending_child".into(), 1);
+        repo.candidate_policy = Some(counts.clone());
+        let mut save = save_request("save", &source, &record);
+        save.candidate.as_mut().unwrap().policy = counts.clone();
+        let before = rows(&repo);
+        let error = repo
+            .prepare_joint_operation(save.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(before, rows(&repo), "{fault}");
+        if ["partial-root", "pending-child"].contains(&fault) {
+            assert!(
+                error
+                    .to_string()
+                    .contains("candidate resource count exceeded"),
+                "{fault}: {error}"
+            );
+            counts.limits.insert(
+                if fault == "partial-root" {
+                    "root"
+                } else {
+                    "pending_child"
+                }
+                .into(),
+                3,
+            );
+            repo.candidate_policy = Some(counts.clone());
+            save.candidate.as_mut().unwrap().policy = counts;
+            repo.prepare_joint_operation(save).await.unwrap();
+        } else {
+            assert!(error.to_string().contains("unknown"), "{fault}: {error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_target_limit_refuses_with_runtime_capacity_and_free_source_fence() {
+    let (_temp, repo, source, record) = fixture().await;
+    let (second, second_record) =
+        open_count_source(&repo, "second", "second-live", "second-root").await;
+    let mut existing = save_request("active-other-source", &second, &second_record);
+    let c = existing.candidate.as_mut().unwrap();
+    c.source_native_id = "root-binding-second".into();
+    c.native_root_id = "root-binding-second".into();
+    existing.native = vec![native_step(
+        0,
+        "source_capture",
+        "checkpoint.create",
+        "root-binding-second",
+    )];
+    let admission = repo.prepare_joint_operation(existing).await.unwrap();
+    {
+        let conn = repo.conn.lock().unwrap();
+        // Isolate authoritative target accounting from public source identity.
+        conn.execute("UPDATE joint_candidate_allocations_v1 SET target_key='root-binding-source' WHERE intent_id=?1 AND allocation_key='source_transaction'",[&admission.intent_id]).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE kind='active_checkpoint' AND state!='released'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+        assert!(conn
+            .query_row(
+                "SELECT holder IS NULL FROM joint_fences WHERE kind='source' AND id=?1",
+                [&record.runtime_id],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+    }
+    let save = save_request("second-target-transaction", &source, &record);
+    assert_eq!(
+        save.candidate.as_ref().unwrap().policy.active_per_runtime,
+        2
+    );
+    let before = rows(&repo);
+    let error = repo
+        .prepare_joint_operation(save.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("candidate target count exceeded"),
+        "{error}"
+    );
+    assert_eq!(before, rows(&repo));
+    repo.conn.lock().unwrap().execute("UPDATE joint_candidate_allocations_v1 SET target_key='independent-target' WHERE intent_id=?1 AND allocation_key='source_transaction'",[&admission.intent_id]).unwrap();
+    repo.prepare_joint_operation(save).await.unwrap();
+    eprintln!("target-only counterfactual: active Runtime=1/2, source fence free; same target refused; changing only existing target permits admission");
 }
