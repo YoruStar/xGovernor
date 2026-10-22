@@ -529,7 +529,7 @@ impl ProfileRouter {
                     .cloned(),
             )?;
             guard.validate_bytes(&serde_json::to_vec(profile).map_err(|_| denied())?)?;
-            let references = serde_json::json!({
+            let mut references = serde_json::json!({
                 "profile_id":profile.profile_id,"revision":profile.revision,
                 "owner_kind":profile.owner_kind,"runtime_kind":profile.runtime_kind,"backing_schema":profile.backing_schema,
                 "deployment_id":profile.deployment_id,"database_identity":guard.database_identity(),
@@ -538,13 +538,16 @@ impl ProfileRouter {
                 "secret_version_refs":profile.secret_version_refs,"release_ref":profile.release_ref,
                 "role":profile.role,"policy_digest":host_digest(&serde_json::to_value(&profile.policy).map_err(|_|denied())?),"usage_requirement":"unknown", "required_capabilities":profile.required_capabilities,
                 "release":profile.release,"declaration":profile.declaration,"host_sha256":revision.host_sha256,
-                "experimental_candidate_save":profile.experimental_candidate_save,
                 "state_root":revision.management.state_root,"runtime_root":revision.management.runtime_root,
                 "config_root":revision.management.config_root,"cache_root":revision.management.cache_root,
                 "working_directory":revision.management.working_directory,"fs_root":revision.management.fs_root,
                 "home_directory":revision.management.home_directory,"executable_search_path":revision.management.executable_search_path,
                 "environment_keys":revision.management.base_environment.keys().collect::<Vec<_>>(),
             });
+            if let Some(permit) = &profile.experimental_candidate_save {
+                references["experimental_candidate_save"] =
+                    serde_json::to_value(permit).map_err(|_| denied())?;
+            }
             guard.register_configuration(&profile.revision, &revision.digest, &references)?;
             map.insert(profile.revision.clone(), revision);
         }
@@ -934,5 +937,5 @@ impl JointSessionLifecycle for ProfileRouter {
         }
         selected.owner.reconcile(pending, repository).await
     }
-    // Candidate capture/load and public close retain the lifecycle's strict refusal.
+    // Load and public close retain the lifecycle's strict refusal.
 }
