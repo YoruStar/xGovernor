@@ -49,6 +49,41 @@ pub(crate) fn validate_existing(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare("SELECT binding_id,generation,public_checkpoint_id,save_intent_id,root_binding_id,root_generation,lifecycle_parent_id,provenance_json,backing_id,backing_branch_id,paired_checkpoint_id,source_proof_checkpoint_id,state,verification_json,blocker_json FROM joint_candidates_v1 LIMIT 0")?;
     conn.prepare("SELECT intent_id,allocation_key,binding_id,generation,kind,runtime_scope,source_key,target_key,state,native_kind,native_id,origin_step,release_step,release_evidence_json FROM joint_candidate_allocations_v1 LIMIT 0")?;
     conn.prepare("SELECT cleanup_id,origin_intent_id,origin_step,binding_id,generation,root_binding_id,root_generation,runtime_scope,resource_kind,native_id,allocation_key,state,holder_intent_id,body FROM joint_cleanup_items_v1 LIMIT 0")?;
+    let mut rows=conn.prepare("SELECT binding_id,generation,root_binding_id,root_generation,lifecycle_parent_id,verification_json FROM joint_candidates_v1")?;
+    let states = rows.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, u64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    })?;
+    for row in states {
+        let (binding, generation, root, root_generation, parent, body) = row?;
+        let state: JointCandidateStateV1 =
+            serde_json::from_str(&body).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if state.schema_version != 1
+            || state.provenance.schema_version != 1
+            || state.binding.binding_id != binding
+            || state.generation != generation
+            || generation == 0
+            || state.root_binding.binding_id != root
+            || state.root_generation != root_generation
+            || root_generation == 0
+            || state.lifecycle_parent_id != parent
+            || state.root_binding != state.provenance.root_binding
+            || state.root_generation != state.provenance.root_generation
+            || state.lifecycle_parent_id != state.provenance.native_root_id
+            || state.logical_root_id.is_empty()
+            || state.provenance.source_native_id.is_empty()
+            || state.provenance.runtime_scope.is_empty()
+            || state.provenance.policy.validate().is_err()
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
     Ok(true)
 }
 
@@ -464,15 +499,18 @@ pub(crate) fn record(
         }
         if j.logical_action == "fork" {
             if let Some(id) = o.result.get("thinkthreadId").and_then(|v| v.as_str()) {
+                // A reported creation must never transfer ownership of its
+                // source or lifecycle parent to a compensating candidate.
+                if id == k.provenance.source_native_id || id == k.lifecycle_parent_id {
+                    k.blocker = Some("fork_identity_alias".into());
+                    continue;
+                }
                 let branch = o
                     .result
                     .get("fsBranchId")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| conflict("private fork lacks branch"))?;
-                if o.result["sourceThinkthreadId"] != k.provenance.source_native_id
-                    || o.result["parentThinkthreadId"] != k.lifecycle_parent_id
-                    || k.backing_id.as_deref().is_some_and(|old| old != id)
-                {
+                if k.backing_id.as_deref().is_some_and(|old| old != id) {
                     return Err(conflict("candidate fork relation mismatch"));
                 }
                 k.backing_id = Some(id.into());
@@ -501,13 +539,17 @@ pub(crate) fn record(
     if let Some(latest) = latest {
         if !matches!(
             k.blocker.as_deref(),
-            Some("conflicting_domain_terminal" | "observation_budget_exhausted")
+            Some(
+                "conflicting_domain_terminal"
+                    | "observation_budget_exhausted"
+                    | "fork_identity_alias"
+            )
         ) {
             k.blocker = latest.blocker;
         }
     }
     for resource in &outcome.resources {
-        if n.effect == NativeEffect::Create {
+        if n.effect == NativeEffect::Create && k.blocker.as_deref() != Some("fork_identity_alias") {
             own_object(tx, a, &k.logical_root_id, &resource.kind, &resource.id)?;
         }
     }
@@ -601,9 +643,12 @@ pub(crate) fn publish(tx: &Transaction<'_>, a: &JointAdmission) -> Result<()> {
         || k.backing_branch_id != backing.branch_id
         || source.source_id != k.provenance.source_native_id
         || source.session_format != backing.session_format
-        || source.session_artifact_digest != backing.session_artifact_digest
     {
         return Err(conflict("candidate pair verification failed"));
+    }
+    let fork: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps n,json_each(json_extract(n.outcome_json,'$.observations')) e WHERE n.intent_id=?1 AND json_extract(n.intent_json,'$.journal.logical_action')='fork' AND json_extract(n.outcome_json,'$.state')='completed' AND json_extract(e.value,'$.domain_state')='succeeded' AND json_extract(e.value,'$.result.thinkthreadId')=?2 AND json_extract(e.value,'$.result.sourceThinkthreadId')=?3 AND json_extract(e.value,'$.result.parentThinkthreadId')=?4 AND json_extract(e.value,'$.result.fsBranchId')=?5 AND json_extract(e.value,'$.fresh_view.thinkthreadId')=?2 AND json_extract(e.value,'$.fresh_view.rootId')=?4 AND json_extract(e.value,'$.fresh_view.parentId')=?4 AND json_extract(e.value,'$.fresh_view.derivation.sourceThinkthreadId')=?3 AND json_extract(e.value,'$.fresh_view.fsBranchId')=?5)", params![a.intent_id,k.backing_id,k.provenance.source_native_id,k.lifecycle_parent_id,k.backing_branch_id], |r| r.get(0))?;
+    if !fork {
+        return Err(conflict("candidate fork identity chain is not verified"));
     }
     let stopped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND json_extract(intent_json,'$.journal.logical_action')='stop' AND json_extract(outcome_json,'$.state')='completed' AND EXISTS(SELECT 1 FROM json_each(json_extract(outcome_json,'$.observations')) WHERE json_extract(value,'$.domain_state')='succeeded' AND lower(json_extract(value,'$.fresh_view.state'))='stopped' AND json_extract(value,'$.fresh_view.thinkthreadId')=?2))",params![a.intent_id,k.backing_id],|r|r.get(0))?;
     if !stopped {

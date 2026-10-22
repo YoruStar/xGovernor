@@ -4,7 +4,9 @@ import fcntl
 import json
 import os
 import struct
+import sqlite3
 import sys
+import time
 
 state_path = os.environ["XG_TEST_STATE"]
 trace_path = os.environ["XG_TEST_TRACE"]
@@ -43,10 +45,41 @@ while True:
         control={}
         if os.path.exists(state_path+".control"):
             with open(state_path+".control") as inp: control=json.load(inp)
-        with open(trace_path,"a") as trace: trace.write(json.dumps(dict(method=method,params=p))+"\n")
+        checked=False
+        if p.get("operationId") and method!="operation.get" and os.environ.get("XG_TEST_DB"):
+            db=sqlite3.connect(os.environ["XG_TEST_DB"])
+            row=db.execute("SELECT n.intent_json,n.outcome_json,o.request_json FROM joint_native_steps n JOIN joint_operations o ON o.id=n.intent_id WHERE n.operation_id=?",[p["operationId"]]).fetchone()
+            assert row is not None
+            identity,outcome,prepared=(json.loads(v) for v in row)
+            if prepared.get("candidate"):
+                assert identity["method"]==method and identity["operation_id"]==p["operationId"] and identity["digest"]==p["operationDigest"]
+                assert identity["params"]=={k:v for k,v in p.items() if k not in ("operationId","operationDigest")}
+                assert outcome["state"]=="unknown"
+                for previous in db.execute("SELECT outcome_json FROM joint_native_steps WHERE intent_id=? AND step<?",[prepared["context"]["intent_id"],identity["step"]]):
+                    assert previous[0] is not None and json.loads(previous[0])["state"] in ("completed","failed","not_sent")
+                holders=db.execute("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder=?",[prepared["context"]["intent_id"]]).fetchone()[0]
+                assert holders==2
+                checked=True
+            db.close()
+        with open(trace_path,"a") as trace: trace.write(json.dumps(dict(method=method,params=p,journal_checked=checked))+"\n")
+        checkpoint_role="proof" if state.get("checkpoints",{}).get(p.get("checkpointId"),{}).get("sourceThinkthreadId")==root_id else "retained"
         result=None; error=None; operation=p.get("operationId")
         handle=dict(scope="thinkthread",operationId=operation,operationDigest=p.get("operationDigest"))
-        if method=="handshake":
+        fail = control.get("fail_method")==method and (not control.get("fail_backing_only") or p.get("thinkthreadId")!=root_id)
+        if fail:
+            code=control.get("failure_code","ExecutionFailed")
+            attempted="attempted-"+operation
+            details=dict(thinkthreadId=attempted,fsSnapshotId="attempted-snapshot-"+operation)
+            if code=="ChildDerivationCleanupRequired" and control.get("published_partial"):
+                state["objects"][attempted]=view(attempted,"Stopped",root_id,"partial-branch-"+operation)
+            error=dict(code=code,message="injected terminal failure",retryable=False,delivery="accepted",details=details if method=="thinkthread.fork" else None)
+            state["operations"][operation]=dict(operation=handle,method=method,state="failed",acceptedAt="2026-01-01T00:00:00Z",error=error)
+            if method=="checkpoint.create":
+                r=request(operation,"create",None,"failed");r["error"]={"code":error["code"],"message":error["message"]}
+                state["requests"][r["requestId"]]=r
+            control.pop("fail_method")
+            with open(state_path+".control","w") as out:json.dump(control,out)
+        elif method=="handshake":
             result=dict(managementProtocolVersion=2,contractFingerprint=p["contractFingerprint"],hostVersion="fixture",hostBuildId="fixture",installationId="fixture",runtimeDefinitionSchemaRange=dict(minimum=1,maximum=1),runtimeStateSchemaRange=dict(minimum=1,maximum=1),supportedFeatures=[])
         elif method=="context.bind": result=dict(bound=True)
         elif method=="thinkthread.create":
@@ -60,6 +93,12 @@ while True:
             if result is not None:
                 result=dict(result)
                 if control.get("source_state") and p["thinkthreadId"]==root_id: result["state"]=control["source_state"]
+                if p["thinkthreadId"]==root_id:
+                    if control.get("source_session"):result["sessionState"]=control["source_session"]
+                    if control.get("source_recovery"):result["needsRecovery"]=True
+                else:
+                    if control.get("view_field"):result[control["view_field"]]=control["view_value"]
+                    if control.get("stop_fresh_running") and result["state"]=="Stopped":result["state"]="Running"
             else: error=dict(code="ThinkThreadNotFound",message="missing",retryable=False,delivery="not_sent")
         elif method=="thinkthread.fork":
             identity="child-"+operation; branch="branch-"+operation
@@ -77,7 +116,7 @@ while True:
             r=request(operation,"create",dict(kind="created",checkpointId=identity))
             state["requests"][r["requestId"]]=r
             state["checkpoints"][identity]=dict(id=identity,sourceThinkthreadId=target,sourcePresent=True,createdAtUnixMs="1",state="available",sourceContentRevision="1",sourceFsKind="private" if "fsBranchId" in v else "direct",sessionFormat=dict(id="fixture-native",version=1),boundary="terminal",sessionArtifactDigest="b"*64,sessionArtifactBytes="12",fsSnapshotId="snapshot-"+operation,fsLogicalBytes="1",createdByRequestId=r["requestId"],label=None)
-            result=dict(operation=handle,request=r)
+            result=dict(operation=handle,request=request(operation,"create",dict(kind="created",checkpointId=identity),"accepted"))
         elif method=="checkpoint.get":
             result=dict(state["checkpoints"][p["checkpointId"]])
             field=control.get("capture_field")
@@ -85,13 +124,21 @@ while True:
         elif method=="checkpoint.request.get":
             r=dict(state["requests"][p["requestId"]])
             if control.get("domain_state"): r["state"]=control["domain_state"]
+            sequence=control.get("domain_states")
+            if sequence:
+                counts=state.setdefault("domain_queries",{});index=counts.get(p["requestId"],0)
+                r["state"]=sequence[min(index,len(sequence)-1)];counts[p["requestId"]]=index+1
+            if control.get("request_not_found"):error=dict(code="CheckpointRequestNotFound",message="unknown request",retryable=False,delivery="not_sent")
             result=dict(request=r,continuationMessage=None,continuationRecovery=None,recoveryBlocker=None)
         elif method=="checkpoint.remove":
             state["checkpoints"].pop(p["checkpointId"],None)
             r=request(operation,"remove",dict(kind="removed",checkpointId=p["checkpointId"]))
             state["requests"][r["requestId"]]=r
             result=dict(operation=handle,request=r)
-        elif method=="operation.get": result=state["operations"].get(p["operationId"])
+        elif method=="operation.get":
+            result=state["operations"].get(p["operationId"])
+            if result is not None and result["method"]=="thinkthread.stop" and control.get("stop_domain"):
+                result=dict(result);result["state"]=control["stop_domain"]
         elif method=="message.send":
             mid="message-"+operation
             message=dict(messageId=mid,recipientThinkthreadId=p["recipientThinkthreadId"],text=p["text"],truncated=False,state="completed",createdAtUnixMs="1",completedAtUnixMs="2",replyText="fixture reply",replyTruncated=False)
@@ -99,10 +146,18 @@ while True:
             result=dict(operation=handle,message=message)
         elif method in ("message.get","message.wait"): result=state["messages"][p["messageId"]]
         else: error=dict(code="UnsupportedMethod",message="fixture method unavailable",retryable=False,delivery="not_sent")
-        if operation and result is not None:
+        if method=="thinkthread.fork" and result is not None and control.get("fork_field"):
+            result[control["fork_field"]]=control["fork_value"]
+        if operation and result is not None and method!="operation.get":
             raw={k:v for k,v in result.items() if k!="operation"}
             state["operations"][operation]=dict(operation=handle,method=method,state="succeeded",acceptedAt="2026-01-01T00:00:00Z",result=raw)
         with open(state_path,"w") as out: json.dump(state,out)
+        target=p.get("thinkthreadId",p.get("sourceThinkthreadId",(p.get("thinkthreadIds") or [""])[0]))
+        if control.get("gate_method")==method and (not control.get("gate_target") or (control["gate_target"]=="root")== (target==root_id)) and (not control.get("gate_checkpoint_role") or control["gate_checkpoint_role"]==checkpoint_role):
+            gate=state_path+".gate"
+            with open(gate+".reached","w") as out:json.dump(dict(method=method,params=p,result=result,error=error),out)
+            until=time.monotonic()+30
+            while os.path.exists(gate) and time.monotonic()<until:time.sleep(.02)
         if control.get("drop_method")==method:
             control.pop("drop_method")
             with open(state_path+".control","w") as out:json.dump(control,out)

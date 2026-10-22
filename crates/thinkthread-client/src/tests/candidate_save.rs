@@ -1,4 +1,5 @@
 use super::*;
+use crate::sdk;
 fn policy() -> JointCandidateCountPolicyV1 {
     JointCandidateCountPolicyV1 {
         policy_ref: "candidate-counts/v1".into(),
@@ -23,8 +24,13 @@ fn policy() -> JointCandidateCountPolicyV1 {
 }
 fn fixture() -> Fixture {
     let mut f = Fixture::new();
+    let database = f.root.path().join("db").to_string_lossy().into_owned();
+    for c in f.configurations.values_mut() {
+        c.base_environment
+            .insert("XG_TEST_DB".into(), database.clone());
+    }
     let config = f.configurations.get_mut("A").unwrap();
-    std::fs::write(
+    executable_fixture::write_executable(
         &config.host_executable,
         include_str!("../../tests/support/paired_save_host.py"),
     )
@@ -124,6 +130,34 @@ async fn experimental_candidate_public_save_preserves_declarations_and_continues
     assert_ne!(k.logical_root_id, k.lifecycle_parent_id);
     assert_eq!(caps, source.capabilities);
     assert_eq!(declaration, f.profile("A").declaration);
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let native_calls = mutations(&f).len();
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            serde_json::from_value(json!({"checkpoint_id":saved.checkpoint_id})).unwrap()
+        )
+        .await
+        .is_err());
+    assert!(application
+        .delete_checkpoint(
+            &SecurityContext::admin("operator"),
+            serde_json::from_value(json!({"checkpoint_id":saved.checkpoint_id})).unwrap()
+        )
+        .await
+        .is_err());
+    for id in [
+        "source",
+        k.backing_id.as_deref().unwrap(),
+        k.paired_checkpoint_id.as_deref().unwrap(),
+    ] {
+        assert!(application
+            .close(&SecurityContext::admin("operator"), id, Default::default())
+            .await
+            .is_err());
+    }
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(native_calls, mutations(&f).len());
     let request = serde_json::from_value(
         json!({"runtime_id":"source","text":"continue","client_request_id":"after-save"}),
     )
@@ -190,6 +224,7 @@ async fn experimental_candidate_permit_fields_fail_before_any_mutation() {
         "revision",
         "release",
         "expiry",
+        "past_expiry",
         "scope",
         "digest",
         "missing",
@@ -203,6 +238,7 @@ async fn experimental_candidate_permit_fields_fail_before_any_mutation() {
             "revision" => permit.profile_revision = "other".into(),
             "release" => permit.release_ref = "other".into(),
             "expiry" => permit.expires_at_ms = 100,
+            "past_expiry" => permit.expires_at_ms = 99,
             "scope" => permit.environment_scope = "task_image".into(),
             "digest" => permit.policy_digest = "wrong".into(),
             _ => {}
@@ -340,41 +376,61 @@ async fn native_experimental_candidate_worker() {
         base_environment: c
             .environment_keys
             .iter()
-            .map(|k| (k.clone(), std::env::var(k).unwrap()))
+            .map(|k| {
+                (
+                    k.clone(),
+                    input["environment"]
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| std::env::var(k).unwrap()),
+                )
+            })
             .collect(),
         connect_timeout: Duration::from_secs(10),
     };
     let mut p: ExecutionProfile = serde_json::from_value(input["profile"].clone()).unwrap();
     p.context_digest = management_config_digest(&config);
-    let permit = p.experimental_candidate_save.as_mut().unwrap();
-    permit.policy_digest = permit.policy.digest();
-    let budget: JointBudgetPolicy = [
-        ("session", 8),
-        ("root", 8),
-        ("checkpoint", 32),
-        ("operation", 64),
-        ("record_bytes", 16_000_000),
-    ]
-    .into_iter()
-    .map(|(k, total)| {
-        (
-            k.into(),
-            JointResourceBudget {
-                total,
-                recovery_reserve: 0,
-            },
-        )
-    })
-    .collect();
+    if let Some(permit) = p.experimental_candidate_save.as_mut() {
+        permit.policy_digest = permit.policy.digest();
+    }
+    let budget: JointBudgetPolicy = if input.get("budget").is_some() {
+        serde_json::from_value(input["budget"].clone()).unwrap()
+    } else {
+        [
+            ("session", 8),
+            ("root", 8),
+            ("checkpoint", 32),
+            ("operation", 64),
+            ("record_bytes", 16_000_000),
+        ]
+        .into_iter()
+        .map(|(k, total)| {
+            (
+                k.into(),
+                JointResourceBudget {
+                    total,
+                    recovery_reserve: 0,
+                },
+            )
+        })
+        .collect()
+    };
     let database_path = std::path::Path::new(input["database"].as_str().unwrap());
     if !database_path.exists() {
         drop(SqliteSessionRepository::open(database_path).unwrap());
     }
+    let resource_roots: Vec<PathBuf> = if let Some(roots) = input.get("resource_roots") {
+        serde_json::from_value(roots.clone()).unwrap()
+    } else {
+        vec![PathBuf::from(input["resource_root"].as_str().unwrap())]
+    };
+    let before_upgrade = (mode == "upgrade").then(|| owned_snapshot::database(database_path));
     let guard = DeploymentGuard::acquire(
         std::path::Path::new(input["database"].as_str().unwrap()),
         &p.deployment_id,
         std::path::Path::new(input["locks"].as_str().unwrap()),
-        &[PathBuf::from(input["resource_root"].as_str().unwrap())],
+        &resource_roots,
         &budget,
     )
     .unwrap();
@@ -406,6 +462,10 @@ async fn native_experimental_candidate_worker() {
         clock.clone(),
     )
     .unwrap();
+    if let Some(before) = before_upgrade {
+        assert_eq!(before, owned_snapshot::database(database_path));
+        emit("upgrade-assembly", json!({"business_rows_unchanged":true}));
+    }
     let ids = Arc::new(Ids(AtomicU64::new(100)));
     let application = SessionApplication::with_runtime_registry(
         ROOT_RUNTIME_KIND,
@@ -497,6 +557,56 @@ async fn native_experimental_candidate_worker() {
             },
         );
         assert!(saved.is_ok(), "{saved:?}");
+        let checkpoint = router
+            .repository()
+            .get_joint_checkpoint(&saved.unwrap().checkpoint_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let k = router
+            .repository()
+            .get_joint_binding(checkpoint.binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .candidate
+            .unwrap();
+        let client = config.connect().await.unwrap();
+        let backing = client
+            .thinkthreads()
+            .get(sdk::ThinkThreadTargetRequest {
+                thinkthread_id: k.backing_id.clone().unwrap(),
+            })
+            .await
+            .unwrap();
+        let retained = client
+            .checkpoints()
+            .get(sdk::CheckpointTargetRequest {
+                runtime_thinkthread_id: k.lifecycle_parent_id.clone(),
+                checkpoint_id: k.paired_checkpoint_id.clone().unwrap(),
+            })
+            .await
+            .unwrap();
+        assert!(backing.state.eq_ignore_ascii_case("stopped"));
+        assert_eq!(
+            backing.parent_id.as_deref(),
+            Some(k.lifecycle_parent_id.as_str())
+        );
+        assert_eq!(backing.fs_branch_id, k.backing_branch_id);
+        assert_eq!(retained.state, sdk::CheckpointState::Available);
+        assert_eq!(
+            retained.source_thinkthread_id,
+            k.backing_id.as_deref().unwrap()
+        );
+        assert_eq!(
+            k.source_capture.as_ref().unwrap().session_format,
+            k.backing_capture.as_ref().unwrap().session_format
+        );
+        emit(
+            "paired-verified",
+            json!({"candidate":k,"backing":backing,"retained":retained}),
+        );
+        client.close().await.unwrap();
     } else if mode == "resume" {
         let pending = router
             .repository()
@@ -508,7 +618,12 @@ async fn native_experimental_candidate_worker() {
             emit("reconcile", json!({"ok":result.is_ok()}));
             result.unwrap();
         }
-    } else if mode == "continue" {
+    } else if mode == "save" {
+        let saved = application.checkpoint(&ctx, checkpoint(source_id)).await;
+        emit("save-result", json!({"ok":saved.is_ok()}));
+        assert!(saved.is_ok(), "{saved:?}");
+    } else if mode == "continue" || mode == "upgrade" {
+        let before = native_candidate_rows(database_path);
         let record = router.repository().get(source_id).await.unwrap().unwrap();
         let context = JointOperationContext {
             intent_id: "native-followup-message".into(),
@@ -537,7 +652,11 @@ async fn native_experimental_candidate_worker() {
             .unwrap();
         let terminal = submitted.terminal.unwrap().await.unwrap();
         assert!(terminal.failure.is_none());
-        emit("followup-message", json!({"completed":true}));
+        assert_eq!(before, native_candidate_rows(database_path));
+        emit(
+            "followup-message",
+            json!({"completed":true,"candidate_rows_unchanged":true}),
+        );
     } else if mode == "cleanup" {
         let client = config.connect().await.unwrap();
         let source = router.repository().get(source_id).await.unwrap().unwrap();
@@ -578,18 +697,117 @@ async fn native_experimental_candidate_worker() {
                         uuid,
                         sdk::CheckpointTargetRequest {
                             runtime_thinkthread_id: root_id.clone(),
-                            checkpoint_id: checkpoint.id,
+                            checkpoint_id: checkpoint.id.clone(),
                         },
                     )
                     .await
                     .unwrap();
                 emit("cleanup-checkpoint", serde_json::to_value(&result).unwrap());
-                assert_eq!(result.request.state, sdk::CheckpointRequestState::Succeeded);
+                let mut request = result.request;
+                for _ in 0..100 {
+                    if request.state == sdk::CheckpointRequestState::Succeeded {
+                        break;
+                    }
+                    assert!(matches!(
+                        request.state,
+                        sdk::CheckpointRequestState::Accepted
+                            | sdk::CheckpointRequestState::Running
+                    ));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    request = client
+                        .checkpoints()
+                        .get_request(sdk::CheckpointRequestGetRequest {
+                            runtime_thinkthread_id: root_id.clone(),
+                            request_id: request.request_id.clone(),
+                        })
+                        .await
+                        .unwrap()
+                        .request;
+                    emit(
+                        "cleanup-checkpoint-query",
+                        serde_json::to_value(&request).unwrap(),
+                    );
+                }
+                assert_eq!(request.state, sdk::CheckpointRequestState::Succeeded);
+                assert!(
+                    matches!(request.result,Some(sdk::CheckpointMainResult::Removed{checkpoint_id}) if checkpoint_id==checkpoint.id)
+                );
             }
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
             }
+        }
+        let page = client
+            .checkpoints()
+            .list(sdk::CheckpointListRequest {
+                runtime_thinkthread_id: root_id.clone(),
+                source_thinkthread_id: None,
+                cursor: None,
+                limit: 256,
+            })
+            .await
+            .unwrap();
+        assert!(page.checkpoints.is_empty() && page.next_cursor.is_none());
+        emit(
+            "cleanup-checkpoint-list",
+            serde_json::to_value(page).unwrap(),
+        );
+        let db = rusqlite::Connection::open(database_path).unwrap();
+        let children:Vec<String>=db.prepare("SELECT o.native_id FROM joint_objects o JOIN joint_bindings b ON b.id=o.binding_id WHERE o.kind='child' AND o.absent=0 AND b.root_id=?1").unwrap().query_map([&binding.creation.root_id],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+        drop(db);
+        for child in children {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            emit(
+                "cleanup-intent",
+                json!({"method":"thinkthread.stop","operation":uuid,"target":child}),
+            );
+            let stopped = client
+                .thinkthreads()
+                .stop_with_operation(
+                    uuid,
+                    sdk::ThinkThreadStopRequest {
+                        thinkthread_ids: vec![child.clone()],
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let terminal = native_terminal(&client, &stopped.operation, "thinkthread.stop").await;
+            emit("cleanup-child-stop", terminal);
+            let view = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: child.clone(),
+                })
+                .await
+                .unwrap();
+            assert!(view.state.eq_ignore_ascii_case("stopped"));
+            let uuid = uuid::Uuid::new_v4().to_string();
+            emit(
+                "cleanup-intent",
+                json!({"method":"thinkthread.remove","operation":uuid,"target":child}),
+            );
+            let removed = client
+                .thinkthreads()
+                .remove_with_operation(
+                    uuid,
+                    sdk::ThinkThreadRemoveRequest {
+                        thinkthread_ids: vec![child.clone()],
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(removed
+                .targets
+                .iter()
+                .all(|t| t.thinkthread_id == child && t.status == "removed"));
+            let terminal = native_terminal(&client, &removed.operation, "thinkthread.remove").await;
+            emit("cleanup-child-remove", terminal);
+            assert!(
+                matches!(client.thinkthreads().get(sdk::ThinkThreadTargetRequest{thinkthread_id:child}).await,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
+            );
         }
         let uuid = uuid::Uuid::new_v4().to_string();
         emit(
@@ -607,7 +825,9 @@ async fn native_experimental_candidate_worker() {
             )
             .await
             .unwrap();
+        let terminal = native_terminal(&client, &stopped.operation, "thinkthread.stop").await;
         emit("cleanup-stop", serde_json::to_value(stopped).unwrap());
+        emit("cleanup-stop-query", terminal);
         let uuid = uuid::Uuid::new_v4().to_string();
         emit(
             "cleanup-intent",
@@ -625,10 +845,23 @@ async fn native_experimental_candidate_worker() {
             .await
             .unwrap();
         assert!(removed.targets.iter().all(|t| t.status == "removed"));
+        let terminal = native_terminal(&client, &removed.operation, "thinkthread.remove").await;
         emit("cleanup-root", serde_json::to_value(removed).unwrap());
+        emit("cleanup-root-query", terminal);
         assert!(
             matches!(client.thinkthreads().get(sdk::ThinkThreadTargetRequest{thinkthread_id:root_id}).await,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
         );
+        let page = client
+            .thinkthreads()
+            .list(sdk::ThinkThreadListRequest {
+                include_children: true,
+                forest_order: true,
+                page: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert!(page.items.is_empty() && page.next_cursor.is_none());
+        emit("cleanup-final-list", serde_json::to_value(page).unwrap());
         client.close().await.unwrap();
     } else {
         panic!("unknown native worker mode");
@@ -645,7 +878,7 @@ async fn candidate_capture_metadata_mismatch_compensates_each_owned_object() {
         ("fsSnapshotId", json!(""), false),
         ("sourceFsKind", json!("private"), false),
         ("sessionFormat", json!({"id":"other","version":1}), true),
-        ("sessionArtifactDigest", json!("different"), true),
+        ("sessionArtifactDigest", json!(""), true),
     ] {
         let f = fixture();
         let router = f.router(profile(&f), true).unwrap();
@@ -711,31 +944,814 @@ async fn candidate_source_preconditions_refuse_without_admitting_an_intent() {
 }
 #[tokio::test]
 async fn candidate_modes_reject_even_with_valid_experimental_registration() {
-    for mode in [AdmissionMode::Disabled, AdmissionMode::ProductionCandidate] {
+    for mode in [
+        AdmissionMode::Disabled,
+        AdmissionMode::ProductionCandidate,
+        AdmissionMode::Experiment,
+    ] {
+        for enabled in [false, true] {
+            let f = fixture();
+            let mut p = profile(&f);
+            p.admission_mode = mode.clone();
+            let router = f.router(p, true).unwrap();
+            let config = f.configurations["A"].clone();
+            let create=serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"models":[],"allowSharedFs":false})).unwrap();
+            let owner =
+                RootSessionOwner::new(config.clone(), create, "A".into(), 0, 0, 3000).unwrap();
+            let normalized = NormalizedSessionEnvironment {
+                workspace: WorkspaceFacts {
+                    workspace_id: "context/A".into(),
+                    root: config.fs_root.to_string_lossy().into(),
+                    access: WorkspaceAccess::ReadWrite,
+                    revision: None,
+                    metadata: json!({}),
+                },
+                isolation: IsolationFacts {
+                    boundary: IsolationBoundary::Host,
+                    workspace_access: WorkspaceAccess::ReadWrite,
+                    network: NetworkIsolation::None,
+                    metadata: json!({}),
+                },
+                sandbox_capabilities: BTreeSet::new(),
+                llm: None,
+                lease: None,
+            };
+            owner
+                .open(
+                    f.ctx("A", "open", "source"),
+                    JointOpenInput {
+                        request: f.request(),
+                        normalized,
+                        capabilities: EffectiveCapabilities {
+                            runtime: BTreeSet::new(),
+                            sandbox: BTreeSet::new(),
+                        },
+                    },
+                    router.repository(),
+                )
+                .await
+                .unwrap();
+            let before = owned_snapshot::database(&f.root.path().join("db"));
+            let calls = mutations(&f).len();
+            let result = app(&f, &router, enabled)
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await;
+            let allowed = mode == AdmissionMode::Experiment && enabled;
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "mode={mode:?} enabled={enabled} {result:?}"
+            );
+            if !allowed {
+                assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+                assert_eq!(calls, mutations(&f).len());
+            }
+        }
+    }
+}
+
+fn process_input(root: &std::path::Path) -> Value {
+    let f = fixture();
+    let p = profile(&f);
+    let config = &f.configurations["A"];
+    let raw = json!({"host_executable":config.host_executable,"resource_roots":[f.root.path().join("A"),f.root.path().join("B")],"database":f.root.path().join("db"),"locks":f.root.path().join("locks"),"source_id":"source","profile":p,"budget":budget(),"now_ms":100,"journal":root.join("journal.ndjson"),"environment":config.base_environment,"context":{"stateRoot":config.state_root,"runtimeRoot":config.runtime_root,"configRoot":config.config_root,"cacheRoot":config.cache_root,"workingDirectory":config.working_directory,"fsRoot":config.fs_root,"homeDirectory":config.home_directory,"executableSearchPath":config.executable_search_path,"environmentKeys":config.base_environment.keys().collect::<Vec<_>>()},"create":{"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"models":[],"allowSharedFs":false}});
+    let input: Value = serde_json::from_str(
+        &serde_json::to_string(&raw)
+            .unwrap()
+            .replace(f.root.path().to_str().unwrap(), root.to_str().unwrap()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("locks")).unwrap();
+    std::fs::set_permissions(root.join("locks"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["A", "B"] {
+        for dir in ["state", "runtime", "config", "cache", "work", "fs", "home"] {
+            std::fs::create_dir_all(root.join(name).join(dir)).unwrap();
+        }
+    }
+    executable_fixture::write_executable(
+        &root.join("host"),
+        include_bytes!("../../tests/support/paired_save_host.py"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("input.json"),
+        serde_json::to_vec_pretty(&input).unwrap(),
+    )
+    .unwrap();
+    input
+}
+fn start_process(root: &std::path::Path, mode: &str, crash: bool) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let log = std::fs::File::create(root.join(format!("{mode}.log"))).unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "profile_tests::candidate_save::native_experimental_candidate_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("XG_NATIVE_SAVE_CONFIG", root.join("input.json"))
+        .env("XG_NATIVE_SAVE_MODE", mode)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .process_group(0);
+    if crash {
+        command.env("XG_SAVE_CRASH_CONTROL", root.join("crash.json"));
+    }
+    command.spawn().unwrap()
+}
+fn wait_process(root: &std::path::Path, mut child: std::process::Child, mode: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "{mode}: {}",
+                std::fs::read_to_string(root.join(format!("{mode}.log"))).unwrap()
+            );
+            break;
+        }
+        if std::time::Instant::now() > until {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("worker deadline: {mode}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+#[test]
+fn candidate_crashes_reopen_all_connections_and_preserve_exact_operations() {
+    let actions = [
+        "source_capture",
+        "fork",
+        "start",
+        "backing_capture",
+        "stop",
+        "compensation:checkpoint.remove:proof",
+        "compensation:checkpoint.remove:retained",
+        "compensation:thinkthread.stop",
+        "compensation:thinkthread.remove",
+    ];
+    for action in actions {
+        for phase in [
+            "persisted",
+            "sent",
+            "response",
+            "recorded",
+            "capture_recorded",
+        ] {
+            if phase == "capture_recorded" && action != "source_capture" {
+                continue;
+            }
+            let root = tempfile::tempdir().unwrap();
+            process_input(root.path());
+            let compensating = action.starts_with("compensation:");
+            let mut config = if compensating {
+                json!({"capture_field":"sessionFormat","capture_value":{"id":"different","version":1},"backing_only":true})
+            } else {
+                json!({})
+            };
+            let crash = phase != "sent";
+            let marker = if crash {
+                std::fs::write(
+                    root.path().join("crash.json"),
+                    serde_json::to_vec(&json!({"phase":phase,"action":action})).unwrap(),
+                )
+                .unwrap();
+                root.path().join("crash.json.reached")
+            } else {
+                let (method, target) = match action {
+                    "source_capture" => ("checkpoint.create", "root"),
+                    "fork" => ("thinkthread.fork", ""),
+                    "start" => ("thinkthread.start", "child"),
+                    "backing_capture" => ("checkpoint.create", "child"),
+                    "stop" => ("thinkthread.stop", "child"),
+                    "compensation:checkpoint.remove:proof"
+                    | "compensation:checkpoint.remove:retained" => ("checkpoint.remove", ""),
+                    "compensation:thinkthread.stop" => ("thinkthread.stop", "child"),
+                    _ => ("thinkthread.remove", "child"),
+                };
+                if action.starts_with("compensation:checkpoint.remove:") {
+                    config["gate_checkpoint_role"] = json!(action.rsplit(':').next().unwrap());
+                }
+                config["gate_method"] = json!(method);
+                config["gate_target"] = json!(target);
+                std::fs::write(root.path().join("A/state.json.gate"), b"").unwrap();
+                root.path().join("A/state.json.gate.reached")
+            };
+            std::fs::write(
+                root.path().join("A/state.json.control"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let mut child = start_process(root.path(), "open-save", crash);
+            let until = std::time::Instant::now() + Duration::from_secs(15);
+            while !marker.exists() && std::time::Instant::now() < until {
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!(
+                        "{action}/{phase}: {status} {}",
+                        std::fs::read_to_string(root.path().join("open-save.log")).unwrap()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(marker.exists(), "{action}/{phase} missing boundary");
+            assert!(std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .status()
+                .unwrap()
+                .success());
+            child.wait().unwrap();
+            let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder IS NOT NULL",[],|r|r.get::<_,u32>(0)).unwrap(),2,"{action}/{phase}");
+            let identities:Vec<(String,String,String)>=db.prepare("SELECT step,operation_id,intent_json FROM joint_native_steps WHERE intent_id='joint-public-102' ORDER BY step").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+            drop(db);
+            for name in ["crash.json", "A/state.json.gate"] {
+                let _ = std::fs::remove_file(root.path().join(name));
+            }
+            config.as_object_mut().unwrap().remove("gate_method");
+            config.as_object_mut().unwrap().remove("gate_target");
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("gate_checkpoint_role");
+            std::fs::write(
+                root.path().join("A/state.json.control"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            wait_process(
+                root.path(),
+                start_process(root.path(), "resume", false),
+                "resume",
+            );
+            let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+            for (step, id, intent) in identities {
+                let now:(String,String)=db.query_row("SELECT operation_id,intent_json FROM joint_native_steps WHERE intent_id='joint-public-102' AND step=?1",[step],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+                assert_eq!(now, (id, intent), "{action}/{phase}");
+            }
+            let stage: String = db
+                .query_row(
+                    "SELECT stage FROM joint_operations WHERE id='joint-public-102'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                stage,
+                if compensating {
+                    "compensated"
+                } else {
+                    "published"
+                },
+                "{action}/{phase}"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM joint_fences WHERE holder IS NOT NULL",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                0
+            );
+            let state: Value =
+                serde_json::from_slice(&std::fs::read(root.path().join("A/state.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                state["objects"].as_object().unwrap().len(),
+                if compensating { 1 } else { 2 }
+            );
+            assert_eq!(
+                state["checkpoints"].as_object().unwrap().len(),
+                if compensating { 0 } else { 2 }
+            );
+            let calls = std::fs::read_to_string(root.path().join("A/trace")).unwrap();
+            let mut ids = BTreeSet::new();
+            for line in calls.lines() {
+                let call: Value = serde_json::from_str(line).unwrap();
+                if let Some(id) = call["params"]["operationId"]
+                    .as_str()
+                    .filter(|_| call["method"] != "operation.get")
+                {
+                    assert!(
+                        ids.insert(id.to_owned()),
+                        "mutation repeated {action}/{phase}"
+                    );
+                }
+            }
+            if !compensating {
+                let before: String = db
+                    .query_row(
+                        "SELECT verification_json FROM joint_candidates_v1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                drop(db);
+                wait_process(
+                    root.path(),
+                    start_process(root.path(), "continue", false),
+                    "continue",
+                );
+                let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+                let after: String = db
+                    .query_row(
+                        "SELECT verification_json FROM joint_candidates_v1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(before, after);
+            }
+            eprintln!("candidate crash/action={action}/phase={phase}/fresh_process_recovery={stage}/original_uuid=single_send");
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    process_input(root.path());
+    std::fs::write(
+        root.path().join("crash.json"),
+        serde_json::to_vec(&json!({"phase":"published","action":"publication"})).unwrap(),
+    )
+    .unwrap();
+    let mut child = start_process(root.path(), "open-save", true);
+    let marker = root.path().join("crash.json.reached");
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while !marker.exists() && std::time::Instant::now() < until {
+        assert!(child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_file(root.path().join("crash.json")).unwrap();
+    let before = owned_snapshot::database(&root.path().join("db"));
+    wait_process(
+        root.path(),
+        start_process(root.path(), "resume", false),
+        "resume",
+    );
+    assert_eq!(before, owned_snapshot::database(&root.path().join("db")));
+    eprintln!("candidate crash/phase=publication_committed_before_ack/fresh_process_recovery=published/no_additional_effects");
+}
+
+#[tokio::test]
+async fn candidate_capture_chain_rejects_each_mismatch_and_keeps_distinct_digests() {
+    for (field, settings, allowed) in [
+        (
+            "source capture request",
+            json!({"capture_field":"createdByRequestId","capture_value":"req-other"}),
+            false,
+        ),
+        (
+            "source capture target",
+            json!({"capture_field":"sourceThinkthreadId","capture_value":"foreign"}),
+            false,
+        ),
+        (
+            "fork source",
+            json!({"fork_field":"sourceThinkthreadId","fork_value":"foreign"}),
+            false,
+        ),
+        (
+            "fork Parent",
+            json!({"fork_field":"parentThinkthreadId","fork_value":"foreign"}),
+            false,
+        ),
+        (
+            "fresh derivation",
+            json!({"view_field":"derivation","view_value":{"kind":"fork","sourceThinkthreadId":"foreign"}}),
+            false,
+        ),
+        (
+            "retained source",
+            json!({"capture_field":"sourceThinkthreadId","capture_value":"foreign","backing_only":true}),
+            false,
+        ),
+        (
+            "different artifact",
+            json!({"capture_field":"sessionArtifactDigest","capture_value":"different-nonempty-digest","backing_only":true}),
+            true,
+        ),
+    ] {
         let f = fixture();
         let router = f.router(profile(&f), true).unwrap();
-        let source = f.open(&router, "A", "source").await.unwrap();
-        drop(router);
-        // A frozen revision cannot be reinterpreted under a new admission mode.
+        f.open(&router, "A", "source").await.unwrap();
+        control(&f, settings);
+        let result = app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await;
+        assert_eq!(result.is_ok(), allowed, "{field}: {result:?}");
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            u32::from(allowed)
+        );
+        if !allowed {
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM joint_candidate_allocations_v1 WHERE state!='released'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                0,
+                "{field}"
+            );
+        }
+        if let Ok(public) = result {
+            let encoded = serde_json::to_string(&public).unwrap();
+            assert!(
+                !encoded.contains("native-A")
+                    && !encoded.contains("ckpt-")
+                    && !encoded.contains("child-")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_derivation_and_primary_failures_have_precise_compensation_or_blockers() {
+    for (method, code, published, backing_only, blocked) in [
+        (
+            "thinkthread.fork",
+            "ChildDerivationFailed",
+            false,
+            false,
+            false,
+        ),
+        (
+            "thinkthread.fork",
+            "FsDerivationFailed",
+            false,
+            false,
+            false,
+        ),
+        (
+            "thinkthread.fork",
+            "ChildDerivationCleanupRequired",
+            true,
+            false,
+            false,
+        ),
+        (
+            "thinkthread.fork",
+            "ChildDerivationCleanupRequired",
+            false,
+            false,
+            true,
+        ),
+        ("thinkthread.start", "ExecutionFailed", false, false, false),
+        ("checkpoint.create", "ExecutionFailed", false, true, false),
+        ("thinkthread.stop", "ExecutionFailed", false, false, false),
+    ] {
+        let f = fixture();
+        let router = f.router(profile(&f), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        control(
+            &f,
+            json!({"fail_method":method,"failure_code":code,"published_partial":published,"fail_backing_only":backing_only}),
+        );
+        assert!(
+            app(&f, &router, true)
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await
+                .is_err(),
+            "{method}/{code}"
+        );
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let (stage,holder,blocker):(String,Option<String>,Option<String>)=db.query_row("SELECT o.stage,json_extract(k.verification_json,'$.owner_intent_id'),k.blocker_json FROM joint_candidates_v1 k JOIN joint_operations o ON o.id=k.save_intent_id",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        if blocked {
+            assert!(holder.is_some() && blocker.is_some());
+            assert_ne!(stage, "compensated");
+            assert!(
+                db.query_row(
+                    "SELECT count(*) FROM joint_candidate_allocations_v1 WHERE state!='released'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap()
+                    > 0
+            );
+        } else {
+            assert_eq!(stage, "compensated", "{method}/{code}");
+            assert!(holder.is_none());
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM joint_candidate_allocations_v1 WHERE state!='released'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                0,
+                "{method}/{code}"
+            );
+        }
+        let calls = mutations(&f);
+        assert!(calls.iter().all(|c| c["method"] != "thinkthread.stop"
+            || c["params"]["thinkthreadIds"] != json!(["native-A"])));
+    }
+}
+
+#[tokio::test]
+async fn candidate_notfound_and_stop_observation_disagreement_hold_all_protection() {
+    for settings in [
+        json!({"request_not_found":true}),
+        json!({"stop_domain":"accepted"}),
+        json!({"stop_fresh_running":true}),
+        json!({"view_field":"rootId","view_value":"foreign-root"}),
+    ] {
+        let f = fixture();
+        let router = f.router(profile(&f), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        control(&f, settings.clone());
+        assert!(app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .is_err());
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder IS NOT NULL",[],|r|r.get::<_,u32>(0)).unwrap(),2);
+        if settings.get("stop_domain").is_none() {
+            control(&f, json!({}));
+            for pending in router
+                .repository()
+                .pending_joint_operations()
+                .await
+                .unwrap()
+            {
+                let recovered = router.reconcile(pending, router.repository()).await;
+                assert!(
+                    recovered.is_ok(),
+                    "settings={settings} recovery={recovered:?}, state={:?}",
+                    db.query_row(
+                        "SELECT verification_json FROM joint_candidates_v1",
+                        [],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_fork_alias_retains_blocker_without_owning_or_removing_source() {
+    let f = fixture();
+    let router = f.router(profile(&f), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(f.root.path().join("A/state.json")).unwrap())
+            .unwrap();
+    let source = state["objects"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    control(
+        &f,
+        json!({"fork_field":"thinkthreadId","fork_value":source}),
+    );
+    assert!(app(&f, &router, true)
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .is_err());
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT blocker_json FROM joint_candidates_v1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "fork_identity_alias"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder IS NOT NULL",[],|r|r.get::<_,u32>(0)).unwrap(),2);
+    assert_eq!(db.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE allocation_key='backing' AND state='reserved'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+    assert!(!mutations(&f)
+        .iter()
+        .any(|v| v["method"] == "thinkthread.stop" || v["method"] == "thinkthread.remove"));
+    let candidate_binding: String = db
+        .query_row("SELECT binding_id FROM joint_candidates_v1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM joint_objects WHERE binding_id=?1 AND native_id=?2",
+            rusqlite::params![candidate_binding, source],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn candidate_schema_and_repository_support_refuse_without_repair_or_mutation() {
+    for fault in ["unsupported", "missing", "partial", "checksum", "empty"] {
+        let f = fixture();
+        let router = f.router(profile(&f), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let router = if fault == "unsupported" {
+            drop(router);
+            f.router(profile(&f), false).unwrap()
+        } else {
+            router
+        };
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        match fault {
+            "missing"=>db.execute_batch("DROP TABLE joint_cleanup_items_v1;DROP TABLE joint_candidate_allocations_v1;DROP TABLE joint_candidates_v1;DROP TABLE joint_candidate_schema").unwrap(),
+            "partial"=>db.execute_batch("DROP TABLE joint_cleanup_items_v1").unwrap(),
+            "checksum"=>{db.execute("UPDATE joint_candidate_schema SET checksum='invalid'",[]).unwrap();},
+            "empty"=>{db.execute("DELETE FROM joint_candidate_schema",[]).unwrap();},_=>{}
+        }
+        let schema: String = db
+            .query_row("SELECT group_concat(sql) FROM sqlite_master", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let calls = mutations(&f).len();
+        assert!(
+            app(&f, &router, true)
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await
+                .is_err(),
+            "{fault}"
+        );
+        assert_eq!(
+            before,
+            owned_snapshot::database(&f.root.path().join("db")),
+            "{fault}"
+        );
+        assert_eq!(calls, mutations(&f).len());
+        assert_eq!(
+            schema,
+            db.query_row("SELECT group_concat(sql) FROM sqlite_master", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn candidate_concurrent_reconcilers_and_two_public_saves_keep_unique_resources() {
+    let f = fixture();
+    let router = f.router(profile(&f), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    control(&f, json!({"domain_state":"needs_recovery"}));
+    let application = app(&f, &router, true);
+    assert!(application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .is_err());
+    let pending = router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.request.candidate.is_some())
+        .unwrap();
+    control(&f, json!({}));
+    let (one, two) = tokio::join!(
+        router.reconcile(pending.clone(), router.repository()),
+        router.reconcile(pending, router.repository())
+    );
+    assert!(one.is_ok() || two.is_ok());
+    application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM joint_candidates_v1 WHERE state='available'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        2
+    );
+    let mut identities = BTreeSet::new();
+    for call in mutations(&f) {
+        assert!(identities.insert(call["params"]["operationId"].as_str().unwrap().to_owned()));
+    }
+}
+
+fn native_candidate_rows(path: &std::path::Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='joint_candidates_v1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !exists {
+        return Vec::new();
+    }
+    let rows = db
+        .prepare("SELECT verification_json FROM joint_candidates_v1 ORDER BY binding_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows
+}
+async fn native_terminal(
+    client: &sdk::ThinkThreadClient,
+    handle: &sdk::OperationHandle,
+    method: &str,
+) -> Value {
+    for _ in 0..100 {
+        let observed = client
+            .get_operation(sdk::OperationGetRequest {
+                scope: sdk::OperationScope::ThinkThread,
+                operation_id: handle.operation_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(&observed.operation, handle);
+        assert_eq!(observed.method, method);
+        let state = serde_json::to_value(&observed.state).unwrap();
+        if state == json!("succeeded") {
+            return serde_json::to_value(observed).unwrap();
+        }
+        assert!(state == json!("accepted") || state == json!("running"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("native cleanup original operation did not settle");
+}
+
+#[tokio::test]
+async fn candidate_invalid_environment_and_source_session_preserve_all_rows() {
+    for setting in [
+        json!({"source_session":"Processing"}),
+        json!({"source_recovery":true}),
+    ] {
+        let f = fixture();
+        let router = f.router(profile(&f), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        control(&f, setting);
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let calls = mutations(&f).len();
+        assert!(app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .is_err());
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(calls, mutations(&f).len());
+    }
+    for scope in ["outside_workspace_dependencies", "system_environment"] {
+        let f = fixture();
         let mut p = profile(&f);
-        p.revision = "A.blocked".into();
-        p.admission_mode = mode;
         p.experimental_candidate_save
             .as_mut()
             .unwrap()
-            .profile_revision = p.revision.clone();
-        let candidate = f.router(p, true);
-        if let Ok(router) = candidate {
-            let before = owned_snapshot::database(&f.root.path().join("db"));
-            let mut context = f.ctx("A.blocked", "checkpoint", "source");
-            context.checkpoint_id = Some("refused".into());
-            let calls = mutations(&f).len();
-            assert!(router
-                .checkpoint(context, source, router.repository())
-                .await
-                .is_err());
-            assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
-            assert_eq!(calls, mutations(&f).len());
-        }
+            .environment_scope = scope.into();
+        let router = f.router(p, true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let calls = mutations(&f).len();
+        assert!(app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .is_err());
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(calls, mutations(&f).len());
     }
+    let f = fixture();
+    let router = f.router(f.profile("A"), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let calls = mutations(&f).len();
+    if let Ok(request) = serde_json::from_value::<session_protocol::SessionCheckpointRequest>(
+        json!({"runtime_id":"source","experimental_candidate_save":permit(),"experimental_joint_checkpoint":true}),
+    ) {
+        assert!(app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), request)
+            .await
+            .is_err());
+    }
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(calls, mutations(&f).len());
 }

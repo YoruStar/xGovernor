@@ -227,9 +227,21 @@ pub(crate) async fn reconcile(
     now: u64,
     timeout_ms: u64,
 ) -> Result<(), SessionDomainError> {
-    run(config, pending, repository, now, timeout_ms)
-        .await
-        .map(|_| ())
+    let admission = pending.admission.clone();
+    match run(config, pending, repository.clone(), now, timeout_ms).await {
+        Ok(_) => Ok(()),
+        Err(_)
+            if repository
+                .get_joint_operation(admission)
+                .await?
+                .operation
+                .stage
+                == "compensated" =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn run(
@@ -251,7 +263,13 @@ async fn run(
         .as_ref()
         .ok_or_else(failure)?
         .clone();
-    let client = config.connect().await.map_err(|_| failure())?;
+    let client = match config.connect().await {
+        Ok(client) => client,
+        Err(_) => {
+            retain_unconfirmed(&repository, &a).await;
+            return Err(failure());
+        }
+    };
     let run = async {
         if original.operation.stage == "compensating" {
             compensate(&client, &a, &repository, config).await?;
@@ -362,6 +380,8 @@ async fn run(
                     .await?;
             }
             let outcome = step(&client, &repository, &a, &n, &c, config).await?;
+            #[cfg(test)]
+            boundary("recorded", &n).await;
             if matches!(
                 outcome.state,
                 NativeOperationState::Failed | NativeOperationState::NotSent
@@ -382,10 +402,7 @@ async fn run(
                 if k.source_capture
                     .as_ref()
                     .zip(k.backing_capture.as_ref())
-                    .is_none_or(|(s, b)| {
-                        s.session_format != b.session_format
-                            || s.session_artifact_digest != b.session_artifact_digest
-                    })
+                    .is_none_or(|(s, b)| s.session_format != b.session_format)
                 {
                     repository.begin_joint_compensation(a.clone()).await?;
                     compensate(&client, &a, &repository, config).await?;
@@ -394,7 +411,7 @@ async fn run(
             }
         }
         let source = &c.source_snapshot;
-        repository
+        let published = repository
             .publish_joint_checkpoint(
                 a.clone(),
                 JointCheckpointRecord {
@@ -416,13 +433,55 @@ async fn run(
                     created_at_ms: now,
                 },
             )
-            .await
+            .await?;
+        #[cfg(test)]
+        publication_boundary().await;
+        Ok(published)
     };
     let result = tokio::time::timeout(Duration::from_millis(timeout_ms), run)
         .await
-        .map_err(|_| failure())?;
+        .unwrap_or_else(|_| Err(failure()));
+    if matches!(&result, Err(SessionDomainError::Unavailable { .. })) {
+        retain_unconfirmed(&repository, &a).await;
+    }
     let _ = client.close().await;
     result
+}
+
+async fn retain_unconfirmed(repo: &Arc<dyn SessionRepository>, admission: &JointAdmission) {
+    let Ok(current) = repo.get_joint_operation(admission.clone()).await else {
+        return;
+    };
+    if matches!(
+        current.operation.stage.as_str(),
+        "published" | "compensated" | "released" | "settled"
+    ) {
+        return;
+    }
+    let Ok(Some(binding)) = repo.get_joint_binding(admission.binding.clone()).await else {
+        return;
+    };
+    if binding
+        .candidate
+        .as_ref()
+        .is_some_and(|k| k.blocker.is_some())
+    {
+        return;
+    }
+    if let Some((native, _)) = current.operation.native.last() {
+        let _ = observe(
+            repo,
+            admission,
+            native,
+            "owner",
+            "unknown",
+            Value::Null,
+            None,
+            None,
+            Some("unconfirmed_request".into()),
+        )
+        .await;
+    }
 }
 
 async fn not_sent(
@@ -454,6 +513,8 @@ async fn step(
     c: &JointCandidatePrepareV1,
     config: &ManagementConfig,
 ) -> Result<JointNativeOutcome, SessionDomainError> {
+    #[cfg(test)]
+    boundary("persisted", n).await;
     if sdk::operation_digest(client.context(), &n.method, &n.params).map_err(|_| failure())?
         != n.digest
     {
@@ -473,6 +534,30 @@ async fn step(
                 | NativeOperationState::Failed
                 | NativeOperationState::NotSent
         ) {
+            if old.state == NativeOperationState::Completed
+                && n.journal
+                    .as_ref()
+                    .is_some_and(|j| j.logical_action == "source_capture")
+            {
+                let capture = old
+                    .observations
+                    .iter()
+                    .rev()
+                    .find_map(|o| o.capture.as_ref())
+                    .ok_or_else(failure)?;
+                let ticket = repo
+                    .prepare_joint_checkpoint_boundary(
+                        c.source_snapshot
+                            .execution_backing
+                            .joint()
+                            .cloned()
+                            .ok_or_else(failure)?,
+                        n.clone(),
+                    )
+                    .await?;
+                repo.confirm_joint_checkpoint_boundary(ticket, capture.checkpoint_id.clone())
+                    .await?;
+            }
             return Ok(old.clone());
         }
     }
@@ -481,11 +566,20 @@ async fn step(
         .await?
         .is_some()
     {
+        #[cfg(test)]
+        boundary("claimed", n).await;
         let response = dispatch(client, n).await;
+        #[cfg(test)]
+        boundary("response", n).await;
         match response {
             Ok((handle, result)) => {
                 handle_matches(n, &handle)?;
-                observe(repo, a, n, "response", "accepted", result, None, None, None).await?;
+                let state = if n.method.starts_with("checkpoint.") {
+                    result["state"].as_str().ok_or_else(failure)?.to_owned()
+                } else {
+                    "accepted".into()
+                };
+                observe(repo, a, n, "response", &state, result, None, None, None).await?;
             }
             Err(error) => {
                 let rejected = match &error {
@@ -570,12 +664,55 @@ async fn step(
             continue;
         }
         if state == "failed" {
+            let mut evidence = if result.is_object() {
+                result.clone()
+            } else {
+                json!({"result":result})
+            };
+            evidence["error"] = error.clone().unwrap_or(Value::Null);
+            observe(
+                repo,
+                a,
+                n,
+                "query",
+                &state,
+                evidence.clone(),
+                None,
+                None,
+                Some("verification_pending".into()),
+            )
+            .await?;
             if n.method == "thinkthread.fork" {
                 return derivation_failure(client, repo, a, n, c, error).await;
             }
-            observe(repo, a, n, "query", &state, result, None, None, None).await?;
+            observe(
+                repo,
+                a,
+                n,
+                "verification",
+                &state,
+                evidence,
+                None,
+                None,
+                None,
+            )
+            .await?;
             return current_outcome(repo, a, n).await;
         }
+        // Persist the domain result and its located effects before asking for
+        // current metadata; a lost fresh view must not erase known effects.
+        observe(
+            repo,
+            a,
+            n,
+            "query",
+            &state,
+            result.clone(),
+            None,
+            None,
+            Some("verification_pending".into()),
+        )
+        .await?;
         let j = n.journal.as_ref().ok_or_else(failure)?;
         let mut capture = None;
         let mut fresh = None;
@@ -619,7 +756,7 @@ async fn step(
                     repo,
                     a,
                     n,
-                    "query",
+                    "verification",
                     "succeeded",
                     rejected,
                     Some(value(&v)?),
@@ -651,6 +788,9 @@ async fn step(
             fresh = Some(value(&v)?);
         } else if n.method == "thinkthread.fork" {
             let id = result["thinkthreadId"].as_str().ok_or_else(failure)?;
+            if id == c.source_native_id || id == c.native_root_id {
+                return Err(failure());
+            }
             let v = client
                 .thinkthreads()
                 .get(sdk::ThinkThreadTargetRequest {
@@ -663,8 +803,24 @@ async fn step(
                 || v.parent_id.as_deref() != Some(&c.native_root_id)
                 || v.fs_branch_id.as_deref() != result["fsBranchId"].as_str()
                 || result["sourceThinkthreadId"] != c.source_native_id
+                || result["parentThinkthreadId"] != c.native_root_id
+                || value(&v)?["derivation"]["sourceThinkthreadId"] != c.source_native_id
             {
-                return Err(failure());
+                let mut rejected = result;
+                rejected["verificationRejected"] = Value::Bool(true);
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "verification",
+                    "succeeded",
+                    rejected,
+                    Some(value(&v)?),
+                    None,
+                    None,
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
             }
             fresh = Some(value(&v)?);
         } else if n.method == "thinkthread.start" || n.method == "thinkthread.stop" {
@@ -695,7 +851,7 @@ async fn step(
                     repo,
                     a,
                     n,
-                    "query",
+                    "verification",
                     "succeeded",
                     result,
                     Some(value(&v)?),
@@ -712,7 +868,7 @@ async fn step(
             repo,
             a,
             n,
-            "query",
+            "verification",
             "succeeded",
             result,
             fresh,
@@ -721,6 +877,8 @@ async fn step(
         )
         .await?;
         if j.logical_action == "source_capture" {
+            #[cfg(test)]
+            boundary("capture_recorded", n).await;
             let ticket = repo
                 .prepare_joint_checkpoint_boundary(
                     c.source_snapshot
@@ -958,6 +1116,7 @@ async fn observe(
         && (n.effect == NativeEffect::Remove || fresh.is_some())
         && (n.method != "checkpoint.create" || capture.is_some());
     let rejected = result.get("verificationRejected").and_then(Value::as_bool) == Some(true);
+    let failed_pending = state == "failed" && blocker.is_some();
     let observation = JointStepObservationV1 {
         observation_id: identity,
         origin: origin.into(),
@@ -987,6 +1146,7 @@ async fn observe(
                         NativeOperationState::Accepted
                     }
                 }
+                "failed" if failed_pending => NativeOperationState::NeedsRecovery,
                 "failed" => NativeOperationState::Failed,
                 "not_sent" => NativeOperationState::NotSent,
                 "accepted" | "running" => NativeOperationState::Accepted,
@@ -1007,6 +1167,22 @@ async fn compensate(
 ) -> Result<(), SessionDomainError> {
     let pending = repo.get_joint_operation(a.clone()).await?.operation;
     let c = pending.request.candidate.as_ref().ok_or_else(failure)?;
+    // Settle original removals before fresh get: an accepted remove can have
+    // deleted the object even when its response never reached this process.
+    for (n, outcome) in &pending.native {
+        if n.compensation
+            && !outcome
+                .as_ref()
+                .is_some_and(|o| o.state == NativeOperationState::Completed)
+        {
+            let result = step(client, repo, a, n, c, config).await?;
+            #[cfg(test)]
+            boundary("recorded", n).await;
+            if result.state != NativeOperationState::Completed {
+                return Err(failure());
+            }
+        }
+    }
     let binding = repo
         .get_joint_binding(a.binding.clone())
         .await?
@@ -1055,6 +1231,8 @@ async fn compensate(
                 {
                     return Err(failure());
                 }
+                #[cfg(test)]
+                boundary("recorded", &n).await;
             }
         }
         let all = repo.get_joint_operation(a.clone()).await?.operation;
@@ -1093,23 +1271,60 @@ async fn compensate(
             repo.append_joint_native_step(a.clone(), n.clone()).await?;
             n
         };
-        // Removal completion is established by the original typed per-object receipt.
-        if repo
-            .claim_joint_native_send(a.clone(), n.step.clone())
-            .await?
-            .is_some()
-        {
-            let (h, r) = dispatch(client, &n).await.map_err(|_| failure())?;
-            handle_matches(&n, &h)?;
-            observe(repo, a, &n, "response", "accepted", r, None, None, None).await?;
-        }
-        let (state, result, _) = query(client, &n, c).await?;
-        observe(repo, a, &n, "query", &state, result, None, None, None).await?;
-        if state != "succeeded" {
+        if step(client, repo, a, &n, c, config).await?.state != NativeOperationState::Completed {
             return Err(failure());
         }
+        #[cfg(test)]
+        boundary("recorded", &n).await;
     }
     repo.finish_joint_compensation(a.clone()).await
+}
+
+#[cfg(test)]
+async fn boundary(phase: &str, native: &JointNativeIntent) {
+    if std::env::var_os("XG_SAVE_CRASH_CONTROL").is_none() {
+        return;
+    }
+    let mut action = if native.compensation {
+        format!("compensation:{}", native.method)
+    } else {
+        native.journal.as_ref().unwrap().logical_action.clone()
+    };
+    if native.compensation && native.method == "checkpoint.remove" {
+        let path = std::env::var("XG_NATIVE_SAVE_CONFIG").unwrap();
+        let input: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let db = rusqlite::Connection::open(input["database"].as_str().unwrap()).unwrap();
+        let proof:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidates_v1 WHERE source_proof_checkpoint_id=?1)",[&native.journal.as_ref().unwrap().target.id],|r|r.get(0)).unwrap();
+        action.push_str(if proof { ":proof" } else { ":retained" });
+    }
+    crash_boundary(phase, &action, &native.operation_id).await;
+}
+#[cfg(test)]
+async fn publication_boundary() {
+    crash_boundary("published", "publication", "").await;
+}
+#[cfg(test)]
+async fn crash_boundary(phase: &str, action: &str, uuid: &str) {
+    let Ok(path) = std::env::var("XG_SAVE_CRASH_CONTROL") else {
+        return;
+    };
+    let control: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    if control["phase"] != phase || control["action"] != action {
+        return;
+    }
+    let marker = format!("{path}.reached");
+    std::fs::write(
+        &marker,
+        serde_json::to_vec(&json!({"phase":phase,"action":action,"operation_id":uuid})).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..1500 {
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("crash observer was not released");
 }
 
 async fn derivation_failure(

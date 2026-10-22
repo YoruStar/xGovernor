@@ -211,7 +211,9 @@ async fn ready(repo: &SqliteSessionRepository, req: &JointPrepareRequest, a: &Jo
             1 => (
                 json!({"thinkthreadId":"private-child","sourceThinkthreadId":"root-binding-source","parentThinkthreadId":"root-binding-source","fsBranchId":"private-branch"}),
                 None,
-                None,
+                Some(
+                    json!({"thinkthreadId":"private-child","rootId":"root-binding-source","parentId":"root-binding-source","fsBranchId":"private-branch","derivation":{"kind":"fork","sourceThinkthreadId":"root-binding-source"}}),
+                ),
             ),
             3 => (
                 json!({"kind":"created","checkpointId":"retained"}),
@@ -429,7 +431,8 @@ async fn candidate_holds_allow_turns_but_unknown_refs_and_close_remain_protected
 }
 #[test]
 fn candidate_schema_rejects_partial_or_checksum_mismatch_without_repair() {
-    let mut conn = Connection::open_in_memory().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open(temp.path().join("schema.db")).unwrap();
     conn.execute_batch("CREATE TABLE joint_bindings(id TEXT PRIMARY KEY); CREATE TABLE joint_operations(id TEXT PRIMARY KEY)").unwrap();
     {
         let tx = conn.transaction().unwrap();
@@ -613,4 +616,675 @@ async fn candidate_remove_receipt_does_not_release_checkpoint_or_other_target() 
         .unwrap(),
         2
     );
+}
+
+fn rows(repo: &SqliteSessionRepository) -> Vec<(String, Vec<Vec<String>>)> {
+    let conn = repo.conn.lock().unwrap();
+    let names=conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    names
+        .into_iter()
+        .map(|name| {
+            let mut query = conn
+                .prepare(&format!("SELECT * FROM {name} ORDER BY rowid"))
+                .unwrap();
+            let count = query.column_count();
+            let data = query
+                .query_map([], |r| {
+                    Ok((0..count)
+                        .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                        .collect())
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            (name, data)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn candidate_count_limits_include_reserved_peaks_and_runtime_concurrency() {
+    for kind in [
+        "backing_child",
+        "retained_checkpoint",
+        "proof_checkpoint",
+        "pending_child",
+    ] {
+        let (_temp, mut repo, source, record) = fixture().await;
+        let mut configured = policy();
+        configured.limits.insert(kind.into(), 1);
+        repo.candidate_policy = Some(configured.clone());
+        let mut seed = save_request("seed", &source, &record);
+        seed.candidate.as_mut().unwrap().policy = configured.clone();
+        let a = repo.prepare_joint_operation(seed.clone()).await.unwrap();
+        ready(&repo, &seed, &a).await;
+        repo.publish_joint_checkpoint(a, public(&seed, &record))
+            .await
+            .unwrap();
+        if kind == "pending_child" {
+            repo.conn.lock().unwrap().execute("INSERT INTO joint_candidate_allocations_v1 SELECT intent_id,'pending-one',binding_id,generation,'pending_child',runtime_scope,source_key,target_key,'reserved',NULL,NULL,NULL,NULL,NULL FROM joint_candidate_allocations_v1 WHERE allocation_key='backing'",[]).unwrap();
+            repo.conn.lock().unwrap().execute("INSERT INTO joint_candidate_allocations_v1 SELECT intent_id,'pending-two',binding_id,generation,'pending_child',runtime_scope,source_key,target_key,'reserved',NULL,NULL,NULL,NULL,NULL FROM joint_candidate_allocations_v1 WHERE allocation_key='backing'",[]).unwrap();
+        }
+        let mut next = save_request("next", &source, &record);
+        next.candidate.as_mut().unwrap().policy = configured;
+        let before = rows(&repo);
+        assert!(repo.prepare_joint_operation(next).await.is_err(), "{kind}");
+        assert_eq!(before, rows(&repo), "{kind}");
+    }
+    let (_temp, repo, source, record) = fixture().await;
+    let (second, second_record) =
+        open_count_source(&repo, "second", "second-live", "second-root").await;
+    let (third, third_record) = open_count_source(&repo, "third", "third-live", "third-root").await;
+    repo.prepare_joint_operation(save_request("one", &source, &record))
+        .await
+        .unwrap();
+    let independent =
+        |id: &str, source: &JointPrepareRequest, record: &SessionRecord, native_id: &str| {
+            let mut req = save_request(id, source, record);
+            let c = req.candidate.as_mut().unwrap();
+            c.source_native_id = native_id.into();
+            c.native_root_id = native_id.into();
+            req.native = vec![native_step(
+                0,
+                "source_capture",
+                "checkpoint.create",
+                native_id,
+            )];
+            req
+        };
+    repo.prepare_joint_operation(independent(
+        "two",
+        &second,
+        &second_record,
+        "root-binding-second",
+    ))
+    .await
+    .unwrap();
+    let before = rows(&repo);
+    assert!(repo
+        .prepare_joint_operation(independent(
+            "three",
+            &third,
+            &third_record,
+            "root-binding-third"
+        ))
+        .await
+        .is_err());
+    assert_eq!(before, rows(&repo));
+    assert!(repo
+        .prepare_joint_operation(save_request("same-target", &source, &record))
+        .await
+        .is_err());
+    assert_eq!(before, rows(&repo));
+}
+
+#[tokio::test]
+async fn candidate_retained_limits_and_primary_budget_survive_reopen() {
+    for (scope, limit) in [("runtime", 256u32), ("source", 64u32)] {
+        let (_temp, mut repo, source, record) = fixture().await;
+        let mut configured = policy();
+        configured.retained_per_runtime = 256;
+        configured.retained_per_source = 64;
+        configured.limits.insert("retained_checkpoint".into(), 256);
+        configured.limits.insert("proof_checkpoint".into(), 256);
+        repo.candidate_policy = Some(configured.clone());
+        let mut req = save_request("seed", &source, &record);
+        req.candidate.as_mut().unwrap().policy = configured.clone();
+        let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+        ready(&repo, &req, &a).await;
+        repo.publish_joint_checkpoint(a, public(&req, &record))
+            .await
+            .unwrap();
+        let source_native = &req.candidate.as_ref().unwrap().source_native_id;
+        let existing = if scope == "runtime" { 2 } else { 1 };
+        for index in existing..limit {
+            repo.conn.lock().unwrap().execute("INSERT INTO joint_candidate_allocations_v1 SELECT intent_id,?1,binding_id,generation,'proof_checkpoint',runtime_scope,?2,NULL,'owned','checkpoint',?1,NULL,NULL,NULL FROM joint_candidate_allocations_v1 WHERE allocation_key='backing'",params![format!("count-only-{index}"),if scope=="source" {source_native.clone()} else {format!("count-source-{index}")}]).unwrap();
+        }
+        let mut next = save_request("next", &source, &record);
+        next.candidate.as_mut().unwrap().policy = configured;
+        let before = rows(&repo);
+        assert!(
+            repo.prepare_joint_operation(next).await.is_err(),
+            "{scope}={limit}"
+        );
+        assert_eq!(before, rows(&repo));
+    }
+    let (temp, mut repo, source, record) = fixture().await;
+    let mut configured = policy();
+    configured.max_primary_attempts = 5;
+    repo.candidate_policy = Some(configured.clone());
+    let mut req = save_request("budget", &source, &record);
+    req.candidate.as_mut().unwrap().policy = configured;
+    let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+    ready(&repo, &req, &a).await;
+    let sixth = native_step(5, "stop", "thinkthread.stop", "private-child");
+    assert!(crate::sqlite_candidate::before_claim(&repo.conn.lock().unwrap(), &a, &sixth).is_err());
+    drop(repo);
+    let reopened = SqliteSessionRepository::open(&temp.path().join("records.db")).unwrap();
+    assert!(
+        crate::sqlite_candidate::before_claim(&reopened.conn.lock().unwrap(), &a, &sixth).is_err()
+    );
+    let operation = reopened.get_joint_operation(a).await.unwrap();
+    assert_eq!(
+        operation
+            .operation
+            .native
+            .iter()
+            .filter(|(_, o)| o.is_some())
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn candidate_policy_rejects_missing_zero_and_out_of_contract_limits() {
+    for fault in [
+        "missing",
+        "zero",
+        "runtime",
+        "source",
+        "active",
+        "target",
+        "attempts",
+        "observations",
+    ] {
+        let mut p = policy();
+        match fault {
+            "missing" => {
+                p.limits.remove("root");
+            }
+            "zero" => {
+                p.limits.insert("root".into(), 0);
+            }
+            "runtime" => p.retained_per_runtime = 257,
+            "source" => p.retained_per_source = 65,
+            "active" => p.active_per_runtime = 3,
+            "target" => p.active_per_target = 2,
+            "attempts" => p.max_primary_attempts = 4,
+            _ => p.max_observations = 7,
+        };
+        assert!(p.validate().is_err(), "{fault}");
+    }
+    assert!(serde_json::from_value::<JointCandidateCountPolicyV1>(
+        json!({"retained_per_runtime":4294967296u64})
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn candidate_missing_remove_receipt_never_releases_owned_resources() {
+    for result in [
+        json!({"ok":true}),
+        json!({"targets":[{"thinkthreadId":"private-child","status":"already_stopped"}]}),
+        json!({"code":"ThinkThreadNotFound"}),
+        json!({"targets":[{"thinkthreadId":"private-child","status":"stopped"}]}),
+    ] {
+        let (_temp, repo, source, record) = fixture().await;
+        let req = save_request("save", &source, &record);
+        let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+        ready(&repo, &req, &a).await;
+        repo.begin_joint_compensation(a.clone()).await.unwrap();
+        let mut n = native_step(5, "remove", "thinkthread.remove", "private-child");
+        n.compensation = true;
+        n.effect = NativeEffect::Remove;
+        repo.append_joint_native_step(a.clone(), n.clone())
+            .await
+            .unwrap();
+        record_step(&repo, &a, &n, result, None, None).await;
+        assert_eq!(
+            repo.get_joint_binding(a.binding.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .objects
+                .iter()
+                .filter(|o| o.kind == "child" || o.kind == "checkpoint")
+                .count(),
+            3
+        );
+        assert!(repo.finish_joint_compensation(a).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn candidate_receipt_replay_is_independent_of_current_source_and_cancel_epoch() {
+    let (_temp, repo, source, record) = fixture().await;
+    let req = save_request("save", &source, &record);
+    let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+    ready(&repo, &req, &a).await;
+    let receipt = public(&req, &record);
+    repo.publish_joint_checkpoint(a.clone(), receipt.clone())
+        .await
+        .unwrap();
+    repo.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_sessions SET body=json_set(body,'$.status','closed') WHERE runtime_id=?1",
+            [&record.runtime_id],
+        )
+        .unwrap();
+    repo.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE joint_fences SET epoch=epoch+9 WHERE kind='source'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        repo.publish_joint_checkpoint(a, receipt.clone())
+            .await
+            .unwrap(),
+        receipt
+    );
+}
+
+async fn open_count_source(
+    repo: &SqliteSessionRepository,
+    id: &str,
+    runtime: &str,
+    root: &str,
+) -> (JointPrepareRequest, SessionRecord) {
+    let req = request(id, "open", "", runtime, "", root, None);
+    let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+    result(
+        repo,
+        &a,
+        &req.native[0],
+        NativeOperationState::Completed,
+        vec![
+            object(&req.binding),
+            JointNativeObject {
+                kind: "root".into(),
+                id: format!("root-{}", req.binding.binding_id),
+            },
+        ],
+    )
+    .await;
+    let mut record = sample_record(runtime);
+    record.execution_backing = SessionExecutionBacking::JointV1 {
+        binding: req.binding.clone(),
+    };
+    repo.publish_joint_session(a, record.clone()).await.unwrap();
+    (req, record)
+}
+
+#[tokio::test]
+async fn candidate_source_fence_excludes_independent_host_steps_and_turns() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut limits = budgets(10, 0);
+    limits.get_mut("checkpoint").unwrap().total = 20;
+    let mut repo = SqliteSessionRepository::open(&temp.path().join("db"))
+        .unwrap()
+        .with_joint_budget_policy(limits)
+        .unwrap()
+        .with_joint_transactions();
+    repo.candidate_policy = Some(policy());
+    {
+        let mut conn = repo.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        crate::sqlite_candidate::init(&tx).unwrap();
+        tx.commit().unwrap();
+    }
+    let (root, _) =
+        open_count_source(&repo, "hostroot", "root-live", "root-binding-hostroot").await;
+    let parent = checkpoint(&repo, "host-parent", &root).await;
+    let live = request(
+        "host-live",
+        "load",
+        "",
+        "private-live",
+        "host-parent",
+        &root.root_id,
+        Some(parent.binding),
+    );
+    let admission = repo.prepare_joint_operation(live.clone()).await.unwrap();
+    result(
+        &repo,
+        &admission,
+        &live.native[0],
+        NativeOperationState::Completed,
+        vec![
+            JointNativeObject {
+                kind: "child".into(),
+                id: "live-child".into(),
+            },
+            JointNativeObject {
+                kind: "branch".into(),
+                id: "live-branch".into(),
+            },
+        ],
+    )
+    .await;
+    let mut record = sample_record("private-live");
+    record.execution_backing = SessionExecutionBacking::JointV1 {
+        binding: live.binding.clone(),
+    };
+    repo.publish_joint_session(admission, record.clone())
+        .await
+        .unwrap();
+    let paths = HostPathPolicyV1 {
+        workspace_backend_root: record.workspace.root.clone(),
+        fs_relative_workspace: "work".into(),
+        home_relative: None,
+        mapping_version: 1,
+    };
+    let policy = HostCapabilityPolicyV1 {
+        schema_version: 1,
+        configuration_revision: live.binding.configuration_revision.clone(),
+        deployment_id: "fixture".into(),
+        backend_release_ref: "alpha12/0.1.0-26".into(),
+        sdk_fingerprint: "typed-fixture".into(),
+        frozen_host_config_digest: "d".repeat(64),
+        evidence_refs: vec!["fixture".into()],
+        paths,
+        exec: true,
+        read: true,
+        overwrite: true,
+        max_timeout_ms: 300000,
+        max_output_bytes: 65536,
+        max_argv_items: 256,
+        max_argv_bytes: 32768,
+        max_file_bytes: 1048576,
+        max_inflight: 16,
+        max_reserved_bytes: 16777216,
+        mkdir_timeout_ms: 30000,
+        exited_settlement_declared: true,
+        timeout_settlement_declared: false,
+    };
+    let target = HostTargetV1 {
+        schema_version: 1,
+        public_runtime_id: record.runtime_id.clone(),
+        live_binding: live.binding.clone(),
+        tenant_key: "tenant/tenant-1".into(),
+        owner_ref: "tenant/tenant-1".into(),
+        deployment_id: "fixture".into(),
+        root_binding_id: root.binding.binding_id.clone(),
+        root_id: root.root_id.clone(),
+        native_child_id: "live-child".into(),
+        branch_id: "live-branch".into(),
+        binding_generation: 1,
+        root_runtime_generation: 1,
+        workspace_mapping_digest: host_digest(&policy.paths),
+        source_checkpoint_id: None,
+        source_pair_ref: None,
+    };
+    repo.register_host_target(target.clone(), policy.clone())
+        .await
+        .unwrap();
+    let make_host = |id: &str, raw: JointHostRequest| {
+        let canonical = policy.preflight(&raw).unwrap();
+        let mut context = live.context.clone();
+        context.intent_id = id.into();
+        context.operation = canonical.operation().into();
+        context.source_runtime_id = Some(record.runtime_id.clone());
+        context.target_runtime_id = None;
+        context.checkpoint_id = None;
+        let mut parameters = Vec::new();
+        match &canonical {
+            HostCanonicalRequestV1::Read{..}=>{},
+            HostCanonicalRequestV1::Exec{argv,cwd,timeout_ms,max_output_bytes}=>parameters.push(("thinkthread.exec",json!({"thinkthreadId":"live-child","argv":argv,"cwd":cwd,"timeoutMs":timeout_ms.to_string(),"maxOutputBytes":max_output_bytes}))),
+            HostCanonicalRequestV1::Write{path,size,sha256,max_bytes,mkdir}=>{
+                if let Some(m)=mkdir {parameters.push(("thinkthread.exec",json!({"thinkthreadId":"live-child","argv":m.argv,"cwd":m.cwd,"timeoutMs":m.timeout_ms.to_string(),"maxOutputBytes":m.max_output_bytes})));}
+                parameters.push(("thinkthread.write",json!({"thinkthreadId":"live-child","path":path,"maxBytes":max_bytes,"byteLength":size,"sha256":sha256})));
+            }
+        }
+        let native = parameters
+            .into_iter()
+            .enumerate()
+            .map(|(i, (method, params))| JointNativeIntent {
+                journal: None,
+                step: format!("host-{i}"),
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                digest: "e".repeat(64),
+                method: method.into(),
+                params,
+                effect: NativeEffect::Mutate,
+                compensation: false,
+            })
+            .collect();
+        HostPreparedV1 {
+            context,
+            target: target.clone(),
+            policy: policy.clone(),
+            request: canonical,
+            native,
+        }
+    };
+    let read = make_host(
+        "before",
+        JointHostRequest::Read {
+            path: "artifact".into(),
+        },
+    );
+    let access = repo.prepare_host(read).await.unwrap();
+    repo.finish_host(access, json!({"error":"not_sent"}))
+        .await
+        .unwrap();
+    let mut save = save_request("candidate-host", &live, &record);
+    let c = save.candidate.as_mut().unwrap();
+    c.root_binding = root.binding.clone();
+    c.source_native_id = "live-child".into();
+    c.native_root_id = root.root_id.clone();
+    save.native = vec![native_step(
+        0,
+        "source_capture",
+        "checkpoint.create",
+        "live-child",
+    )];
+    save.native[0].params =
+        json!({"runtimeThinkthreadId":root.root_id,"thinkthreadId":"live-child"});
+    let a = repo.prepare_joint_operation(save.clone()).await.unwrap();
+    let other = SqliteSessionRepository::open(&temp.path().join("db"))
+        .unwrap()
+        .with_joint_transactions();
+    let requests = [
+        JointHostRequest::Read {
+            path: "artifact".into(),
+        },
+        JointHostRequest::Write {
+            path: "artifact".into(),
+            content: vec![1],
+            mode: operation_protocol::capability::filesystem::WriteMode::Overwrite,
+            create_parents: false,
+        },
+        JointHostRequest::Write {
+            path: "nested/artifact".into(),
+            content: vec![1],
+            mode: operation_protocol::capability::filesystem::WriteMode::Overwrite,
+            create_parents: true,
+        },
+        JointHostRequest::Exec {
+            request: operation_protocol::capability::exec::ExecRequest {
+                command: "program".into(),
+                ..Default::default()
+            },
+            required_output_bytes: None,
+        },
+    ];
+    for (index, raw) in requests.into_iter().enumerate() {
+        let prepared = make_host(&format!("blocked-{index}"), raw);
+        let before = rows(&repo);
+        let error = other.prepare_host(prepared).await.unwrap_err();
+        assert!(error.to_string().contains("source is fenced"), "{error:?}");
+        assert_eq!(before, rows(&repo));
+    }
+    let mut turn = request(
+        "blocked-turn",
+        "turn",
+        &record.runtime_id,
+        "",
+        "",
+        &root.root_id,
+        None,
+    );
+    turn.binding = live.binding.clone();
+    turn.native[0].method = "message.send".into();
+    turn.native[0].effect = NativeEffect::Mutate;
+    turn.turn = Some(JointTurnIdentity {
+        turn_id: "blocked".into(),
+        client_request_id: Some("blocked".into()),
+        input_digest: "a".repeat(64),
+    });
+    let before = rows(&repo);
+    assert!(other
+        .prepare_joint_operation(turn)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("source"));
+    assert_eq!(before, rows(&repo));
+    repo.record_joint_native_result(
+        a.clone(),
+        save.native[0].step.clone(),
+        save.native[0].operation_id.clone(),
+        save.native[0].digest.clone(),
+        JointNativeOutcome {
+            query_attempts: 0,
+            observations: vec![],
+            state: NativeOperationState::NotSent,
+            resources: vec![],
+            payload: json!({"delivery":"not_sent"}),
+        },
+    )
+    .await
+    .unwrap();
+    repo.begin_joint_compensation(a.clone()).await.unwrap();
+    repo.finish_joint_compensation(a).await.unwrap();
+    let delayed = repo
+        .prepare_host(make_host(
+            "delayed-writer",
+            JointHostRequest::Write {
+                path: "artifact".into(),
+                content: vec![1],
+                mode: operation_protocol::capability::filesystem::WriteMode::Overwrite,
+                create_parents: false,
+            },
+        ))
+        .await
+        .unwrap();
+    let mut next = save.clone();
+    next.context.intent_id = "after-host".into();
+    next.context.checkpoint_id = Some("after-host".into());
+    next.binding.binding_id = "after-host".into();
+    next.native = vec![native_step(
+        0,
+        "source_capture",
+        "checkpoint.create",
+        "live-child",
+    )];
+    next.native[0].params = save.native[0].params.clone();
+    let before = rows(&repo);
+    assert!(repo
+        .prepare_joint_operation(next)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("source"));
+    assert_eq!(before, rows(&repo));
+    assert!(repo.claim_host_step(delayed, 0).await.unwrap());
+}
+
+#[tokio::test]
+async fn candidate_step_identity_is_immutable_before_any_native_send() {
+    let (_temp, repo, source, record) = fixture().await;
+    let req = save_request("immutable", &source, &record);
+    let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+    for field in ["parameters", "target", "request", "uuid", "digest"] {
+        let mut changed = req.native[0].clone();
+        match field {
+            "parameters" => changed.params["thinkthreadId"] = json!("different"),
+            "target" => changed.journal.as_mut().unwrap().target.id = "different".into(),
+            "request" => {
+                changed.journal.as_mut().unwrap().domain_request_id = "req-different".into()
+            }
+            "uuid" => changed.operation_id = uuid::Uuid::new_v4().to_string(),
+            _ => changed.digest = "b".repeat(64),
+        }
+        let before = rows(&repo);
+        assert!(
+            repo.append_joint_native_step(a.clone(), changed)
+                .await
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(before, rows(&repo));
+    }
+}
+
+#[tokio::test]
+async fn candidate_active_turn_and_existing_object_limits_refuse_atomically() {
+    for case in ["turn", "root", "live_child"] {
+        let (_temp, repo, source, record) = fixture().await;
+        let req = save_request("refused", &source, &record);
+        match case {
+            "turn" => {
+                let mut active = request(
+                    "active-turn",
+                    "turn",
+                    &record.runtime_id,
+                    "",
+                    "",
+                    &source.root_id,
+                    None,
+                );
+                active.binding = source.binding.clone();
+                active.native[0].method = "message.send".into();
+                active.native[0].effect = NativeEffect::Mutate;
+                active.turn = Some(JointTurnIdentity {
+                    turn_id: "active".into(),
+                    client_request_id: Some("active".into()),
+                    input_digest: "a".repeat(64),
+                });
+                repo.prepare_joint_operation(active).await.unwrap();
+            }
+            _ => {
+                let kind = if case == "root" { "root" } else { "child" };
+                for index in 0..9 {
+                    repo.conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "INSERT INTO joint_objects VALUES(?1,1,?2,?3,?4,0)",
+                            params![
+                                source.binding.binding_id,
+                                source.root_id,
+                                kind,
+                                format!("count-only-{index}")
+                            ],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        let before = rows(&repo);
+        assert!(repo.prepare_joint_operation(req).await.is_err(), "{case}");
+        assert_eq!(before, rows(&repo));
+    }
+}
+
+#[tokio::test]
+async fn candidate_unknown_record_versions_refuse_dispatch_without_repair() {
+    for path in ["$.schema_version", "$.provenance.schema_version"] {
+        let (temp, repo, source, record) = fixture().await;
+        let req = save_request("versioned", &source, &record);
+        let a = repo.prepare_joint_operation(req.clone()).await.unwrap();
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE joint_candidates_v1 SET verification_json=json_set(verification_json,?1,2)",
+                [path],
+            )
+            .unwrap();
+        let before = rows(&repo);
+        assert!(repo
+            .claim_joint_native_send(a, req.native[0].step.clone())
+            .await
+            .is_err());
+        assert_eq!(before, rows(&repo));
+        assert!(SqliteSessionRepository::open(&temp.path().join("records.db")).is_err());
+        assert_eq!(before, rows(&repo));
+    }
 }
