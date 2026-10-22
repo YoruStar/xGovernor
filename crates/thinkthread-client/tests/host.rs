@@ -3084,29 +3084,64 @@ async fn previous_release_host_records_reject_prepare_and_recovery_unchanged() {
         assert!(access.backend.write_host(write(vec![1])).await.is_err());
         drop(access);
         let target_path = format!("$.{field}");
-        let intent_path = format!("$.prepared.policy.{field}");
         f.conn()
             .execute(
                 "UPDATE joint_host_targets SET policy_json=json_set(policy_json,?1,?2)",
                 rusqlite::params![target_path, value],
             )
             .unwrap();
+        let mut persisted = f.intent("persisted").await;
+        let mut policy = serde_json::to_value(&persisted.prepared.policy).unwrap();
+        policy[field] = json!(value);
+        persisted.prepared.policy = serde_json::from_value(policy).unwrap();
+        persisted.access.policy_digest = host_digest(&persisted.prepared.policy);
         f.conn()
             .execute(
-                "UPDATE joint_host_intents SET body=json_set(body,?1,?2)",
-                rusqlite::params![intent_path, value],
+                "UPDATE joint_host_intents SET body=?1 WHERE intent_id='persisted'",
+                [serde_json::to_string(&persisted).unwrap()],
             )
             .unwrap();
+        let reopened = repository(&f.root.path().join("db"));
+        let readable = reopened
+            .host_repository()
+            .unwrap()
+            .host_intent("persisted".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&readable).unwrap(),
+            serde_json::to_value(&persisted).unwrap()
+        );
+        assert_eq!(
+            readable.access.policy_digest,
+            host_digest(&readable.prepared.policy)
+        );
+        assert_eq!(readable.state, "unknown");
+        assert!(readable.blocker_id.is_some());
         let before = f.snapshot();
         let trace = f.trace();
-        assert!(f.access("new", read()).await.is_err());
-        assert!(f
-            .owner()
-            .recover_host("persisted".into(), repository(&f.root.path().join("db")))
-            .await
-            .is_err());
+        let preparation = match f.access("new", read()).await {
+            Err(error) => error,
+            Ok(_) => panic!("previous release was admitted"),
+        };
+        assert!(
+            matches!(&preparation, SessionDomainError::Unavailable { message }
+            if message == "frozen Host configuration or SDK changed")
+        );
         assert_eq!(before, f.snapshot());
         assert_eq!(trace, f.trace());
+        let recovery = f
+            .owner()
+            .recover_host("persisted".into(), reopened)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&recovery, SessionDomainError::Unavailable { message }
+            if message == "frozen Host configuration or SDK changed")
+        );
+        assert_eq!(before, f.snapshot());
+        assert_eq!(trace, f.trace());
+        eprintln!("readable previous Host intent: {field}={value}; matching policy digest={}; prepare={preparation}; recover={recovery}; full SQLite snapshot and transport unchanged", readable.access.policy_digest);
         let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
         let target: String = db
             .query_row("SELECT policy_json FROM joint_host_targets", [], |row| {

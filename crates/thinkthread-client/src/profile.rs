@@ -2,7 +2,8 @@
 use crate::{
     host::{management_config_digest, CandidateHostOwner},
     root_owner::*,
-    sdk, ManagementConfig, EXPECTED_CONTRACT_FINGERPRINT,
+    sdk, ManagementConfig, EXPECTED_CONTRACT_FINGERPRINT, RELEASE_EVIDENCE_PREFIX, RELEASE_REF,
+    RELEASE_VERSION,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -40,7 +41,7 @@ pub struct ReleaseBinding {
 impl ReleaseBinding {
     fn validate(&self) -> Result<(), SessionDomainError> {
         if self.public_sdk_commit != SDK_COMMIT
-            || self.release_version != "alpha12/0.1.0-26"
+            || self.release_version != RELEASE_VERSION
             || self.architecture != "aarch64-unknown-linux-gnu"
             || self.rpm_sha256 != RPM_SHA256
             || self.management_fingerprint != EXPECTED_CONTRACT_FINGERPRINT
@@ -268,7 +269,7 @@ impl ExecutionProfile {
             || !safe_ref(&self.deployment_id)
             || !safe_ref(&self.context_ref)
             || !safe_ref(&self.tt_profile_ref)
-            || self.release_ref != "alpha12"
+            || self.release_ref != RELEASE_REF
             || !safe_ref(&declaration.declaration_id)
             || declaration.public_contract_refs.is_empty()
             || !declaration.public_contract_refs.iter().all(|v| safe_ref(v))
@@ -294,7 +295,7 @@ impl ExecutionProfile {
             || declaration
                 .evidence_refs
                 .values()
-                .any(|v| !safe_ref(v) || !v.starts_with("alpha12/"))
+                .any(|v| !safe_ref(v) || !v.starts_with(RELEASE_EVIDENCE_PREFIX))
         {
             return Err(denied());
         }

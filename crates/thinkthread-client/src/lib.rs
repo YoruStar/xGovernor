@@ -21,6 +21,10 @@ pub use thinkthread_management as sdk;
 pub const EXPECTED_CONTRACT_FINGERPRINT: &str =
     "108b79fe36a3c321e292fdee278edcc5162f1e03eb443a5613f835b4f3b54737";
 
+pub(crate) const RELEASE_VERSION: &str = "alpha12/0.1.0-26";
+pub(crate) const RELEASE_REF: &str = "alpha12";
+pub(crate) const RELEASE_EVIDENCE_PREFIX: &str = "alpha12/";
+
 /// Explicit deployment context; no roots or environment are inherited by default.
 #[derive(Clone)]
 pub struct ManagementConfig {

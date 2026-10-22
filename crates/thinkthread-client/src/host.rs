@@ -1,5 +1,5 @@
 //! Thin, request-bound current-view Host adapter. No server assembly is installed.
-use crate::{sdk, ManagementConfig};
+use crate::{sdk, ManagementConfig, RELEASE_VERSION};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use operation_protocol::{
@@ -60,7 +60,7 @@ impl CandidateHostOwner {
         p.validate()?;
         if p.configuration_revision != self.revision
             || p.sdk_fingerprint != sdk::MANAGEMENT_CONTRACT_FINGERPRINT
-            || p.backend_release_ref != "alpha12/0.1.0-26"
+            || p.backend_release_ref != RELEASE_VERSION
             || p.frozen_host_config_digest != management_config_digest(&self.config)
         {
             return Err(host_unavailable("frozen Host configuration or SDK changed"));
@@ -661,7 +661,7 @@ impl CandidateHostBackend {
                     }
                     Err(error) => {
                         let recognized = matches!(&error, sdk::ManagementError::Rejected(body)
-                            if self.prepared.policy.backend_release_ref == "alpha12/0.1.0-26"
+                            if self.prepared.policy.backend_release_ref == RELEASE_VERSION
                                 && body.code == "FileOperationFailed"
                                 && body.delivery == sdk::Delivery::NotSent
                                 && body.details.is_none()
