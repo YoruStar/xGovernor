@@ -66,8 +66,7 @@ impl Fixture {
                 "root = \"fixture-owned-root\"",
                 "root = os.environ.get(\"XG_TEST_ROOT\", \"fixture-owned-root\")",
             );
-        std::fs::write(&host, source).unwrap();
-        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable_fixture::write_executable(&host, source).unwrap();
         let namespace = p.join("locks");
         std::fs::create_dir(&namespace).unwrap();
         std::fs::set_permissions(&namespace, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4603,3 +4602,10 @@ async fn all_lifecycle_entries_refuse_unavailable_persisted_revisions_before_sid
 
 #[path = "candidate_save.rs"]
 mod candidate_save;
+
+mod executable_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/executable_fixture.rs"
+    ));
+}

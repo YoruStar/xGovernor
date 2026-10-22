@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -18,8 +17,8 @@ impl HostFixture {
     fn new(scenario: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let host = root.path().join("management-host");
-        std::fs::write(&host, include_bytes!("support/management_host.py")).unwrap();
-        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable_fixture::write_executable(&host, include_bytes!("support/management_host.py"))
+            .unwrap();
         let config = ManagementConfig {
             host_executable: host,
             state_root: root.path().join("state"),
@@ -374,4 +373,11 @@ fn agent_process_context_is_denied_before_starting_the_host() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+mod executable_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/executable_fixture.rs"
+    ));
 }

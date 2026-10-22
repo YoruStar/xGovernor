@@ -526,7 +526,7 @@ mod bootstrap_tests {
     async fn worker_bootstrap_exceeds_environment_entry_limit() {
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("worker");
-        std::fs::write(
+        executable_fixture::write_executable(
             &executable,
             r#"#!/usr/bin/python3
 import json, os, sys
@@ -712,4 +712,12 @@ mod bridge_tests {
         assert_ne!(calls[0].operation_id, calls[1].operation_id);
         bridge.unregister("test-token");
     }
+}
+
+#[cfg(test)]
+mod executable_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/executable_fixture.rs"
+    ));
 }

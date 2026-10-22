@@ -758,7 +758,7 @@ mod lifecycle_tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let dir=tempfile::tempdir().unwrap();
             let script=dir.path().join("worker.py");
-            std::fs::write(&script,r#"#!/usr/bin/python3
+            executable_fixture::write_executable(&script,r#"#!/usr/bin/python3
 import json,sys
 json.loads(sys.stdin.readline())
 print('{"kind":"ready"}',flush=True)
@@ -814,4 +814,12 @@ mod model_config_tests {
         }
         assert!(runtime.validate_llm_config(None).is_ok());
     }
+}
+
+#[cfg(test)]
+mod executable_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/executable_fixture.rs"
+    ));
 }

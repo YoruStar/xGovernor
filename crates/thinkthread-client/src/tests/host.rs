@@ -70,12 +70,11 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
         let host = p.join("host");
-        std::fs::write(
+        executable_fixture::write_executable(
             &host,
             include_bytes!("../../tests/support/host_operations.py"),
         )
         .unwrap();
-        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(p.join("state.json"), b"{}").unwrap();
         let config = ManagementConfig {
             host_executable: host,
@@ -2085,7 +2084,7 @@ async fn failures_before_claim_settle_without_payload_and_release_local_resource
         ));
         assert_eq!(snapshot, f.snapshot());
         if scenario == "connect-failed" {
-            std::fs::write(&f.config.host_executable, original).unwrap();
+            executable_fixture::write_executable(&f.config.host_executable, original).unwrap();
             std::fs::set_permissions(
                 &f.config.host_executable,
                 std::fs::Permissions::from_mode(0o700),
@@ -3219,4 +3218,11 @@ async fn optional_completion_does_not_change_host_results_or_artifact_records() 
         let persisted = serde_json::to_string(&owned_snapshot::database(&f.root.path().join("db"))).unwrap();
         assert!(!persisted.contains("completion"));
     }
+}
+
+mod executable_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/executable_fixture.rs"
+    ));
 }

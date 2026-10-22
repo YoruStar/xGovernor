@@ -1,7 +1,6 @@
 #![cfg(unix)]
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,8 +41,8 @@ impl Fixture {
     fn new(scenario: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let host = root.path().join("host");
-        std::fs::write(&host, include_bytes!("support/lifecycle_host.py")).unwrap();
-        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable_fixture::write_executable(&host, include_bytes!("support/lifecycle_host.py"))
+            .unwrap();
         let config = ManagementConfig {
             host_executable: host,
             state_root: root.path().join("state"),
@@ -354,4 +353,11 @@ async fn competing_senders_recover_original_uuid_after_claimant_disappears() {
     assert_eq!(creates[0]["params"]["operationId"], native.operation_id);
     assert_eq!(queries[0]["params"]["operationId"], native.operation_id);
     assert_eq!(creates[0]["params"]["operationDigest"], native.digest);
+}
+
+mod executable_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/executable_fixture.rs"
+    ));
 }

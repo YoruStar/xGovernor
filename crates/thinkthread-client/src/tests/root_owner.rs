@@ -1,6 +1,5 @@
 #![cfg(unix)]
 use serde_json::{json, Value};
-use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -40,12 +39,11 @@ impl Fixture {
     fn new(scenario: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let host = root.path().join("host");
-        std::fs::write(
+        executable_fixture::write_executable(
             &host,
             include_bytes!("../../tests/support/lifecycle_host.py"),
         )
         .unwrap();
-        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = ManagementConfig {
             host_executable: host,
             state_root: root.path().join("state"),
@@ -1306,4 +1304,11 @@ async fn profile_home_is_explicit_and_preserved_across_owner_connections() {
             .count(),
         1
     );
+}
+
+mod executable_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/executable_fixture.rs"
+    ));
 }
