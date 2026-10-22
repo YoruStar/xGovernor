@@ -533,6 +533,46 @@ async fn step(
         .find(|(old, _)| old.step == n.step)
         .ok_or_else(failure)?;
     if let Some(old) = old {
+        if old.state == NativeOperationState::Completed && n.method == "thinkthread.start" {
+            let evidence = old
+                .observations
+                .iter()
+                .rev()
+                .find(|o| o.domain_state == "succeeded");
+            let verified = evidence.is_some_and(|o| {
+                o.result["thinkthreadId"] == n.journal.as_ref().unwrap().target.id
+                    && o.fresh_view
+                        .as_ref()
+                        .and_then(|v| {
+                            serde_json::from_value::<sdk::ThinkThreadView>(v.clone()).ok()
+                        })
+                        .is_some_and(|v| {
+                            validate_view(
+                                &v,
+                                &n.journal.as_ref().unwrap().target.id,
+                                &c.native_root_id,
+                                &config.fs_root,
+                                true,
+                            )
+                            .is_ok()
+                        })
+            });
+            if !verified {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "recovery",
+                    "succeeded",
+                    evidence.map(|o| o.result.clone()).unwrap_or(Value::Null),
+                    evidence.and_then(|o| o.fresh_view.clone()),
+                    None,
+                    Some("main_effect_identity_mismatch".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
+        }
         if matches!(
             old.state,
             NativeOperationState::Completed

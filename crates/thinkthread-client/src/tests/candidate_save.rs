@@ -2522,3 +2522,88 @@ async fn candidate_runtime_counts_reject_ambiguous_transport_state_partition() {
     assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
     assert_eq!(calls, f.trace());
 }
+
+#[test]
+fn candidate_recovery_rechecks_legacy_completed_start_evidence_before_advancing() {
+    let root = tempfile::tempdir().unwrap();
+    process_input(root.path());
+    std::fs::write(
+        root.path().join("crash.json"),
+        serde_json::to_vec(&json!({"phase":"recorded","action":"start"})).unwrap(),
+    )
+    .unwrap();
+    let mut child = start_process(root.path(), "open-save", true);
+    let marker = root.path().join("crash.json.reached");
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while !marker.exists() && std::time::Instant::now() < until {
+        assert!(child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.exists());
+    assert!(std::process::Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap()
+        .success());
+    child.wait().unwrap();
+    std::fs::remove_file(root.path().join("crash.json")).unwrap();
+    let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+    let raw:String=db.query_row("SELECT outcome_json FROM joint_native_steps WHERE json_extract(intent_json,'$.journal.logical_action')='start'",[],|r|r.get(0)).unwrap();
+    let mut outcome: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(outcome["state"], "completed");
+    for (index, o) in outcome["observations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if o["domain_state"] == "succeeded" {
+            o["result"]["thinkthreadId"] = json!("foreign");
+            o["observation_id"] = json!(format!("legacy-wrong-start-{index}"));
+        }
+    }
+    db.execute("UPDATE joint_native_steps SET outcome_json=?1 WHERE json_extract(intent_json,'$.journal.logical_action')='start'",[outcome.to_string()]).unwrap();
+    drop(db);
+    wait_process(
+        root.path(),
+        start_process(root.path(), "resume-blocked", false),
+        "resume-blocked",
+    );
+    let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT blocker_json FROM joint_candidates_v1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "main_effect_identity_mismatch"
+    );
+    drop(db);
+    wait_process(
+        root.path(),
+        start_process(root.path(), "resume", false),
+        "resume",
+    );
+    let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    let mut ids = BTreeSet::new();
+    for line in std::fs::read_to_string(root.path().join("A/trace"))
+        .unwrap()
+        .lines()
+    {
+        let c: Value = serde_json::from_str(line).unwrap();
+        if c["params"]["operationId"].is_string() && c["method"] != "operation.get" {
+            assert!(ids.insert(c["params"]["operationId"].as_str().unwrap().to_owned()));
+        }
+    }
+}

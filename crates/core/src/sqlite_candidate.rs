@@ -749,6 +749,10 @@ pub(crate) fn publish(tx: &Transaction<'_>, a: &JointAdmission) -> Result<()> {
     if !fork {
         return Err(conflict("candidate fork identity chain is not verified"));
     }
+    let started:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps n,json_each(json_extract(n.outcome_json,'$.observations')) o WHERE n.intent_id=?1 AND json_extract(n.intent_json,'$.journal.logical_action')='start' AND json_extract(n.outcome_json,'$.state')='completed' AND json_extract(o.value,'$.domain_state')='succeeded' AND json_extract(o.value,'$.result.thinkthreadId')=?2 AND json_extract(o.value,'$.fresh_view.thinkthreadId')=?2 AND lower(json_extract(o.value,'$.fresh_view.state'))='running' AND lower(json_extract(o.value,'$.fresh_view.sessionState'))='ready')",params![a.intent_id,k.backing_id],|r|r.get(0))?;
+    if !started {
+        return Err(conflict("candidate start main effect is not verified"));
+    }
     let stopped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps WHERE intent_id=?1 AND json_extract(intent_json,'$.journal.logical_action')='stop' AND json_extract(outcome_json,'$.state')='completed' AND EXISTS(SELECT 1 FROM json_each(json_extract(outcome_json,'$.observations')) WHERE json_extract(value,'$.domain_state')='succeeded' AND lower(json_extract(value,'$.fresh_view.state'))='stopped' AND json_extract(value,'$.fresh_view.thinkthreadId')=?2))",params![a.intent_id,k.backing_id],|r|r.get(0))?;
     if !stopped {
         return Err(conflict("candidate stop is not verified"));

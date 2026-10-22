@@ -239,7 +239,9 @@ async fn ready(repo: &SqliteSessionRepository, req: &JointPrepareRequest, a: &Jo
             _ => (
                 json!({"thinkthreadId":"private-child"}),
                 None,
-                Some(json!({"thinkthreadId":"private-child","state":"Running"})),
+                Some(
+                    json!({"thinkthreadId":"private-child","state":"Running","sessionState":"Ready"}),
+                ),
             ),
         };
         record_step(repo, a, &n, result, capture, fresh).await;
@@ -1336,6 +1338,28 @@ async fn candidate_initial_and_persisted_journals_reject_unknown_or_missing_iden
         .with_joint_transactions();
     assert!(repo
         .claim_joint_native_send(a, req.native[0].step.clone())
+        .await
+        .is_err());
+    assert_eq!(before, rows(&repo));
+}
+
+#[tokio::test]
+async fn candidate_publication_refuses_legacy_completed_start_without_its_main_effect() {
+    let (_temp, repo, source, record) = fixture().await;
+    let request = save_request("legacy-start", &source, &record);
+    let a = repo.prepare_joint_operation(request.clone()).await.unwrap();
+    ready(&repo, &request, &a).await;
+    let conn = repo.conn.lock().unwrap();
+    let raw:String=conn.query_row("SELECT outcome_json FROM joint_native_steps WHERE json_extract(intent_json,'$.journal.logical_action')='start'",[],|r|r.get(0)).unwrap();
+    let mut outcome: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    for o in outcome["observations"].as_array_mut().unwrap() {
+        o["result"]["thinkthreadId"] = json!("foreign");
+    }
+    conn.execute("UPDATE joint_native_steps SET outcome_json=?1 WHERE json_extract(intent_json,'$.journal.logical_action')='start'",[outcome.to_string()]).unwrap();
+    drop(conn);
+    let before = rows(&repo);
+    assert!(repo
+        .publish_joint_checkpoint(a, public(&request, &record))
         .await
         .is_err());
     assert_eq!(before, rows(&repo));
