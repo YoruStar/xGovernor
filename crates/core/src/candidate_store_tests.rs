@@ -1640,3 +1640,187 @@ async fn candidate_target_limit_refuses_with_runtime_capacity_and_free_source_fe
     repo.prepare_joint_operation(save).await.unwrap();
     eprintln!("target-only counterfactual: active Runtime=1/2, source fence free; same target refused; changing only existing target permits admission");
 }
+
+#[tokio::test]
+async fn candidate_over_limit_preserves_sent_results_and_allows_compensation() {
+    let (_temp, mut repo, source, record) = fixture().await;
+    let mut counts = policy();
+    counts.limits.insert("root".into(), 1);
+    repo.candidate_policy = Some(counts.clone());
+    let mut save = save_request("sent-before-root", &source, &record);
+    save.candidate.as_mut().unwrap().policy = counts;
+    let a = repo.prepare_joint_operation(save.clone()).await.unwrap();
+    let capture_step = &save.native[0];
+    assert_eq!(
+        repo.claim_joint_native_send(a.clone(), capture_step.step.clone())
+            .await
+            .unwrap(),
+        Some(capture_step.clone())
+    );
+    let other = request(
+        "later-root",
+        "open",
+        "",
+        "other-live",
+        "",
+        "other-root",
+        None,
+    );
+    repo.prepare_joint_operation(other).await.unwrap();
+    for attempt in 1..=3 {
+        let partial = JointNativeObject {
+            kind: "checkpoint".into(),
+            id: "proof".into(),
+        };
+        repo.record_joint_native_result(
+            a.clone(),
+            capture_step.step.clone(),
+            capture_step.operation_id.clone(),
+            capture_step.digest.clone(),
+            JointNativeOutcome {
+                query_attempts: 0,
+                state: NativeOperationState::Accepted,
+                resources: vec![partial.clone()],
+                payload: json!({"delivery":"accepted"}),
+                observations: vec![JointStepObservationV1 {
+                    observation_id: format!("query-{attempt}"),
+                    origin: "query".into(),
+                    domain_request_id: capture_step
+                        .journal
+                        .as_ref()
+                        .unwrap()
+                        .domain_request_id
+                        .clone(),
+                    domain_state: "running".into(),
+                    result: json!({"kind":"created","checkpointId":"proof"}),
+                    partial: vec![partial],
+                    fresh_view: None,
+                    capture: None,
+                    blocker: Some("unconfirmed_request".into()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let operation = repo.get_joint_operation(a.clone()).await.unwrap();
+        assert_eq!(operation.operation.native[0].0, *capture_step);
+        let outcome = operation.operation.native[0].1.as_ref().unwrap();
+        assert_eq!(outcome.query_attempts, attempt);
+        assert_eq!(outcome.observations.len(), attempt as usize);
+        assert_eq!(outcome.resources.len(), 1);
+        let k = repo
+            .get_joint_binding(a.binding.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(k.blocker.as_deref(), Some("unconfirmed_request"));
+        assert_eq!(k.source_proof_checkpoint_id.as_deref(), Some("proof"));
+        assert_eq!(k.owner_intent_id.as_deref(), Some(a.intent_id.as_str()));
+        assert_eq!(
+            repo.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM joint_fences WHERE holder=?1",
+                    [&a.intent_id],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+            2
+        );
+        assert!(repo
+            .claim_joint_native_send(a.clone(), capture_step.step.clone())
+            .await
+            .unwrap()
+            .is_none());
+    }
+    record_step(
+        &repo,
+        &a,
+        capture_step,
+        json!({"kind":"created","checkpointId":"proof"}),
+        Some(capture(capture_step, "proof")),
+        None,
+    )
+    .await;
+    let fork = native_step(1, "fork", "thinkthread.fork", "root-binding-source");
+    repo.append_joint_native_step(a.clone(), fork.clone())
+        .await
+        .unwrap();
+    let before = rows(&repo);
+    assert!(repo
+        .claim_joint_native_send(a.clone(), fork.step.clone())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("candidate resource count exceeded"));
+    assert_eq!(before, rows(&repo));
+    repo.record_joint_native_result(
+        a.clone(),
+        fork.step.clone(),
+        fork.operation_id.clone(),
+        fork.digest.clone(),
+        JointNativeOutcome {
+            query_attempts: 0,
+            observations: vec![],
+            state: NativeOperationState::NotSent,
+            resources: vec![],
+            payload: json!({"delivery":"not_sent"}),
+        },
+    )
+    .await
+    .unwrap();
+    repo.begin_joint_compensation(a.clone()).await.unwrap();
+    let mut remove = native_step(2, "compensate_remove", "checkpoint.remove", "proof");
+    remove.compensation = true;
+    remove.effect = NativeEffect::Remove;
+    remove.journal.as_mut().unwrap().target.kind = "checkpoint".into();
+    repo.append_joint_native_step(a.clone(), remove.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.claim_joint_native_send(a.clone(), remove.step.clone())
+            .await
+            .unwrap(),
+        Some(remove.clone())
+    );
+    assert_eq!(repo.conn.lock().unwrap().query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE intent_id=?1 AND state!='released'",[&a.intent_id],|r|r.get::<_,u32>(0)).unwrap(),6);
+    record_step(
+        &repo,
+        &a,
+        &remove,
+        json!({"kind":"removed","checkpointId":"proof"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        repo.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM joint_fences WHERE holder=?1",
+                [&a.intent_id],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+        2
+    );
+    repo.finish_joint_compensation(a.clone()).await.unwrap();
+    assert_eq!(repo.conn.lock().unwrap().query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE intent_id=?1 AND state!='released'",[&a.intent_id],|r|r.get::<_,u32>(0)).unwrap(),0);
+    assert_eq!(
+        repo.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM joint_fences WHERE holder=?1",
+                [&a.intent_id],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+        0
+    );
+    eprintln!("over-limit recovery: query evidence and partial persisted, new primary refused, original claim not resent, compensation completed before owner/fence release");
+}

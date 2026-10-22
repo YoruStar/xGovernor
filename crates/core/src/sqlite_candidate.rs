@@ -504,8 +504,9 @@ pub(crate) fn before_claim(
         if sent >= k.provenance.policy.max_primary_attempts {
             return Err(conflict("candidate attempt limit exceeded"));
         }
+        check_counts(tx, &k.provenance.runtime_scope, &k.provenance.policy)?;
     }
-    check_counts(tx, &k.provenance.runtime_scope, &k.provenance.policy)
+    Ok(())
 }
 
 pub(crate) fn record(
@@ -749,7 +750,6 @@ pub(crate) fn record(
         k.state = "blocked".into();
         outcome.state = NativeOperationState::NeedsRecovery;
     }
-    check_counts(tx, &k.provenance.runtime_scope, &k.provenance.policy)?;
     tx.execute(
         "UPDATE joint_native_steps SET outcome_json=?3 WHERE intent_id=?1 AND step=?2",
         params![a.intent_id, n.step, encode(&outcome)?],

@@ -615,22 +615,128 @@ async fn native_experimental_candidate_worker() {
             json!({"candidate":k,"backing":backing,"retained":retained}),
         );
         client.close().await.unwrap();
-    } else if mode == "resume" || mode == "resume-blocked" {
+    } else if mode == "reserve-other-root" {
+        let request = JointPrepareRequest {
+            candidate: None,
+            turn: None,
+            context: JointOperationContext {
+                intent_id: "other-root-reservation".into(),
+                operation: "open".into(),
+                tenant_id: None,
+                owner_ref: ADMIN_OWNER_REF.into(),
+                principal: "operator".into(),
+                actor_role: Role::Admin,
+                quota: TenantQuota::default(),
+                runtime_kind: ROOT_RUNTIME_KIND.into(),
+                configuration_revision: p.revision.clone(),
+                source_runtime_id: None,
+                target_runtime_id: Some("other-root-source".into()),
+                checkpoint_id: None,
+            },
+            binding: JointBinding {
+                owner_kind: p.owner_kind.clone(),
+                binding_id: "other-root-binding".into(),
+                configuration_revision: p.revision.clone(),
+            },
+            root_id: "other-root-logical".into(),
+            source_id: "other-root-source".into(),
+            exclusive_root: false,
+            parent_binding: None,
+            publication_input: None,
+            reservations: vec![
+                JointResourceReservation {
+                    kind: "root".into(),
+                    units: 1,
+                    limit: 0,
+                },
+                JointResourceReservation {
+                    kind: "session".into(),
+                    units: 1,
+                    limit: 0,
+                },
+            ],
+            native: vec![JointNativeIntent {
+                journal: None,
+                step: "create".into(),
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                digest: "a".repeat(64),
+                method: "thinkthread.create".into(),
+                params: json!({}),
+                effect: NativeEffect::Create,
+                compensation: false,
+            }],
+        };
+        router
+            .repository()
+            .prepare_joint_operation(request)
+            .await
+            .unwrap();
+        emit("reserved-other-root", json!({"sent":false}));
+    } else if mode == "candidate-compensate-unsent" {
+        let repository = router.repository();
+        let operation = repository
+            .pending_joint_operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|o| o.request.candidate.is_some())
+            .unwrap();
+        for (n, outcome) in &operation.native {
+            if outcome.is_none() {
+                repository
+                    .record_joint_native_result(
+                        operation.admission.clone(),
+                        n.step.clone(),
+                        n.operation_id.clone(),
+                        n.digest.clone(),
+                        JointNativeOutcome {
+                            query_attempts: 0,
+                            observations: vec![],
+                            state: NativeOperationState::NotSent,
+                            resources: vec![],
+                            payload: json!({"delivery":"not_sent"}),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        repository
+            .begin_joint_compensation(operation.admission.clone())
+            .await
+            .unwrap();
+        let operation = repository
+            .get_joint_operation(operation.admission)
+            .await
+            .unwrap()
+            .operation;
+        router.reconcile(operation, repository).await.unwrap();
+    } else if [
+        "resume",
+        "resume-blocked",
+        "candidate-resume",
+        "candidate-resume-blocked",
+    ]
+    .contains(&mode.as_str())
+    {
         let pending = router
             .repository()
             .pending_joint_operations()
             .await
             .unwrap();
-        for operation in pending {
+        for operation in pending
+            .into_iter()
+            .filter(|o| !mode.starts_with("candidate-") || o.request.candidate.is_some())
+        {
             let result = router.reconcile(operation, router.repository()).await;
             emit("reconcile", json!({"ok":result.is_ok()}));
-            if mode == "resume-blocked" {
+            if mode.ends_with("blocked") {
                 assert!(result.is_err());
             } else {
                 result.unwrap();
             }
         }
-        if mode == "resume-blocked" {
+        if mode.ends_with("blocked") {
             let before = owned_snapshot::database(database_path);
             assert!(application
                 .checkpoint(&ctx, checkpoint(source_id))
@@ -2705,5 +2811,173 @@ async fn candidate_owner_counts_other_root_create_before_its_response() {
             1
         );
         eprintln!("concurrent Root create response held: shared_runtime={shared_runtime}, unknown persisted, reservation=1, objects=0; no replacement UUID");
+    }
+}
+
+#[test]
+fn candidate_over_limit_recovery_and_compensation_survive_full_process_restarts() {
+    fn stop_at(root: &std::path::Path, mode: &str, action: &str) {
+        std::fs::write(
+            root.join("crash.json"),
+            serde_json::to_vec(&json!({"phase":"response","action":action})).unwrap(),
+        )
+        .unwrap();
+        let mut child = start_process(root, mode, true);
+        let marker = root.join("crash.json.reached");
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        while !marker.exists() && std::time::Instant::now() < until {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(root.join(format!("{mode}.log"))).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists());
+        assert!(std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status()
+            .unwrap()
+            .success());
+        child.wait().unwrap();
+        std::fs::remove_file(root.join("crash.json")).unwrap();
+        std::fs::remove_file(marker).unwrap();
+    }
+    fn protected(db: &rusqlite::Connection, intent: &str) {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_fences WHERE holder=?1",
+                [intent],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert!(db.query_row("SELECT json_extract(verification_json,'$.owner_intent_id') IS NOT NULL FROM joint_candidates_v1 WHERE save_intent_id=?1",[intent],|r|r.get::<_,bool>(0)).unwrap());
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE intent_id=?1 AND state!='released'",[intent],|r|r.get::<_,u32>(0)).unwrap(),6);
+    }
+    for exhaust_budget in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut input = process_input(root.path());
+        let mut counts: JointCandidateCountPolicyV1 = serde_json::from_value(
+            input["profile"]["experimental_candidate_save"]["policy"].clone(),
+        )
+        .unwrap();
+        counts.limits.insert("root".into(), 1);
+        input["profile"]["experimental_candidate_save"]["policy"] =
+            serde_json::to_value(&counts).unwrap();
+        input["profile"]["experimental_candidate_save"]["policy_digest"] = json!(counts.digest());
+        std::fs::write(
+            root.path().join("input.json"),
+            serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+        stop_at(root.path(), "open-save", "source_capture");
+        let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        let (intent,identity):(String,String)=db.query_row("SELECT n.intent_id,n.intent_json FROM joint_native_steps n JOIN joint_candidates_v1 k ON k.save_intent_id=n.intent_id WHERE json_extract(n.intent_json,'$.journal.logical_action')='source_capture'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(db.query_row("SELECT json_extract(outcome_json,'$.state') FROM joint_native_steps WHERE intent_id=?1",[&intent],|r|r.get::<_,String>(0)).unwrap(),"unknown");
+        protected(&db, &intent);
+        wait_process(
+            root.path(),
+            start_process(root.path(), "reserve-other-root", false),
+            "reserve-other-root",
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_reservations WHERE kind='root' AND state!='released'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            2
+        );
+        let control = root.path().join("A/state.json.control");
+        std::fs::write(
+            &control,
+            serde_json::to_vec(&if exhaust_budget {
+                json!({"domain_state":"running"})
+            } else {
+                json!({})
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        wait_process(
+            root.path(),
+            start_process(root.path(), "candidate-resume-blocked", false),
+            "candidate-resume-blocked",
+        );
+        protected(&db, &intent);
+        assert_eq!(db.query_row("SELECT intent_json FROM joint_native_steps WHERE intent_id=?1 AND json_extract(intent_json,'$.journal.logical_action')='source_capture'",[&intent],|r|r.get::<_,String>(0)).unwrap(),identity);
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_objects WHERE binding_id=(SELECT binding_id FROM joint_candidates_v1) AND kind='checkpoint' AND absent=0",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+        let (state,queries,observations):(String,u32,u32)=db.query_row("SELECT json_extract(outcome_json,'$.state'),json_extract(outcome_json,'$.query_attempts'),json_array_length(outcome_json,'$.observations') FROM joint_native_steps WHERE intent_id=?1 AND json_extract(intent_json,'$.journal.logical_action')='source_capture'",[&intent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert!(queries > 0 && observations > 0);
+        if exhaust_budget {
+            assert_eq!(state, "needs_recovery");
+            assert_eq!(queries, counts.max_observations);
+            assert_eq!(
+                db.query_row("SELECT blocker_json FROM joint_candidates_v1", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+                "observation_budget_exhausted"
+            );
+            let before = owned_snapshot::database(&root.path().join("db"));
+            wait_process(
+                root.path(),
+                start_process(root.path(), "candidate-resume-blocked", false),
+                "candidate-resume-blocked",
+            );
+            assert_eq!(before, owned_snapshot::database(&root.path().join("db")));
+            protected(&db, &intent);
+        } else {
+            assert_eq!(state, "completed");
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_native_steps WHERE intent_id=?1 AND json_extract(intent_json,'$.journal.logical_action')='fork' AND outcome_json IS NULL",[&intent],|r|r.get::<_,u32>(0)).unwrap(),1);
+            stop_at(
+                root.path(),
+                "candidate-compensate-unsent",
+                "compensation:checkpoint.remove:proof",
+            );
+            protected(&db, &intent);
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_native_steps WHERE intent_id=?1 AND json_extract(intent_json,'$.compensation')=1 AND json_extract(outcome_json,'$.state')='unknown'",[&intent],|r|r.get::<_,u32>(0)).unwrap(),1);
+            wait_process(
+                root.path(),
+                start_process(root.path(), "candidate-resume", false),
+                "candidate-resume",
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT stage FROM joint_operations WHERE id=?1",
+                    [&intent],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "compensated"
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM joint_fences WHERE holder=?1",
+                    [&intent],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE intent_id=?1 AND state!='released'",[&intent],|r|r.get::<_,u32>(0)).unwrap(),0);
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_objects WHERE binding_id=(SELECT binding_id FROM joint_candidates_v1) AND absent=0",[],|r|r.get::<_,u32>(0)).unwrap(),0);
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_reservations WHERE kind='root' AND state!='released'",[],|r|r.get::<_,u32>(0)).unwrap(),2);
+        }
+        let mut identities = BTreeSet::new();
+        for line in std::fs::read_to_string(root.path().join("A/trace"))
+            .unwrap()
+            .lines()
+        {
+            let v: Value = serde_json::from_str(line).unwrap();
+            if v["params"]["operationId"].is_string() && v["method"] != "operation.get" {
+                assert!(identities.insert(v["params"]["operationId"].as_str().unwrap().to_owned()));
+                assert_ne!(v["method"], "thinkthread.fork");
+            }
+        }
+        eprintln!("over-limit fresh-process recovery: exhaust_budget={exhaust_budget}, original UUID once, query/partial durable, owner/fence retained until verified compensation");
     }
 }
