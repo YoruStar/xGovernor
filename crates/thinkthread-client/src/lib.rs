@@ -2,6 +2,17 @@
 //!
 //! This crate is not registered as a Session runtime or execution backend.
 
+//! Session execution is assembled only through [`profile::ProfileRouter`].
+//! Concrete owners are crate-private and cannot be constructed by callers.
+//!
+//! ```compile_fail
+//! use xgovernor_thinkthread_client::root_owner::RootSessionOwner;
+//! ```
+//!
+//! ```compile_fail
+//! use xgovernor_thinkthread_client::host::CandidateHostOwner;
+//! ```
+
 mod cancel_message;
 pub mod durable_operation;
 pub mod message;
@@ -161,3 +172,16 @@ fn validate_path(field: &'static str, path: &Path) -> Result<(), ConnectError> {
 }
 
 pub mod host;
+
+#[cfg(test)]
+extern crate self as xgovernor_thinkthread_client;
+
+#[cfg(all(test, unix))]
+#[path = "tests/host.rs"]
+mod host_tests;
+#[cfg(all(test, unix))]
+#[path = "tests/profiles.rs"]
+mod profile_tests;
+#[cfg(all(test, unix))]
+#[path = "tests/root_owner.rs"]
+mod root_owner_tests;

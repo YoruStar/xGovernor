@@ -15,7 +15,7 @@ pub const ROOT_OWNER_KIND: &str = "thinkthread_root_v1";
 pub const ROOT_RUNTIME_KIND: &str = "thinkthread-root";
 
 #[derive(Clone)]
-pub struct RootSessionOwner {
+pub(crate) struct RootSessionOwner {
     pub(crate) config: ManagementConfig,
     create: sdk::ThinkThreadCreateRequest,
     pub(crate) revision: String,
@@ -23,7 +23,7 @@ pub struct RootSessionOwner {
 }
 impl RootSessionOwner {
     /// The legacy limit arguments are ignored; repository assembly owns resource budgets.
-    pub fn new(
+    pub(crate) fn new(
         config: ManagementConfig,
         create: sdk::ThinkThreadCreateRequest,
         revision: String,

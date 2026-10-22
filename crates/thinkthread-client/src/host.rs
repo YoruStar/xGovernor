@@ -30,14 +30,14 @@ fn op_error(error: SessionDomainError) -> OperationError {
         },
     }
 }
-pub struct CandidateHostOwner {
+pub(crate) struct CandidateHostOwner {
     config: ManagementConfig,
     owner_kind: String,
     revision: String,
     observation_timeout: Duration,
 }
 impl CandidateHostOwner {
-    pub fn new(
+    pub(crate) fn new(
         config: ManagementConfig,
         owner_kind: String,
         revision: String,

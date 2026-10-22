@@ -16,7 +16,7 @@ use xgovernor_thinkthread_client::{
     host::management_config_digest, profile::*, root_owner::*, ManagementConfig,
 };
 
-#[path = "support/owned_snapshot.rs"]
+#[path = "../../tests/support/owned_snapshot.rs"]
 mod owned_snapshot;
 
 struct TestClock(AtomicU64);
@@ -56,7 +56,7 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
         let host = p.join("host");
-        let source = include_str!("support/lifecycle_host.py")
+        let source = include_str!("../../tests/support/lifecycle_host.py")
             .replace(
                 "scenario == \"secret-reply\"",
                 "scenario == \"owner-secret-reply\"",
@@ -369,6 +369,57 @@ impl Fixture {
             .is_some());
         router
     }
+    fn previous_configuration(&self) -> (String, String) {
+        let db = rusqlite::Connection::open(self.root.path().join("db")).unwrap();
+        let original_refs: String = db
+            .query_row(
+                "SELECT references_json FROM execution_configurations WHERE revision='A'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let previous_refs = original_refs
+            .replace("alpha12", "alpha11")
+            .replace("0.1.0-26", "0.1.0-25")
+            .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
+            .replace(
+                RPM_SHA256,
+                "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
+            )
+            .replace(
+                xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
+                "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+            );
+        let mut previous_profile = serde_json::to_value(self.profile("A")).unwrap();
+        previous_profile["enabled"] = json!(false);
+        let previous_profile: Value = serde_json::from_str(
+            &previous_profile
+                .to_string()
+                .replace("alpha12", "alpha11")
+                .replace("0.1.0-26", "0.1.0-25")
+                .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
+                .replace(
+                    RPM_SHA256,
+                    "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
+                )
+                .replace(
+                    xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
+                    "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+                ),
+        )
+        .unwrap();
+        let template = json!({"agent":{"kind":"profile","name":"fixture"},"fs":self.configurations["A"].fs_root,"models":[],"allowSharedFs":false});
+        let template: xgovernor_thinkthread_client::sdk::ThinkThreadCreateRequest =
+            serde_json::from_value(template).unwrap();
+        let previous_digest = host_digest(&json!({"profile":previous_profile,"create":template}));
+        db.execute(
+            "UPDATE execution_configurations SET references_json=?1, digest=?2 WHERE revision='A'",
+            rusqlite::params![previous_refs, previous_digest],
+        )
+        .unwrap();
+        drop(db);
+        (previous_digest, previous_refs)
+    }
     async fn reject(&self, mut p: ExecutionProfile, label: &str) {
         let original = p.revision.clone();
         p.revision = format!("{}.{}", original, uuid::Uuid::new_v4());
@@ -605,54 +656,7 @@ async fn persisted_previous_release_configuration_cannot_be_rebound_or_recovered
     let f = Fixture::new();
     let old = f.stored_with_pending().await;
     let original = old.repository().get("existing").await.unwrap().unwrap();
-    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
-    let original_refs: String = db
-        .query_row(
-            "SELECT references_json FROM execution_configurations WHERE revision='A'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let previous_refs = original_refs
-        .replace("alpha12", "alpha11")
-        .replace("0.1.0-26", "0.1.0-25")
-        .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
-        .replace(
-            RPM_SHA256,
-            "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
-        )
-        .replace(
-            xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
-            "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
-        );
-    let mut previous_profile = serde_json::to_value(f.profile("A")).unwrap();
-    previous_profile["enabled"] = json!(false);
-    let previous_profile: Value = serde_json::from_str(
-        &previous_profile
-            .to_string()
-            .replace("alpha12", "alpha11")
-            .replace("0.1.0-26", "0.1.0-25")
-            .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
-            .replace(
-                RPM_SHA256,
-                "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
-            )
-            .replace(
-                xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
-                "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
-            ),
-    )
-    .unwrap();
-    let template = json!({"agent":{"kind":"profile","name":"fixture"},"fs":f.configurations["A"].fs_root,"models":[],"allowSharedFs":false});
-    let template: xgovernor_thinkthread_client::sdk::ThinkThreadCreateRequest =
-        serde_json::from_value(template).unwrap();
-    let previous_digest = host_digest(&json!({"profile":previous_profile,"create":template}));
-    db.execute(
-        "UPDATE execution_configurations SET references_json=?1, digest=?2 WHERE revision='A'",
-        rusqlite::params![previous_refs, previous_digest],
-    )
-    .unwrap();
-    drop(db);
+    let (previous_digest, previous_refs) = f.previous_configuration();
     let before = f.snapshot();
     let trace = f.trace();
     assert!(f.router(f.profile("A"), true).is_err());
@@ -4491,5 +4495,106 @@ async fn optional_completion_preserves_message_admission_and_persisted_terminal(
             .await
             .is_err());
         assert_eq!(before, f.snapshot());
+    }
+}
+
+#[tokio::test]
+async fn all_lifecycle_entries_refuse_unavailable_persisted_revisions_before_side_effects() {
+    for case in [
+        "previous_bound",
+        "missing_revision",
+        "stale_registered",
+        "missing_configuration",
+    ] {
+        let f = Fixture::new();
+        let original_router = f.stored_with_pending().await;
+        let repository = original_router.repository();
+        let original = repository.get("existing").await.unwrap().unwrap();
+        let pending = repository
+            .pending_joint_operations()
+            .await
+            .unwrap()
+            .remove(0);
+        let mut normalized = Some(
+            original_router
+                .normalize(&SecurityContext::admin("operator"), &f.request())
+                .await
+                .unwrap(),
+        );
+        let router = if matches!(case, "previous_bound" | "missing_revision") {
+            f.router(f.profile("B"), true).unwrap()
+        } else {
+            original_router
+        };
+        if matches!(case, "previous_bound" | "stale_registered") {
+            f.previous_configuration();
+        } else if case == "missing_configuration" {
+            let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+            // Retain the original admissions when modeling an unavailable registration.
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            db.execute(
+                "DELETE FROM execution_configurations WHERE revision='A'",
+                [],
+            )
+            .unwrap();
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+        }
+        let before = f.snapshot();
+        let trace = f.trace();
+        for entry in [
+            "open",
+            "submit_turn",
+            "cancel_turn",
+            "prepare_host_operation",
+            "ensure_attached",
+            "check_alive",
+            "reconcile",
+        ] {
+            let repo = router.repository();
+            let result = match entry {
+                "open" => router.open(f.ctx("A", "open", "new"), JointOpenInput {
+                    request: f.request(), normalized: normalized.take().unwrap(),
+                    capabilities: EffectiveCapabilities { runtime: BTreeSet::new(), sandbox: BTreeSet::new() },
+                }, repo).await.map(|_| ()),
+                "submit_turn" => router.submit_turn(f.ctx("A", "turn", "existing"), original.clone(),
+                    serde_json::from_value(json!({"runtime_id":"existing","text":"retained original input","client_request_id":"retained-original"})).unwrap(),
+                    "retained-turn".into(), repo).await.map(|_| ()),
+                "cancel_turn" => router.cancel_turn(f.ctx("A", "cancel", "existing"), original.clone(), Some("retained-turn".into()), repo).await,
+                "prepare_host_operation" => router.prepare_host_operation(f.ctx("A", "read", "existing"), original.clone(), JointHostRequest::Read { path:"sentinel".into() }, repo).await.map(|_| ()),
+                "ensure_attached" => router.ensure_attached(&original, repo).await,
+                "check_alive" => router.check_alive(&original, repo).await.map(|_| ()),
+                "reconcile" => router.reconcile(pending.clone(), repo).await,
+                _ => unreachable!(),
+            };
+            let error = result.unwrap_err();
+            if matches!(case, "previous_bound" | "missing_revision") {
+                assert_eq!(
+                    error.to_string(),
+                    unsupported_joint("execution_profile").to_string()
+                );
+            } else {
+                assert!(matches!(&error, SessionDomainError::Unavailable { message }
+                    if message == "local deployment ownership or configuration unavailable"));
+            }
+            assert_eq!(before, f.snapshot(), "{case}/{entry}");
+            assert_eq!(trace, f.trace(), "{case}/{entry}");
+            let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+            let controls: u64 = db
+                .query_row("SELECT COUNT(*) FROM joint_turn_cancels", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(controls, 0);
+            assert_eq!(
+                repository.get("existing").await.unwrap(),
+                Some(original.clone())
+            );
+            let reread = repository.pending_joint_operations().await.unwrap();
+            assert_eq!(
+                serde_json::to_value(&reread).unwrap(),
+                serde_json::to_value(vec![pending.clone()]).unwrap()
+            );
+            eprintln!("blocked {case}/{entry}: {error}; SQLite rows, pending protection and trace unchanged; cancel controls={controls}");
+        }
     }
 }

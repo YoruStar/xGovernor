@@ -5,6 +5,14 @@ This crate provides a Host-side client for the pinned alpha12 Management SDK
 `95876aafd4e6cb04593e536b8117f63683434a09`). It requires Rust 1.89 or newer.
 The default server does not assemble it as an execution backend.
 
+`profile::ProfileRouter` is the sole Session execution assembly entry point.
+Create validated `ProfileRevision` values from the fixed release and deployment
+manifest, then assemble the router with its deployment guard and repository.
+Every lifecycle call selects the persisted configuration revision and verifies
+its registration before delegating. Unknown or unavailable revisions are refused
+before local control writes or Management connections. Concrete Root and Host
+owners are crate-private; their lifecycle tests run inside the crate.
+
 Construct `ManagementConfig` with an explicit Management Host executable,
 state/runtime/config/cache roots, working directory, filesystem root, home,
 executable search directories, selected base environment, and a positive

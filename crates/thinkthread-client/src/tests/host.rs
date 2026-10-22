@@ -20,9 +20,9 @@ use xgovernor_thinkthread_client::{
     sdk, ManagementConfig,
 };
 
-#[path = "support/owned_snapshot.rs"]
+#[path = "../../tests/support/owned_snapshot.rs"]
 mod owned_snapshot;
-#[path = "support/timed_read_repository.rs"]
+#[path = "../../tests/support/timed_read_repository.rs"]
 mod timed_read_repository;
 
 // Functional checks include durable SQLite settlement as well as transport.
@@ -70,7 +70,11 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
         let host = p.join("host");
-        std::fs::write(&host, include_bytes!("support/host_operations.py")).unwrap();
+        std::fs::write(
+            &host,
+            include_bytes!("../../tests/support/host_operations.py"),
+        )
+        .unwrap();
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(p.join("state.json"), b"{}").unwrap();
         let config = ManagementConfig {
@@ -1541,7 +1545,7 @@ async fn durable_claim_survives_process_exit_and_fences_turn_and_capture() {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "durable_claim_survives_process_exit_and_fences_turn_and_capture",
+            "host_tests::durable_claim_survives_process_exit_and_fences_turn_and_capture",
             "--nocapture",
         ])
         .env("XG_HOST_CLAIM_CHILD", input)
@@ -1835,7 +1839,7 @@ async fn committed_result_and_cleanup_survive_exit_before_acknowledgement() {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "committed_result_and_cleanup_survive_exit_before_acknowledgement",
+            "host_tests::committed_result_and_cleanup_survive_exit_before_acknowledgement",
             "--nocapture",
         ])
         .env("XG_HOST_COMMIT_CHILD", input)
@@ -2403,7 +2407,7 @@ async fn artifact_bytes_and_provenance_commit_together_and_reject_changed_revisi
     }
 }
 
-#[path = "support/native_host.rs"]
+#[path = "../../tests/support/native_host.rs"]
 mod native_host;
 
 #[tokio::test]

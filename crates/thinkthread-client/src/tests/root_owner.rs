@@ -40,7 +40,11 @@ impl Fixture {
     fn new(scenario: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let host = root.path().join("host");
-        std::fs::write(&host, include_bytes!("support/lifecycle_host.py")).unwrap();
+        std::fs::write(
+            &host,
+            include_bytes!("../../tests/support/lifecycle_host.py"),
+        )
+        .unwrap();
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = ManagementConfig {
             host_executable: host,
@@ -1205,7 +1209,11 @@ async fn cancellation_survives_process_exit_before_send_and_after_acknowledgemen
         .unwrap();
         client.close().await.unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ordinary_cancel_crash_child", "--nocapture"])
+            .args([
+                "--exact",
+                "root_owner_tests::ordinary_cancel_crash_child",
+                "--nocapture",
+            ])
             .env("XGOVERNOR_CANCEL_CHILD_ROOT", f.root.path())
             .env("XGOVERNOR_CANCEL_CHILD_PHASE", phase)
             .status()
