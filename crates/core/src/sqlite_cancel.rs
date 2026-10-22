@@ -265,8 +265,15 @@ impl SqliteSessionRepository {
         self.joint_transaction(move |tx| {
             let generation:u64=tx.query_row("SELECT generation FROM joint_bindings WHERE id=?1 AND owner_kind=?2 AND revision=?3 AND state='active'",params![binding.binding_id,binding.owner_kind,binding.configuration_revision],|r|r.get(0))?;
             let source=native.params["thinkthreadId"].as_str().ok_or_else(||conflict("checkpoint source absent"))?;
-            let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND native_id=?3 AND kind='root' AND absent=0)",params![binding.binding_id,generation,source],|r|r.get(0))?;
-            if !owned || native.method!="checkpoint.create" || native.params["runtimeThinkthreadId"]!=source || native.compensation || native.effect!=NativeEffect::Mutate {
+            let candidate: Option<JointCandidatePrepareV1> = if native.journal.is_some() {
+                let row: Option<String> = tx.query_row("SELECT o.request_json FROM joint_operations o JOIN joint_native_steps n ON n.intent_id=o.id WHERE n.operation_id=?1 AND n.intent_json=?2",params![native.operation_id,encode(&native)?],|r|r.get(0)).optional()?;
+                let request: JointPrepareRequest=decode(row.as_deref().ok_or_else(||conflict("candidate observer journal missing"))?)?;
+                let c=request.candidate.clone().ok_or_else(||conflict("candidate observer preparation missing"))?;
+                if c.source_snapshot.execution_backing.joint()!=Some(&binding) || c.source_generation!=generation || c.source_native_id!=source || native.params["runtimeThinkthreadId"]!=c.native_root_id {return Err(conflict("candidate observer target mismatch"));}
+                Some(c)
+            } else { None };
+            let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND native_id=?3 AND (kind='root' OR (?4 AND kind='child')) AND absent=0)",params![binding.binding_id,generation,source,candidate.is_some()],|r|r.get(0))?;
+            if !owned || native.method!="checkpoint.create" || native.compensation || (if candidate.is_some() {native.effect!=NativeEffect::Create} else {native.effect!=NativeEffect::Mutate || native.params["runtimeThinkthreadId"]!=source}) {
                 return Err(conflict("checkpoint observation source mismatch"));
             }
             if let Some(body)=tx.query_row("SELECT body FROM joint_cancel_checkpoints WHERE operation_id=?1",[&native.operation_id],|r|r.get::<_,String>(0)).optional()? {

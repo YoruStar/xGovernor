@@ -773,6 +773,57 @@ impl JointSessionLifecycle for ProfileRouter {
             .submit_turn(context, session, request, turn_id, repository)
             .await
     }
+    async fn checkpoint(
+        &self,
+        context: JointOperationContext,
+        session: SessionRecord,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<JointCheckpointRecord, SessionDomainError> {
+        self.check_repository(&repository)?;
+        let selected = self.record(&session)?;
+        let p = &selected.profile;
+        let permit = p.experimental_candidate_save.as_ref().ok_or_else(denied)?;
+        if !p.enabled
+            || p.admission_mode != AdmissionMode::Experiment
+            || !repository.supports_joint_candidate_transactions()
+            || context.actor_role != Role::Admin
+            || context.tenant_id.is_some()
+            || context.configuration_revision != p.revision
+            || context.runtime_kind != p.runtime_kind
+            || permit.principal != context.principal
+            || permit.tenant_key != context.owner_ref
+            || permit.profile_revision != p.revision
+            || permit.release_ref != RELEASE_REF
+            || permit.expires_at_ms <= self.clock.now_ms()
+            || !safe_ref(&permit.approval_ref)
+            || permit.environment_scope != "workspace_files_and_agent_session"
+            || permit.policy_digest != permit.policy.digest()
+        {
+            return Err(denied());
+        }
+        if p.workload != Workload::Research
+            || p.policy != RolePolicy::default()
+            || p.research_limits.token_fuse_enabled
+            || !(1..=300_000).contains(&p.research_limits.wall_timeout_ms)
+            || p.research_limits.expansion_bound == 0
+            || !p
+                .required_capabilities
+                .is_subset(&p.declaration.operation_subset)
+        {
+            return Err(denied());
+        }
+        permit.policy.validate()?;
+        crate::candidate_save::save(
+            &selected.management,
+            context,
+            session,
+            repository,
+            permit.policy.clone(),
+            self.clock.now_ms(),
+            p.research_limits.wall_timeout_ms,
+        )
+        .await
+    }
     async fn cancel_turn(
         &self,
         context: JointOperationContext,
@@ -871,6 +922,16 @@ impl JointSessionLifecycle for ProfileRouter {
     ) -> Result<(), SessionDomainError> {
         self.check_repository(&repository)?;
         let selected = self.revision(&pending.admission.binding.configuration_revision)?;
+        if pending.request.candidate.is_some() {
+            return crate::candidate_save::reconcile(
+                &selected.management,
+                pending,
+                repository,
+                self.clock.now_ms(),
+                selected.profile.research_limits.wall_timeout_ms,
+            )
+            .await;
+        }
         selected.owner.reconcile(pending, repository).await
     }
     // Candidate capture/load and public close retain the lifecycle's strict refusal.

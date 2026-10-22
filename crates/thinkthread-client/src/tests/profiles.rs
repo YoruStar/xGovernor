@@ -4601,3 +4601,5 @@ async fn all_lifecycle_entries_refuse_unavailable_persisted_revisions_before_sid
     }
 }
 
+#[path = "candidate_save.rs"]
+mod candidate_save;

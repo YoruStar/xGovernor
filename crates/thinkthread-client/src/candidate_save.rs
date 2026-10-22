@@ -1,0 +1,1177 @@
+//! Experimental paired capture with a durable owner and exact-request recovery.
+use crate::{sdk, ManagementConfig};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+use xgovernor_core::*;
+
+fn failure() -> SessionDomainError {
+    SessionDomainError::Unavailable {
+        message: "candidate operation requires reconciliation".into(),
+    }
+}
+fn value<T: serde::Serialize>(v: &T) -> Result<Value, SessionDomainError> {
+    serde_json::to_value(v).map_err(|_| failure())
+}
+fn native(
+    client: &sdk::ThinkThreadClient,
+    seq: u32,
+    action: &str,
+    method: &str,
+    params: Value,
+    target: JointNativeObject,
+    compensation: bool,
+) -> Result<JointNativeIntent, SessionDomainError> {
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let checkpoint = method.starts_with("checkpoint.");
+    Ok(JointNativeIntent {
+        journal: Some(JointStepIdentityV1 {
+            schema_version: 1,
+            seq,
+            logical_action: action.into(),
+            attempt_no: 1,
+            domain: if checkpoint {
+                "checkpoint"
+            } else {
+                "management"
+            }
+            .into(),
+            domain_request_id: if checkpoint {
+                format!("req-{uuid}")
+            } else {
+                uuid.clone()
+            },
+            target,
+        }),
+        step: format!("{seq:04}-{action}"),
+        operation_id: uuid,
+        digest: sdk::operation_digest(client.context(), method, &params).map_err(|_| failure())?,
+        method: method.into(),
+        params,
+        effect: if method == "thinkthread.fork" || method == "checkpoint.create" {
+            NativeEffect::Create
+        } else if method.ends_with("remove") {
+            NativeEffect::Remove
+        } else {
+            NativeEffect::Mutate
+        },
+        compensation,
+    })
+}
+fn validate_view(
+    v: &sdk::ThinkThreadView,
+    id: &str,
+    root: &str,
+    fs: &std::path::Path,
+    ready: bool,
+) -> Result<(), SessionDomainError> {
+    if v.thinkthread_id != id
+        || v.root_id != root
+        || v.fs != fs
+        || v.needs_recovery
+        || (ready
+            && (!v.state.eq_ignore_ascii_case("running")
+                || !v
+                    .session_state
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ready"))))
+    {
+        return Err(failure());
+    }
+    if id != root
+        && (v.parent_id.is_none()
+            || v.fs_branch_id.is_none()
+            || (ready && v.fs_branch_state.as_deref() != Some("attached")))
+    {
+        return Err(failure());
+    }
+    Ok(())
+}
+
+pub(crate) async fn save(
+    config: &ManagementConfig,
+    context: JointOperationContext,
+    session: SessionRecord,
+    repository: Arc<dyn SessionRepository>,
+    policy: JointCandidateCountPolicyV1,
+    now: u64,
+    timeout_ms: u64,
+) -> Result<JointCheckpointRecord, SessionDomainError> {
+    if context.operation != "checkpoint" || !repository.supports_joint_candidate_transactions() {
+        return Err(unsupported_joint("candidate_repository"));
+    }
+    let source_binding = session
+        .execution_backing
+        .joint()
+        .cloned()
+        .ok_or_else(failure)?;
+    let source = repository
+        .get_joint_binding(source_binding.clone())
+        .await?
+        .ok_or_else(failure)?;
+    let (source_id, root_binding) = if let Some(root) =
+        source.objects.iter().find(|o| o.kind == "root")
+    {
+        (root.id.clone(), source_binding.clone())
+    } else {
+        let (target, _) = repository
+            .host_repository()
+            .ok_or_else(failure)?
+            .host_target(session.runtime_id.clone())
+            .await?;
+        if target.live_binding != source_binding || target.binding_generation != source.generation {
+            return Err(failure());
+        }
+        (
+            target.native_child_id,
+            JointBinding {
+                owner_kind: source_binding.owner_kind.clone(),
+                binding_id: target.root_binding_id,
+                configuration_revision: source_binding.configuration_revision.clone(),
+            },
+        )
+    };
+    let root = repository
+        .get_joint_binding(root_binding.clone())
+        .await?
+        .ok_or_else(failure)?;
+    let native_root = root
+        .objects
+        .iter()
+        .find(|o| o.kind == "root")
+        .ok_or_else(failure)?
+        .id
+        .clone();
+    if root.stage != "active"
+        || source.stage != "active"
+        || root.creation.root_id != source.creation.root_id
+        || context.source_runtime_id.as_deref() != Some(&session.runtime_id)
+    {
+        return Err(failure());
+    }
+    let client = config.connect().await.map_err(|_| failure())?;
+    let current = client
+        .thinkthreads()
+        .get(sdk::ThinkThreadTargetRequest {
+            thinkthread_id: source_id.clone(),
+        })
+        .await
+        .map_err(|_| failure())?;
+    validate_view(&current, &source_id, &native_root, &config.fs_root, true)?;
+    let first = native(
+        &client,
+        0,
+        "source_capture",
+        "checkpoint.create",
+        value(&sdk::CheckpointCreateRequest {
+            runtime_thinkthread_id: native_root.clone(),
+            thinkthread_id: source_id.clone(),
+            label: None,
+        })?,
+        JointNativeObject {
+            kind: if source_id == native_root {
+                "root"
+            } else {
+                "child"
+            }
+            .into(),
+            id: source_id.clone(),
+        },
+        false,
+    )?;
+    client.close().await.map_err(|_| failure())?;
+    let binding = JointBinding {
+        owner_kind: source_binding.owner_kind.clone(),
+        binding_id: format!("candidate-{}", uuid::Uuid::new_v4()),
+        configuration_revision: source_binding.configuration_revision.clone(),
+    };
+    let source_runtime_id = session.runtime_id.clone();
+    let request = JointPrepareRequest {
+        candidate: Some(JointCandidatePrepareV1 {
+            schema_version: 1,
+            source_snapshot: session,
+            source_generation: source.generation,
+            source_native_id: source_id,
+            native_root_id: native_root,
+            root_binding,
+            root_generation: root.generation,
+            runtime_scope: format!(
+                "management/{}",
+                crate::host::management_config_digest(config)
+            ),
+            policy,
+        }),
+        context,
+        binding,
+        root_id: source.creation.root_id,
+        source_id: source_runtime_id,
+        exclusive_root: false,
+        parent_binding: Some(source_binding),
+        reservations: vec![JointResourceReservation {
+            kind: "checkpoint".into(),
+            units: 1,
+            limit: 0,
+        }],
+        native: vec![first],
+        publication_input: None,
+        turn: None,
+    };
+    let admission = repository.prepare_joint_operation(request).await?;
+    let pending = repository.get_joint_operation(admission).await?.operation;
+    run(config, pending, repository, now, timeout_ms).await
+}
+
+pub(crate) async fn reconcile(
+    config: &ManagementConfig,
+    pending: JointPendingOperation,
+    repository: Arc<dyn SessionRepository>,
+    now: u64,
+    timeout_ms: u64,
+) -> Result<(), SessionDomainError> {
+    run(config, pending, repository, now, timeout_ms)
+        .await
+        .map(|_| ())
+}
+
+async fn run(
+    config: &ManagementConfig,
+    pending: JointPendingOperation,
+    repository: Arc<dyn SessionRepository>,
+    now: u64,
+    timeout_ms: u64,
+) -> Result<JointCheckpointRecord, SessionDomainError> {
+    let a = pending.admission;
+    let original = repository.get_joint_operation(a.clone()).await?;
+    if let Some(JointPublication::Checkpoint { record }) = original.publication {
+        return Ok(record);
+    }
+    let c = original
+        .operation
+        .request
+        .candidate
+        .as_ref()
+        .ok_or_else(failure)?
+        .clone();
+    let client = config.connect().await.map_err(|_| failure())?;
+    let run = async {
+        if original.operation.stage == "compensating" {
+            compensate(&client, &a, &repository, config).await?;
+            return Err(failure());
+        }
+        for seq in 0..5 {
+            let k = repository
+                .get_joint_binding(a.binding.clone())
+                .await?
+                .and_then(|b| b.candidate)
+                .ok_or_else(failure)?;
+            let current = repository.get_joint_operation(a.clone()).await?;
+            let saved = current
+                .operation
+                .native
+                .iter()
+                .find(|(n, _)| n.journal.as_ref().is_some_and(|j| j.seq == seq))
+                .cloned();
+            let n = if let Some((n, _)) = saved {
+                n
+            } else {
+                let backing = if seq == 1 {
+                    c.source_native_id.clone()
+                } else {
+                    k.backing_id.clone().ok_or_else(failure)?
+                };
+                let (action, method, params) = match seq {
+                    1 => (
+                        "fork",
+                        "thinkthread.fork",
+                        value(&sdk::ThinkThreadForkRequest {
+                            source_thinkthread_id: c.source_native_id.clone(),
+                            parent_thinkthread_id: Some(c.native_root_id.clone()),
+                            fs: sdk::ThinkThreadForkFs::Private,
+                        })?,
+                    ),
+                    2 => (
+                        "start",
+                        "thinkthread.start",
+                        value(&sdk::ThinkThreadTargetRequest {
+                            thinkthread_id: backing.clone(),
+                        })?,
+                    ),
+                    3 => (
+                        "backing_capture",
+                        "checkpoint.create",
+                        value(&sdk::CheckpointCreateRequest {
+                            runtime_thinkthread_id: c.native_root_id.clone(),
+                            thinkthread_id: backing.clone(),
+                            label: None,
+                        })?,
+                    ),
+                    4 => (
+                        "stop",
+                        "thinkthread.stop",
+                        value(&sdk::ThinkThreadStopRequest {
+                            thinkthread_ids: vec![backing.clone()],
+                            force: false,
+                        })?,
+                    ),
+                    _ => return Err(failure()),
+                };
+                let target = JointNativeObject {
+                    kind: "child".into(),
+                    id: if seq == 1 {
+                        c.source_native_id.clone()
+                    } else {
+                        backing
+                    },
+                };
+                let n = native(&client, seq, action, method, params, target, false)?;
+                repository
+                    .append_joint_native_step(a.clone(), n.clone())
+                    .await?;
+                n
+            };
+            if seq == 0 && current.operation.native[0].1.is_none() {
+                let fresh = client
+                    .thinkthreads()
+                    .get(sdk::ThinkThreadTargetRequest {
+                        thinkthread_id: c.source_native_id.clone(),
+                    })
+                    .await
+                    .map_err(|_| failure())?;
+                if validate_view(
+                    &fresh,
+                    &c.source_native_id,
+                    &c.native_root_id,
+                    &config.fs_root,
+                    true,
+                )
+                .is_err()
+                {
+                    not_sent(&repository, &a, &n).await?;
+                    repository.begin_joint_compensation(a.clone()).await?;
+                    repository.finish_joint_compensation(a.clone()).await?;
+                    return Err(failure());
+                }
+                repository
+                    .prepare_joint_checkpoint_boundary(
+                        c.source_snapshot
+                            .execution_backing
+                            .joint()
+                            .cloned()
+                            .ok_or_else(failure)?,
+                        n.clone(),
+                    )
+                    .await?;
+            }
+            let outcome = step(&client, &repository, &a, &n, &c, config).await?;
+            if matches!(
+                outcome.state,
+                NativeOperationState::Failed | NativeOperationState::NotSent
+            ) {
+                repository.begin_joint_compensation(a.clone()).await?;
+                compensate(&client, &a, &repository, config).await?;
+                return Err(failure());
+            }
+            if outcome.state != NativeOperationState::Completed {
+                return Err(failure());
+            }
+            if seq == 3 {
+                let k = repository
+                    .get_joint_binding(a.binding.clone())
+                    .await?
+                    .and_then(|b| b.candidate)
+                    .ok_or_else(failure)?;
+                if k.source_capture
+                    .as_ref()
+                    .zip(k.backing_capture.as_ref())
+                    .is_none_or(|(s, b)| {
+                        s.session_format != b.session_format
+                            || s.session_artifact_digest != b.session_artifact_digest
+                    })
+                {
+                    repository.begin_joint_compensation(a.clone()).await?;
+                    compensate(&client, &a, &repository, config).await?;
+                    return Err(failure());
+                }
+            }
+        }
+        let source = &c.source_snapshot;
+        repository
+            .publish_joint_checkpoint(
+                a.clone(),
+                JointCheckpointRecord {
+                    checkpoint_id: pending
+                        .request
+                        .context
+                        .checkpoint_id
+                        .clone()
+                        .ok_or_else(failure)?,
+                    source_runtime_id: source.runtime_id.clone(),
+                    runtime_kind: source.runtime.runtime_kind.clone(),
+                    binding: a.binding.clone(),
+                    workspace: source.workspace.clone(),
+                    isolation: source.isolation.clone(),
+                    capabilities: source.capabilities.clone(),
+                    tenant_id: source.tenant_id.clone(),
+                    owner_ref: pending.request.context.owner_ref.clone(),
+                    created_by: Some(pending.request.context.principal.clone()),
+                    created_at_ms: now,
+                },
+            )
+            .await
+    };
+    let result = tokio::time::timeout(Duration::from_millis(timeout_ms), run)
+        .await
+        .map_err(|_| failure())?;
+    let _ = client.close().await;
+    result
+}
+
+async fn not_sent(
+    repo: &Arc<dyn SessionRepository>,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+) -> Result<(), SessionDomainError> {
+    repo.record_joint_native_result(
+        a.clone(),
+        n.step.clone(),
+        n.operation_id.clone(),
+        n.digest.clone(),
+        JointNativeOutcome {
+            query_attempts: 0,
+            observations: vec![],
+            state: NativeOperationState::NotSent,
+            resources: vec![],
+            payload: json!({"delivery":"not_sent"}),
+        },
+    )
+    .await
+}
+
+async fn step(
+    client: &sdk::ThinkThreadClient,
+    repo: &Arc<dyn SessionRepository>,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+    c: &JointCandidatePrepareV1,
+    config: &ManagementConfig,
+) -> Result<JointNativeOutcome, SessionDomainError> {
+    if sdk::operation_digest(client.context(), &n.method, &n.params).map_err(|_| failure())?
+        != n.digest
+    {
+        return Err(failure());
+    }
+    let operation = repo.get_joint_operation(a.clone()).await?;
+    let (_, old) = operation
+        .operation
+        .native
+        .iter()
+        .find(|(old, _)| old.step == n.step)
+        .ok_or_else(failure)?;
+    if let Some(old) = old {
+        if matches!(
+            old.state,
+            NativeOperationState::Completed
+                | NativeOperationState::Failed
+                | NativeOperationState::NotSent
+        ) {
+            return Ok(old.clone());
+        }
+    }
+    if repo
+        .claim_joint_native_send(a.clone(), n.step.clone())
+        .await?
+        .is_some()
+    {
+        let response = dispatch(client, n).await;
+        match response {
+            Ok((handle, result)) => {
+                handle_matches(n, &handle)?;
+                observe(repo, a, n, "response", "accepted", result, None, None, None).await?;
+            }
+            Err(error) => {
+                let rejected = match &error {
+                    sdk::ManagementError::Rejected(body) => Some(body),
+                    _ => None,
+                };
+                let state = if error.delivery() == Some(sdk::Delivery::NotSent)
+                    && rejected.is_none_or(|e| {
+                        ![
+                            "NeedsRecovery",
+                            "OperationInProgress",
+                            "ChildDerivationFailed",
+                            "FsDerivationFailed",
+                            "ChildDerivationCleanupRequired",
+                        ]
+                        .contains(&e.code.as_str())
+                            && e.details.is_none()
+                    }) {
+                    "not_sent"
+                } else {
+                    "unknown"
+                };
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "response",
+                    state,
+                    json!({"error":rejected}),
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                if state == "not_sent" {
+                    return current_outcome(repo, a, n).await;
+                }
+            }
+        }
+    }
+    let used = current_outcome(repo, a, n).await?.query_attempts;
+    if used >= c.policy.max_observations {
+        return Err(failure());
+    }
+    for _ in used..c.policy.max_observations.saturating_sub(1) {
+        let queried = query(client, n, c).await;
+        let (state, result, error) = match queried {
+            Ok(v) => v,
+            Err(_) => {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "query",
+                    "unknown",
+                    Value::Null,
+                    None,
+                    None,
+                    Some("unconfirmed_request".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
+        };
+        if ["accepted", "running", "needs_recovery"].contains(&state.as_str()) {
+            observe(
+                repo,
+                a,
+                n,
+                "query",
+                &state,
+                result,
+                None,
+                None,
+                Some("unconfirmed_request".into()),
+            )
+            .await?;
+            if state == "needs_recovery" {
+                return current_outcome(repo, a, n).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        if state == "failed" {
+            if n.method == "thinkthread.fork" {
+                return derivation_failure(client, repo, a, n, c, error).await;
+            }
+            observe(repo, a, n, "query", &state, result, None, None, None).await?;
+            return current_outcome(repo, a, n).await;
+        }
+        let j = n.journal.as_ref().ok_or_else(failure)?;
+        let mut capture = None;
+        let mut fresh = None;
+        if n.method == "checkpoint.create" {
+            let id = result["checkpointId"].as_str().ok_or_else(failure)?;
+            let record = client
+                .checkpoints()
+                .get(sdk::CheckpointTargetRequest {
+                    runtime_thinkthread_id: c.native_root_id.clone(),
+                    checkpoint_id: id.into(),
+                })
+                .await
+                .map_err(|_| failure())?;
+            let v = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: j.target.id.clone(),
+                })
+                .await
+                .map_err(|_| failure())?;
+            validate_view(&v, &j.target.id, &c.native_root_id, &config.fs_root, true)?;
+            if record.id != id
+                || record.created_by_request_id != j.domain_request_id
+                || record.source_thinkthread_id != j.target.id
+                || !record.source_present
+                || record.state != sdk::CheckpointState::Available
+                || record.source_content_revision != v.content_revision
+                || record.fs_snapshot_id.is_empty()
+                || record.session_artifact_digest.is_empty()
+                || record.session_format.id.is_empty()
+                || record.source_fs_kind
+                    != if v.fs_branch_id.is_some() {
+                        sdk::CheckpointFsKind::Private
+                    } else {
+                        sdk::CheckpointFsKind::Direct
+                    }
+            {
+                let mut rejected = result.clone();
+                rejected["verificationRejected"] = Value::Bool(true);
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "query",
+                    "succeeded",
+                    rejected,
+                    Some(value(&v)?),
+                    None,
+                    None,
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
+            capture = Some(JointCaptureEvidenceV1 {
+                request_id: j.domain_request_id.clone(),
+                checkpoint_id: id.into(),
+                source_id: j.target.id.clone(),
+                source_state: "Running".into(),
+                content_revision: v.content_revision.0.to_string(),
+                fs_kind: if v.fs_branch_id.is_some() {
+                    "private"
+                } else {
+                    "direct"
+                }
+                .into(),
+                fs: v.fs.to_string_lossy().into(),
+                branch_id: v.fs_branch_id.clone(),
+                snapshot_id: record.fs_snapshot_id.clone(),
+                session_format: value(&record.session_format)?,
+                session_artifact_digest: record.session_artifact_digest.clone(),
+                record: value(&record)?,
+            });
+            fresh = Some(value(&v)?);
+        } else if n.method == "thinkthread.fork" {
+            let id = result["thinkthreadId"].as_str().ok_or_else(failure)?;
+            let v = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: id.into(),
+                })
+                .await
+                .map_err(|_| failure())?;
+            validate_view(&v, id, &c.native_root_id, &config.fs_root, false)?;
+            if !v.state.eq_ignore_ascii_case("ready")
+                || v.parent_id.as_deref() != Some(&c.native_root_id)
+                || v.fs_branch_id.as_deref() != result["fsBranchId"].as_str()
+                || result["sourceThinkthreadId"] != c.source_native_id
+            {
+                return Err(failure());
+            }
+            fresh = Some(value(&v)?);
+        } else if n.method == "thinkthread.start" || n.method == "thinkthread.stop" {
+            let v = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: j.target.id.clone(),
+                })
+                .await
+                .map_err(|_| failure())?;
+            validate_view(
+                &v,
+                &j.target.id,
+                &c.native_root_id,
+                &config.fs_root,
+                n.method == "thinkthread.start",
+            )?;
+            if n.method == "thinkthread.stop"
+                && (!v.state.eq_ignore_ascii_case("stopped")
+                    || !result["targets"].as_array().is_some_and(|ts| {
+                        ts.iter().any(|t| {
+                            t["thinkthreadId"] == j.target.id
+                                && (t["status"] == "stopped" || t["status"] == "already_stopped")
+                        })
+                    }))
+            {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "query",
+                    "succeeded",
+                    result,
+                    Some(value(&v)?),
+                    None,
+                    Some("unconfirmed_request".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
+            fresh = Some(value(&v)?);
+        }
+        let result_out = result.clone();
+        observe(
+            repo,
+            a,
+            n,
+            "query",
+            "succeeded",
+            result,
+            fresh,
+            capture,
+            None,
+        )
+        .await?;
+        if j.logical_action == "source_capture" {
+            let ticket = repo
+                .prepare_joint_checkpoint_boundary(
+                    c.source_snapshot
+                        .execution_backing
+                        .joint()
+                        .cloned()
+                        .ok_or_else(failure)?,
+                    n.clone(),
+                )
+                .await?;
+            repo.confirm_joint_checkpoint_boundary(
+                ticket,
+                result_out["checkpointId"]
+                    .as_str()
+                    .ok_or_else(failure)?
+                    .into(),
+            )
+            .await?;
+        }
+        return current_outcome(repo, a, n).await;
+    }
+    observe(
+        repo,
+        a,
+        n,
+        "query",
+        "unknown",
+        Value::Null,
+        None,
+        None,
+        Some("observation_budget_exhausted".into()),
+    )
+    .await?;
+    current_outcome(repo, a, n).await
+}
+async fn current_outcome(
+    repo: &Arc<dyn SessionRepository>,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+) -> Result<JointNativeOutcome, SessionDomainError> {
+    repo.get_joint_operation(a.clone())
+        .await?
+        .operation
+        .native
+        .into_iter()
+        .find(|(old, _)| old.step == n.step)
+        .and_then(|(_, o)| o)
+        .ok_or_else(failure)
+}
+fn handle_matches(
+    n: &JointNativeIntent,
+    h: &sdk::OperationHandle,
+) -> Result<(), SessionDomainError> {
+    if h.scope != sdk::OperationScope::ThinkThread
+        || h.operation_id != n.operation_id
+        || h.operation_digest != n.digest
+    {
+        Err(failure())
+    } else {
+        Ok(())
+    }
+}
+async fn dispatch(
+    client: &sdk::ThinkThreadClient,
+    n: &JointNativeIntent,
+) -> Result<(sdk::OperationHandle, Value), sdk::ManagementError> {
+    let decode = |v: Value| {
+        serde_json::from_value(v).map_err(|_| {
+            sdk::ManagementError::Configuration("persisted candidate parameters invalid".into())
+        })
+    };
+    match n.method.as_str() {
+        "checkpoint.create" => client
+            .checkpoints()
+            .create_with_operation(
+                n.operation_id.clone(),
+                serde_json::from_value(n.params.clone())
+                    .map_err(|_| sdk::ManagementError::Configuration("invalid capture".into()))?,
+            )
+            .await
+            .map(|r| (r.operation, serde_json::to_value(r.request).unwrap())),
+        "checkpoint.remove" => client
+            .checkpoints()
+            .remove_with_operation(
+                n.operation_id.clone(),
+                serde_json::from_value(n.params.clone())
+                    .map_err(|_| sdk::ManagementError::Configuration("invalid removal".into()))?,
+            )
+            .await
+            .map(|r| (r.operation, serde_json::to_value(r.request).unwrap())),
+        "thinkthread.fork" => client
+            .thinkthreads()
+            .fork_with_operation(
+                n.operation_id.clone(),
+                serde_json::from_value(n.params.clone())
+                    .map_err(|_| sdk::ManagementError::Configuration("invalid fork".into()))?,
+            )
+            .await
+            .map(|r| {
+                let v = serde_json::to_value(&r).unwrap();
+                (r.operation, v)
+            }),
+        "thinkthread.start" => client
+            .thinkthreads()
+            .start_with_operation(n.operation_id.clone(), decode(n.params.clone())?)
+            .await
+            .map(|r| {
+                (
+                    r.operation,
+                    json!({"thinkthreadId":r.thinkthread_id,"changed":r.changed}),
+                )
+            }),
+        "thinkthread.stop" => client
+            .thinkthreads()
+            .stop_with_operation(
+                n.operation_id.clone(),
+                serde_json::from_value(n.params.clone())
+                    .map_err(|_| sdk::ManagementError::Configuration("invalid stop".into()))?,
+            )
+            .await
+            .map(|r| (r.operation, json!({"targets":r.targets}))),
+        "thinkthread.remove" => client
+            .thinkthreads()
+            .remove_with_operation(
+                n.operation_id.clone(),
+                serde_json::from_value(n.params.clone())
+                    .map_err(|_| sdk::ManagementError::Configuration("invalid removal".into()))?,
+            )
+            .await
+            .map(|r| (r.operation, json!({"targets":r.targets}))),
+        _ => Err(sdk::ManagementError::Configuration(
+            "unsupported candidate method".into(),
+        )),
+    }
+}
+async fn query(
+    client: &sdk::ThinkThreadClient,
+    n: &JointNativeIntent,
+    c: &JointCandidatePrepareV1,
+) -> Result<(String, Value, Option<Value>), SessionDomainError> {
+    if n.method.starts_with("checkpoint.") {
+        let request = client
+            .checkpoints()
+            .get_request(sdk::CheckpointRequestGetRequest {
+                runtime_thinkthread_id: c.native_root_id.clone(),
+                request_id: n
+                    .journal
+                    .as_ref()
+                    .ok_or_else(failure)?
+                    .domain_request_id
+                    .clone(),
+            })
+            .await
+            .map_err(|_| failure())?
+            .request;
+        if request.request_id != n.journal.as_ref().unwrap().domain_request_id
+            || request.kind
+                != if n.method == "checkpoint.create" {
+                    sdk::CheckpointRequestKind::Create
+                } else {
+                    sdk::CheckpointRequestKind::Remove
+                }
+        {
+            return Err(failure());
+        }
+        let state = value(&request.state)?
+            .as_str()
+            .ok_or_else(failure)?
+            .to_owned();
+        Ok((
+            state,
+            value(&request.result)?,
+            request.error.as_ref().map(value).transpose()?,
+        ))
+    } else {
+        let r = client
+            .get_operation(sdk::OperationGetRequest {
+                scope: sdk::OperationScope::ThinkThread,
+                operation_id: n.operation_id.clone(),
+            })
+            .await
+            .map_err(|_| failure())?;
+        handle_matches(n, &r.operation)?;
+        if r.method != n.method {
+            return Err(failure());
+        }
+        Ok((
+            value(&r.state)?.as_str().ok_or_else(failure)?.into(),
+            r.result.unwrap_or(Value::Null),
+            r.error.as_ref().map(value).transpose()?,
+        ))
+    }
+}
+async fn observe(
+    repo: &Arc<dyn SessionRepository>,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+    origin: &str,
+    state: &str,
+    result: Value,
+    fresh: Option<Value>,
+    capture: Option<JointCaptureEvidenceV1>,
+    blocker: Option<String>,
+) -> Result<(), SessionDomainError> {
+    let j = n.journal.as_ref().ok_or_else(failure)?;
+    let mut resources = vec![];
+    if n.effect == NativeEffect::Create {
+        if let Some(id) = result["checkpointId"]
+            .as_str()
+            .or_else(|| result["result"]["checkpointId"].as_str())
+        {
+            resources.push(JointNativeObject {
+                kind: "checkpoint".into(),
+                id: id.into(),
+            });
+        }
+        if let Some(id) = result["thinkthreadId"].as_str() {
+            resources.push(JointNativeObject {
+                kind: "child".into(),
+                id: id.into(),
+            });
+        }
+        if let Some(id) = result["fsBranchId"].as_str() {
+            resources.push(JointNativeObject {
+                kind: "branch".into(),
+                id: id.into(),
+            });
+        }
+    }
+    let identity = host_digest(
+        &json!({"origin":origin,"state":state,"result":result,"fresh":fresh,"capture":capture}),
+    );
+    let settled = state == "succeeded"
+        && blocker.is_none()
+        && (n.effect == NativeEffect::Remove || fresh.is_some())
+        && (n.method != "checkpoint.create" || capture.is_some());
+    let rejected = result.get("verificationRejected").and_then(Value::as_bool) == Some(true);
+    let observation = JointStepObservationV1 {
+        observation_id: identity,
+        origin: origin.into(),
+        domain_request_id: j.domain_request_id.clone(),
+        domain_state: state.into(),
+        result: result.clone(),
+        partial: resources.clone(),
+        fresh_view: fresh,
+        capture,
+        blocker,
+    };
+    repo.record_joint_native_result(
+        a.clone(),
+        n.step.clone(),
+        n.operation_id.clone(),
+        n.digest.clone(),
+        JointNativeOutcome {
+            query_attempts: 0,
+            observations: vec![observation],
+            state: match state {
+                "succeeded" => {
+                    if rejected {
+                        NativeOperationState::Failed
+                    } else if settled {
+                        NativeOperationState::Completed
+                    } else {
+                        NativeOperationState::Accepted
+                    }
+                }
+                "failed" => NativeOperationState::Failed,
+                "not_sent" => NativeOperationState::NotSent,
+                "accepted" | "running" => NativeOperationState::Accepted,
+                "needs_recovery" => NativeOperationState::NeedsRecovery,
+                _ => NativeOperationState::Unknown,
+            },
+            resources,
+            payload: json!({"result":result}),
+        },
+    )
+    .await
+}
+async fn compensate(
+    client: &sdk::ThinkThreadClient,
+    a: &JointAdmission,
+    repo: &Arc<dyn SessionRepository>,
+    config: &ManagementConfig,
+) -> Result<(), SessionDomainError> {
+    let pending = repo.get_joint_operation(a.clone()).await?.operation;
+    let c = pending.request.candidate.as_ref().ok_or_else(failure)?;
+    let binding = repo
+        .get_joint_binding(a.binding.clone())
+        .await?
+        .ok_or_else(failure)?;
+    let mut objects = binding.objects;
+    objects.sort_by_key(|o| if o.kind == "checkpoint" { 0 } else { 1 });
+    for object in objects
+        .into_iter()
+        .filter(|o| o.kind == "checkpoint" || o.kind == "child")
+    {
+        if object.kind == "child" {
+            let v = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: object.id.clone(),
+                })
+                .await
+                .map_err(|_| failure())?;
+            if !v.state.eq_ignore_ascii_case("stopped") {
+                let all = repo.get_joint_operation(a.clone()).await?.operation;
+                let n = if let Some((n, _)) = all.native.iter().find(|(n, _)| {
+                    n.compensation
+                        && n.method == "thinkthread.stop"
+                        && n.journal.as_ref().is_some_and(|j| j.target == object)
+                }) {
+                    n.clone()
+                } else {
+                    let seq = all.native.len() as u32;
+                    let n = native(
+                        client,
+                        seq,
+                        "compensate_stop",
+                        "thinkthread.stop",
+                        value(&sdk::ThinkThreadStopRequest {
+                            thinkthread_ids: vec![object.id.clone()],
+                            force: false,
+                        })?,
+                        object.clone(),
+                        true,
+                    )?;
+                    repo.append_joint_native_step(a.clone(), n.clone()).await?;
+                    n
+                };
+                if step(client, repo, a, &n, c, config).await?.state
+                    != NativeOperationState::Completed
+                {
+                    return Err(failure());
+                }
+            }
+        }
+        let all = repo.get_joint_operation(a.clone()).await?.operation;
+        let method = if object.kind == "checkpoint" {
+            "checkpoint.remove"
+        } else {
+            "thinkthread.remove"
+        };
+        let n = if let Some((n, _)) = all.native.iter().find(|(n, _)| {
+            n.compensation
+                && n.method == method
+                && n.journal.as_ref().is_some_and(|j| j.target == object)
+        }) {
+            n.clone()
+        } else {
+            let params = if object.kind == "checkpoint" {
+                value(&sdk::CheckpointTargetRequest {
+                    runtime_thinkthread_id: c.native_root_id.clone(),
+                    checkpoint_id: object.id.clone(),
+                })?
+            } else {
+                value(&sdk::ThinkThreadRemoveRequest {
+                    thinkthread_ids: vec![object.id.clone()],
+                    force: true,
+                })?
+            };
+            let n = native(
+                client,
+                all.native.len() as u32,
+                "compensate_remove",
+                method,
+                params,
+                object,
+                true,
+            )?;
+            repo.append_joint_native_step(a.clone(), n.clone()).await?;
+            n
+        };
+        // Removal completion is established by the original typed per-object receipt.
+        if repo
+            .claim_joint_native_send(a.clone(), n.step.clone())
+            .await?
+            .is_some()
+        {
+            let (h, r) = dispatch(client, &n).await.map_err(|_| failure())?;
+            handle_matches(&n, &h)?;
+            observe(repo, a, &n, "response", "accepted", r, None, None, None).await?;
+        }
+        let (state, result, _) = query(client, &n, c).await?;
+        observe(repo, a, &n, "query", &state, result, None, None, None).await?;
+        if state != "succeeded" {
+            return Err(failure());
+        }
+    }
+    repo.finish_joint_compensation(a.clone()).await
+}
+
+async fn derivation_failure(
+    client: &sdk::ThinkThreadClient,
+    repo: &Arc<dyn SessionRepository>,
+    a: &JointAdmission,
+    n: &JointNativeIntent,
+    c: &JointCandidatePrepareV1,
+    error: Option<Value>,
+) -> Result<JointNativeOutcome, SessionDomainError> {
+    let error = error.unwrap_or(Value::Null);
+    let code = error["code"].as_str().unwrap_or("");
+    let attempted = error["details"]["thinkthreadId"].as_str();
+    if let Some(id) = attempted {
+        let view = client
+            .thinkthreads()
+            .get(sdk::ThinkThreadTargetRequest {
+                thinkthread_id: id.into(),
+            })
+            .await;
+        if ["ChildDerivationFailed", "FsDerivationFailed"].contains(&code)
+            && matches!(&view,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
+        {
+            observe(
+                repo,
+                a,
+                n,
+                "query",
+                "failed",
+                json!({"derivationCleaned":true,"error":error,"freshError":"ThinkThreadNotFound"}),
+                None,
+                None,
+                None,
+            )
+            .await?;
+            return current_outcome(repo, a, n).await;
+        }
+        if code == "ChildDerivationCleanupRequired" {
+            if let Ok(v) = view {
+                if v.thinkthread_id == id
+                    && v.root_id == c.native_root_id
+                    && v.parent_id.as_deref() == Some(&c.native_root_id)
+                    && v.state.eq_ignore_ascii_case("stopped")
+                    && v.fs_branch_id.is_some()
+                {
+                    observe(repo,a,n,"query","failed",json!({"thinkthreadId":id,"sourceThinkthreadId":c.source_native_id,"parentThinkthreadId":c.native_root_id,"fsBranchId":v.fs_branch_id,"error":error}),Some(value(&v)?),None,None).await?;
+                    return current_outcome(repo, a, n).await;
+                }
+            }
+        }
+    }
+    observe(
+        repo,
+        a,
+        n,
+        "query",
+        "failed",
+        json!({"error":error}),
+        None,
+        None,
+        Some("unlocated_derivation".into()),
+    )
+    .await?;
+    current_outcome(repo, a, n).await
+}

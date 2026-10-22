@@ -185,3 +185,5 @@ mod profile_tests;
 #[cfg(all(test, unix))]
 #[path = "tests/root_owner.rs"]
 mod root_owner_tests;
+
+mod candidate_save;
