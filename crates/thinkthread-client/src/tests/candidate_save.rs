@@ -1450,6 +1450,29 @@ async fn candidate_derivation_and_primary_failures_have_precise_compensation_or_
                 "{method}/{code}"
             );
         }
+        let trace: Vec<Value> = std::fs::read_to_string(f.root.path().join("A/trace"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let steps:Vec<(String,String,u32)>=db.prepare("SELECT n.intent_json,n.operation_id,json_extract(n.outcome_json,'$.query_attempts') FROM joint_native_steps n JOIN joint_candidates_v1 k ON k.save_intent_id=n.intent_id").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+        assert!(!steps.is_empty());
+        for (intent, uuid, recorded) in steps {
+            let intent: Value = serde_json::from_str(&intent).unwrap();
+            let request_id = intent["journal"]["domain_request_id"].as_str().unwrap();
+            let actual = trace
+                .iter()
+                .filter(|call| {
+                    (call["method"] == "operation.get" && call["params"]["operationId"] == uuid)
+                        || (call["method"] == "checkpoint.request.get"
+                            && call["params"]["requestId"] == request_id)
+                })
+                .count();
+            assert_eq!(
+                recorded as usize, actual,
+                "{method}/{code} {uuid}: only domain queries consume the query budget"
+            );
+        }
         let calls = mutations(&f);
         assert!(calls.iter().all(|c| c["method"] != "thinkthread.stop"
             || c["params"]["thinkthreadIds"] != json!(["native-A"])));

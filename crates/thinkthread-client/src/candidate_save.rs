@@ -1352,7 +1352,7 @@ async fn derivation_failure(
                 repo,
                 a,
                 n,
-                "query",
+                "verification",
                 "failed",
                 json!({"derivationCleaned":true,"error":error,"freshError":"ThinkThreadNotFound"}),
                 None,
@@ -1370,7 +1370,7 @@ async fn derivation_failure(
                     && v.state.eq_ignore_ascii_case("stopped")
                     && v.fs_branch_id.is_some()
                 {
-                    observe(repo,a,n,"query","failed",json!({"thinkthreadId":id,"sourceThinkthreadId":c.source_native_id,"parentThinkthreadId":c.native_root_id,"fsBranchId":v.fs_branch_id,"error":error}),Some(value(&v)?),None,None).await?;
+                    observe(repo,a,n,"verification","failed",json!({"thinkthreadId":id,"sourceThinkthreadId":c.source_native_id,"parentThinkthreadId":c.native_root_id,"fsBranchId":v.fs_branch_id,"error":error}),Some(value(&v)?),None,None).await?;
                     return current_outcome(repo, a, n).await;
                 }
             }
@@ -1380,7 +1380,7 @@ async fn derivation_failure(
         repo,
         a,
         n,
-        "query",
+        "verification",
         "failed",
         json!({"error":error}),
         None,
