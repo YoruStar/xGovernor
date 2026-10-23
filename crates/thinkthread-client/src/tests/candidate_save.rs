@@ -740,7 +740,7 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         emit("loaded-host-write", json!({"bytes":count}));
         return;
     }
-    if mode == "loaded-message" {
+    if ["loaded-message", "loaded-admit", "loaded-cancel"].contains(&mode.as_str()) {
         let id = input["load_runtime"].as_str().unwrap();
         let record = router.repository().get(id).await.unwrap().unwrap();
         let context = JointOperationContext {
@@ -758,6 +758,48 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
             checkpoint_id: None,
         };
         let request=serde_json::from_value(json!({"runtime_id":id,"text":input["followup_message"].as_str().unwrap(),"client_request_id":format!("followup-{id}")})).unwrap();
+        if mode == "loaded-cancel" {
+            let mut cancel_context = context;
+            cancel_context.intent_id = format!("native-cancel-{id}");
+            cancel_context.operation = "cancel".into();
+            router
+                .cancel_turn(
+                    cancel_context,
+                    record,
+                    Some(format!("followup-{id}")),
+                    router.repository(),
+                )
+                .await
+                .unwrap();
+            return;
+        }
+        if mode == "loaded-admit" {
+            let owner = RootSessionOwner::new(
+                config.clone(),
+                serde_json::from_value(input["create"].clone()).unwrap(),
+                p.revision.clone(),
+                0,
+                0,
+                120000,
+            )
+            .unwrap();
+            let turn = Box::pin(owner.admit_message(
+                context,
+                record,
+                request,
+                format!("followup-{id}"),
+                router.repository(),
+            ))
+            .await
+            .unwrap();
+            let client = config.connect().await.unwrap();
+            crate::durable_operation::DurableManagementOperation::new(&client, router.repository())
+                .execute(turn.admission, "message")
+                .await
+                .unwrap();
+            client.close().await.unwrap();
+            return;
+        }
         let submitted = router
             .submit_turn(
                 context,

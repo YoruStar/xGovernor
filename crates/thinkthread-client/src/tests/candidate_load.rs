@@ -53,6 +53,7 @@ async fn load_preconditions_preserve_candidate_or_mark_exact_unavailable() {
         "backing_running",
         "backing_recovery",
         "restore_failed",
+        "restore_rejected",
     ] {
         let (f, router, application, cp, k) = setup_async().await;
         let path = &f.configurations["A"].base_environment["XG_TEST_STATE"];
@@ -72,6 +73,7 @@ async fn load_preconditions_preserve_candidate_or_mark_exact_unavailable() {
             "backing_running" => state["objects"][b]["state"] = json!("Running"),
             "backing_recovery" => state["objects"][b]["needsRecovery"] = json!(true),
             "restore_failed" => control(&f, json!({"fail_method":"thinkthread.restore"})),
+            "restore_rejected" => control(&f, json!({"reject_method":"thinkthread.restore"})),
             _ => unreachable!(),
         }
         std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
@@ -99,10 +101,52 @@ async fn load_preconditions_preserve_candidate_or_mark_exact_unavailable() {
         assert!(after.owner_intent_id.is_none(), "{fault}");
         assert_eq!(
             mutations(&f).len() - before,
-            usize::from(fault == "restore_failed"),
+            usize::from(fault.starts_with("restore_")),
             "{fault}"
         );
         assert!(router.repository().get("blocked").await.unwrap().is_none());
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let raw:String=db.query_row("SELECT outcome_json FROM joint_native_steps WHERE intent_id='load:blocked' AND json_extract(intent_json,'$.journal.logical_action')='restore'",[],|r|r.get(0)).unwrap();
+        let observed: JointNativeOutcome = serde_json::from_str(&raw).unwrap();
+        if fault.starts_with("restore_") {
+            assert!(
+                observed
+                    .observations
+                    .iter()
+                    .any(|o| o
+                        .result
+                        .to_string()
+                        .contains(if fault == "restore_rejected" {
+                            "RestoreRejected"
+                        } else {
+                            "ExecutionFailed"
+                        })),
+                "{fault}: {raw}"
+            );
+        } else {
+            let evidence = &observed.observations[0].result;
+            assert_eq!(
+                evidence["root"]["thinkthreadId"], k.lifecycle_parent_id,
+                "{raw}"
+            );
+            if fault != "root_stopped" {
+                assert!(
+                    evidence["backing"].is_object() && evidence["checkpoint"].is_object(),
+                    "{raw}"
+                );
+            }
+        }
+        if fault != "root_stopped" {
+            let count = mutations(&f).len();
+            assert!(application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "blocked-again")
+                )
+                .await
+                .is_err());
+            assert_eq!(count, mutations(&f).len(), "{fault}");
+        }
     }
 }
 #[tokio::test]
@@ -1412,4 +1456,440 @@ fn load_compensation_process_windows_preserve_borrowed_pair_and_exact_cleanup_re
             eprintln!("load cleanup action={action} phase={phase} stage=compensated borrowed_pair=preserved duplicate_mutations=0");
         }
     }
+}
+
+#[test]
+fn load_publication_process_death_rolls_back_session_and_host_as_one_transaction() {
+    for table in ["joint_host_targets", "joint_host_workspace"] {
+        let root = tempfile::tempdir().unwrap();
+        process_load_input(root.path());
+        let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        db.execute_batch(&format!("CREATE TRIGGER pause_load_commit BEFORE INSERT ON {table} BEGIN SELECT sum(x) FROM (WITH RECURSIVE wait(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM wait WHERE x<100000000) SELECT x FROM wait); END;")).unwrap();
+        let mut child = start_process(root.path(), "load", false);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let mut in_publication = false;
+        let probe = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        probe.busy_timeout(Duration::from_millis(5)).unwrap();
+        while std::time::Instant::now() < until {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{table}: {}",
+                std::fs::read_to_string(root.path().join("load.log")).unwrap()
+            );
+            let done:u32=db.query_row("SELECT count(*) FROM joint_native_steps WHERE intent_id='load:loaded' AND json_extract(outcome_json,'$.state')='completed'",[],|r|r.get(0)).unwrap();
+            if done == 6 {
+                match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+                    Err(rusqlite::Error::SqliteFailure(error, _))
+                        if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+                    {
+                        in_publication = true;
+                        break;
+                    }
+                    Ok(()) => {}
+                    other => panic!("publication writer observation: {other:?}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(in_publication, "{table}");
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_sessions WHERE runtime_id='loaded'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_host_targets WHERE runtime_id='loaded'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert!(std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status()
+            .unwrap()
+            .success());
+        child.wait().unwrap();
+        db.execute_batch("DROP TRIGGER pause_load_commit").unwrap();
+        let before = std::fs::read_to_string(root.path().join("A/trace"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["method"] != "operation.get" && v["params"]["operationId"].is_string())
+            .count();
+        wait_process(
+            root.path(),
+            start_process(root.path(), "load", false),
+            "load",
+        );
+        let after = std::fs::read_to_string(root.path().join("A/trace"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["method"] != "operation.get" && v["params"]["operationId"].is_string())
+            .count();
+        assert_eq!(before, after, "{table}");
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_sessions s JOIN joint_host_targets h ON h.runtime_id=s.runtime_id JOIN joint_host_workspace w ON w.binding_id=s.binding_id WHERE s.runtime_id='loaded'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+        eprintln!("load publication writer killed before={table} session_and_host_visible=0 restart=atomic original_mutations=unchanged");
+    }
+}
+
+#[tokio::test]
+async fn load_nonempty_wrong_main_effects_never_publish_and_preserve_ownership() {
+    for (action, field, value) in [
+        ("restore", "checkpointId", json!("foreign-checkpoint")),
+        ("restore", "thinkthreadId", json!("foreign-child")),
+        ("restore", "contentRevision", json!("1")),
+        ("backing_start", "thinkthreadId", json!("foreign-child")),
+        ("live_fork", "sourceThinkthreadId", json!("foreign-source")),
+        ("live_fork", "parentThinkthreadId", json!("foreign-root")),
+        ("live_fork", "fsBranchId", json!("foreign-branch")),
+        (
+            "backing_stop",
+            "targets",
+            json!([{"thinkthreadId":"foreign-child","status":"stopped","accepted":true,"changed":true}]),
+        ),
+        ("live_start", "thinkthreadId", json!("foreign-child")),
+        ("live_capture", "checkpointId", json!("foreign-checkpoint")),
+    ] {
+        let (f, router, application, cp, k) = setup_async().await;
+        control(
+            &f,
+            json!({"fault_action":action,"fault_result_field":field,"fault_result_value":value}),
+        );
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "wrong-effect")
+                )
+                .await
+                .is_err(),
+            "{action}/{field}"
+        );
+        let state = candidate(&router, &k).await;
+        if action == "live_fork" {
+            assert_eq!(state.state, "available", "{action}/{field}");
+            assert!(state.owner_intent_id.is_none(), "{action}/{field}");
+            let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT stage FROM joint_operations WHERE id='load:wrong-effect'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "compensated"
+            );
+            assert_eq!(db.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE intent_id='load:wrong-effect' AND state!='released'",[],|r|r.get::<_,u32>(0)).unwrap(),0);
+        } else {
+            assert!(
+                state.owner_intent_id.is_some() && state.blocker.is_some(),
+                "{action}/{field}"
+            );
+        }
+        let count = mutations(&f).len();
+        for pending in router
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap()
+        {
+            let _ = router.reconcile(pending, router.repository()).await;
+        }
+        assert_eq!(count, mutations(&f).len(), "{action}/{field}");
+        assert!(router
+            .repository()
+            .get("wrong-effect")
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn load_derivation_failures_preserve_attempted_ownership_and_borrowed_pair() {
+    for (code, published, blocked) in [
+        ("ChildDerivationFailed", false, false),
+        ("FsDerivationFailed", false, false),
+        ("ChildDerivationCleanupRequired", true, false),
+        ("ChildDerivationCleanupRequired", false, true),
+    ] {
+        let (f, router, application, cp, k) = setup_async().await;
+        control(
+            &f,
+            json!({"fail_method":"thinkthread.fork","fail_action":"live_fork","failure_code":code,"published_partial":published}),
+        );
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "partial-load")
+                )
+                .await
+                .is_err(),
+            "{code}/{published}"
+        );
+        let state = candidate(&router, &k).await;
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let (stage,owned):(String,u32)=db.query_row("SELECT stage,(SELECT count(*) FROM joint_candidate_allocations_v1 WHERE intent_id='load:partial-load' AND state!='released') FROM joint_operations WHERE id='load:partial-load'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        if blocked {
+            assert!(state.owner_intent_id.is_some() && state.blocker.is_some());
+            assert_ne!(stage, "compensated");
+            assert!(owned > 0);
+        } else {
+            assert_eq!(stage, "compensated", "{code}/{published}");
+            assert!(state.owner_intent_id.is_none());
+            assert_eq!(owned, 0);
+            assert_eq!(state.state, "available");
+        }
+        let native: Value = serde_json::from_slice(
+            &std::fs::read(&f.configurations["A"].base_environment["XG_TEST_STATE"]).unwrap(),
+        )
+        .unwrap();
+        assert!(native["objects"]
+            .get(k.backing_id.as_deref().unwrap())
+            .is_some());
+        assert!(native["checkpoints"]
+            .get(k.paired_checkpoint_id.as_deref().unwrap())
+            .is_some());
+        if !blocked {
+            assert_eq!(native["objects"].as_object().unwrap().len(), 2);
+        }
+        for call in mutations(&f)
+            .into_iter()
+            .filter(|v| v["method"] == "thinkthread.remove")
+        {
+            assert!(!call["params"]["thinkthreadIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == k.backing_id.as_deref().unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn load_fences_survive_expiry_and_refuse_independent_backing_writers() {
+    let (f, router, application, cp, k) = setup_async().await;
+    control(
+        &f,
+        json!({"operation_state_method":"thinkthread.fork","operation_state":"running"}),
+    );
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "held-load")
+        )
+        .await
+        .is_err());
+    let held = candidate(&router, &k).await;
+    assert!(held.owner_intent_id.is_some());
+    let repo = router.repository();
+    let mut fake = repo.get("source").await.unwrap().unwrap();
+    fake.execution_backing = SessionExecutionBacking::JointV1 {
+        binding: k.binding.clone(),
+    };
+    let count = mutations(&f).len();
+    assert!(router
+        .submit_turn(
+            f.ctx("A", "turn", "source"),
+            fake.clone(),
+            serde_json::from_value(json!({"runtime_id":"source","text":"forbidden backing write"}))
+                .unwrap(),
+            "backing-turn".into(),
+            repo.clone()
+        )
+        .await
+        .is_err());
+    for request in [
+        JointHostRequest::Write {
+            path: "x".into(),
+            content: b"bad".to_vec(),
+            mode: operation_protocol::capability::filesystem::WriteMode::Overwrite,
+            create_parents: false,
+        },
+        JointHostRequest::Exec {
+            request: operation_protocol::capability::exec::ExecRequest {
+                command: "true".into(),
+                ..Default::default()
+            },
+            required_output_bytes: None,
+        },
+    ] {
+        assert!(router
+            .prepare_host_operation(
+                f.ctx("A", "write", "source"),
+                fake.clone(),
+                request,
+                repo.clone()
+            )
+            .await
+            .is_err());
+    }
+    f.clock.0.store(10000, Ordering::SeqCst);
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "expired-load")
+        )
+        .await
+        .is_err());
+    assert_eq!(mutations(&f).len(), count);
+    assert_eq!(
+        candidate(&router, &k).await.owner_intent_id,
+        held.owner_intent_id
+    );
+    control(&f, json!({}));
+    for pending in repo.pending_joint_operations().await.unwrap() {
+        let _ = router.reconcile(pending, repo.clone()).await;
+    }
+    assert!(repo.get("held-load").await.unwrap().is_none());
+    let blocked = candidate(&router, &k).await;
+    assert_eq!(blocked.owner_intent_id, held.owner_intent_id);
+    assert!(blocked.blocker.is_some());
+    assert_eq!(count, mutations(&f).len());
+}
+
+#[tokio::test]
+async fn load_records_sent_restore_over_capacity_and_waits_before_next_primary() {
+    let (f, router, application, cp, k) = setup_async().await;
+    control(&f, json!({"domain_state":"needs_recovery"}));
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "capacity-load")
+        )
+        .await
+        .is_err());
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    for i in 0..10 {
+        db.execute("INSERT INTO joint_candidate_allocations_v1(intent_id,allocation_key,binding_id,generation,kind,runtime_scope,state) SELECT intent_id,?1,binding_id,generation,kind,runtime_scope,'reserved' FROM joint_candidate_allocations_v1 WHERE intent_id='load:capacity-load' AND allocation_key='proof'",[format!("external-{i}")]).unwrap();
+    }
+    let count = mutations(&f).len();
+    control(&f, json!({}));
+    for pending in router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap()
+    {
+        let _ = router.reconcile(pending, router.repository()).await;
+    }
+    assert_eq!(count, mutations(&f).len());
+    let restored:String=db.query_row("SELECT json_extract(outcome_json,'$.state') FROM joint_native_steps WHERE intent_id='load:capacity-load' AND json_extract(intent_json,'$.journal.logical_action')='restore'",[],|r|r.get(0)).unwrap();
+    assert_eq!(restored, "completed");
+    assert!(candidate(&router, &k).await.owner_intent_id.is_some());
+    db.execute("DELETE FROM joint_candidate_allocations_v1 WHERE intent_id='load:capacity-load' AND allocation_key LIKE 'external-%'",[]).unwrap();
+    for pending in router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap()
+    {
+        router
+            .reconcile(pending, router.repository())
+            .await
+            .unwrap();
+    }
+    assert!(router
+        .repository()
+        .get("capacity-load")
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn loaded_child_cancel_response_loss_reopens_original_control_and_recipient() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = process_load_input(root.path());
+    input["load_runtime"] = json!("loaded");
+    input["followup_message"] = json!("a cancellable loaded turn");
+    std::fs::write(
+        root.path().join("input.json"),
+        serde_json::to_vec(&input).unwrap(),
+    )
+    .unwrap();
+    wait_process(
+        root.path(),
+        start_process(root.path(), "load", false),
+        "load",
+    );
+    std::fs::write(
+        root.path().join("A/state.json.control"),
+        serde_json::to_vec(&json!({"message_running":true})).unwrap(),
+    )
+    .unwrap();
+    wait_process(
+        root.path(),
+        start_process(root.path(), "loaded-admit", false),
+        "loaded-admit",
+    );
+    std::fs::write(
+        root.path().join("A/state.json.control"),
+        serde_json::to_vec(&json!({"gate_method":"message.cancel"})).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.path().join("A/state.json.gate"), b"").unwrap();
+    let mut child = start_process(root.path(), "loaded-cancel", false);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !root.path().join("A/state.json.gate.reached").exists()
+        && std::time::Instant::now() < until
+    {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{}",
+            std::fs::read_to_string(root.path().join("loaded-cancel.log")).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(root.path().join("A/state.json.gate.reached").exists());
+    assert!(std::process::Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap()
+        .success());
+    child.wait().unwrap();
+    std::fs::remove_file(root.path().join("A/state.json.gate")).unwrap();
+    std::fs::write(root.path().join("A/state.json.control"), b"{}").unwrap();
+    wait_process(
+        root.path(),
+        start_process(root.path(), "resume", false),
+        "resume",
+    );
+    let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+    let target:String=db.query_row("SELECT json_extract(target_json,'$.native_child_id') FROM joint_host_targets WHERE runtime_id='loaded'",[],|r|r.get(0)).unwrap();
+    let calls: Vec<Value> = std::fs::read_to_string(root.path().join("A/trace"))
+        .unwrap()
+        .lines()
+        .map(|v| serde_json::from_str(v).unwrap())
+        .filter(|v: &Value| v["method"] == "message.cancel")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["params"]["recipientThinkthreadId"], target);
+    let result: String = db
+        .query_row(
+            "SELECT terminal_json FROM joint_turns WHERE intent_id='native-turn-loaded'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["cancelled"], true);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM joint_fences WHERE holder IS NOT NULL",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0
+    );
 }

@@ -73,7 +73,9 @@ while True:
         result=None; error=None; operation=p.get("operationId")
         handle=dict(scope="thinkthread",operationId=operation,operationDigest=p.get("operationDigest"))
         fail = control.get("fail_method")==method and (not control.get("fail_action") or control["fail_action"]==action) and (not control.get("fail_backing_only") or p.get("thinkthreadId")!=root_id)
-        if fail:
+        if control.get("reject_method")==method:
+            error=dict(code="RestoreRejected",message="injected explicit rejection",retryable=False,delivery="not_sent")
+        elif fail:
             code=control.get("failure_code","ExecutionFailed")
             attempted="attempted-"+operation
             details=dict(thinkthreadId=attempted,fsSnapshotId="attempted-snapshot-"+operation)
@@ -199,6 +201,9 @@ while True:
             if control.get("fault_action")==action and "fault_result" in control:
                 if method in ("checkpoint.create","thinkthread.restore"):state["requests"]["req-"+operation]["result"]=control["fault_result"]
                 else:state["operations"][operation]["result"]=control["fault_result"]
+        if operation and control.get("fault_action")==action and control.get("fault_result_field"):
+            stored=state["requests"]["req-"+operation] if method in ("checkpoint.create","thinkthread.restore") else state["operations"][operation]
+            stored["result"][control["fault_result_field"]]=control["fault_result_value"]
         with open(state_path,"w") as out: json.dump(state,out)
         target=p.get("thinkthreadId",p.get("sourceThinkthreadId",(p.get("thinkthreadIds") or [""])[0]))
         if control.get("gate_method")==method and (not control.get("gate_action") or control["gate_action"]==action) and (not control.get("gate_target") or (control["gate_target"]=="root")== (target==root_id)) and (not control.get("gate_checkpoint_role") or control["gate_checkpoint_role"]==checkpoint_role):

@@ -479,7 +479,7 @@ pub(crate) async fn retain_unconfirmed(
     }
     if current.operation.request.candidate_load.is_some()
         && current.operation.native.last().is_some_and(|(_, outcome)| {
-            outcome.as_ref().is_some_and(|o| {
+            outcome.as_ref().is_none_or(|o| {
                 matches!(
                     o.state,
                     NativeOperationState::Completed

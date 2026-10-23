@@ -152,7 +152,18 @@ async fn preflight(
         false,
     )?;
     if !root.state.eq_ignore_ascii_case("running") {
-        not_sent(repo, a, n).await?;
+        observe(
+            repo,
+            a,
+            n,
+            "preflight",
+            "not_sent",
+            json!({"root":value(&root)?,"candidateUnavailable":false}),
+            None,
+            None,
+            None,
+        )
+        .await?;
         repo.begin_joint_compensation(a.clone()).await?;
         repo.finish_joint_compensation(a.clone()).await?;
         return Ok(false);
@@ -194,7 +205,9 @@ async fn preflight(
             n,
             "preflight",
             "not_sent",
-            json!({"candidateUnavailable":true}),
+            json!({"candidateUnavailable":true,"root":value(&root)?,
+                "backing":match &current { Ok(view)=>json!({"view":value(view)?}), Err(sdk::ManagementError::Rejected(error))=>json!({"error":value(error)?}), _=>return Err(failure()) },
+                "checkpoint":match &checkpoint { Ok(view)=>json!({"view":value(view)?}), Err(sdk::ManagementError::Rejected(error))=>json!({"error":value(error)?}), _=>return Err(failure()) }}),
             None,
             None,
             Some("candidate_unavailable".into()),
