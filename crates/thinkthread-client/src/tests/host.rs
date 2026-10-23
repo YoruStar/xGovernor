@@ -2582,6 +2582,18 @@ async fn accepted_mutation_rejections_query_only_original_identity_and_require_p
                 let hold:u32=f.conn().query_row("SELECT count(*) FROM joint_refs WHERE kind='host_hold' AND public_id='accepted'",[],|r|r.get(0)).unwrap();
                 assert_eq!(hold, u32::from(!settled));
                 if settled {
+                    let post = h
+                        .recovery_evidence
+                        .iter()
+                        .find(|e| e["kind"] == "failed_write_postcondition")
+                        .unwrap();
+                    assert_eq!(post["confirmed"], true);
+                    assert_eq!(
+                        post["observation"]["thinkthread_id"],
+                        f.target.native_child_id
+                    );
+                    assert_eq!(post["observation"]["length"], 1);
+                    assert_eq!(post["observation"]["sha256"], host_bytes_digest(&[2]));
                     assert_eq!(h.cleanup_state, "done");
                     assert!(h.blocker_id.is_none());
                     let before = f.snapshot();

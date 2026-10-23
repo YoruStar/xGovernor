@@ -1616,23 +1616,29 @@ mod capacity_tests {
                     policy_ref: "budget/v1".into(),
                     resources: resources.clone(),
                 };
-                assert!(DeploymentBudgetConfiguration::parse(
-                    &serde_json::to_string(&configuration).unwrap()
-                )
-                .is_err());
-                assert!(SqliteSessionRepository::open(&f.database)
-                    .unwrap()
-                    .with_joint_budget_policy(resources)
-                    .is_err());
+                assert!(matches!(
+                    DeploymentBudgetConfiguration::parse(
+                        &serde_json::to_string(&configuration).unwrap()
+                    ),
+                    Err(SessionDomainError::Unavailable { .. })
+                ));
+                assert!(matches!(
+                    SqliteSessionRepository::open(&f.database)
+                        .unwrap()
+                        .with_joint_budget_policy(resources),
+                    Err(SessionDomainError::InvalidRequest { .. })
+                ));
                 let absent = f.root.path().join("absent");
-                assert!(DeploymentGuard::acquire_with_configuration(
-                    &absent.join("db"),
-                    "deployment",
-                    &absent.join("locks"),
-                    &[absent.join("resources")],
-                    &configuration
-                )
-                .is_err());
+                assert!(matches!(
+                    DeploymentGuard::acquire_with_configuration(
+                        &absent.join("db"),
+                        "deployment",
+                        &absent.join("locks"),
+                        &[absent.join("resources")],
+                        &configuration
+                    ),
+                    Err(SessionDomainError::Unavailable { .. })
+                ));
                 assert!(!absent.exists());
                 assert_eq!(business_snapshot(&f.database), before);
             }

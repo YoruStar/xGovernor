@@ -135,22 +135,17 @@ the SDK digest and exact target without sending a replacement mutation.
 Rejected mutations initially settle only with `delivery=not_sent`; `NeedsRecovery`
 and `OperationInProgress` retain the blocker even with that delivery value.
 Other accepted rejections query the original operation UUID and verify its handle,
-digest and target. A terminal failed write also requires a public read confirming
-that the requested bytes were not published. Read rejections are recognized only
-for `backend_release_ref=alpha13/0.1.0-27` (Management SDK `6bef28e`), with
-`FileOperationFailed`, `delivery=not_sent`, no `details`, and one of these exact
-messages observed for target-level failures in that fixed release:
+digest and target. A terminal failed write also requires a successful public read
+of the exact Child. The decoded byte length must fit the admitted read limit, and
+the observed length or SHA-256 must differ from the original write request to
+confirm that the requested bytes were not published. The target identity, length
+and SHA-256 remain in recovery evidence. Observing the requested bytes does not
+prove that the write had no effect.
 
-- `filesystem branch: invalid execution policy: only regular file reads are supported`
-- `filesystem branch: fs snapshot: No such file or directory (os error 2)`
-
-The adapter then queries the exact Child under the same source fence and requires
-the expected Root, parent, branch and filesystem, Running/Ready, `needsRecovery=false`
-and `fsBranchState=attached`. Both the read error and branch observation remain in
-the journal. Other messages (including ENOENT from branch metadata), supplied
-details, unpinned releases, missing views and recovery states stay unknown. The
-text fallback does not interpret an undeclared structured error contract.
-Only then do failure, dirty-state clearing, fence release and
+Any read error leaves the write unknown with its blocker, resource reservation
+and source fence retained. The original structured rejection remains in recovery
+evidence; its diagnostic message does not establish the file postcondition.
+Only with that confirmation do failure, dirty-state clearing, fence release and
 owned allocation release commit together. Missing or inconsistent evidence stays
 unknown; a failed exec record alone provides no declared business postcondition.
 The original rejection, query and postcondition observations remain in the journal.
