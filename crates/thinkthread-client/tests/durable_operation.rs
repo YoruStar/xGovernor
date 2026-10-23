@@ -113,6 +113,8 @@ async fn competing_senders_recover_original_uuid_after_claimant_disappears() {
         compensation: false,
     };
     let request = JointPrepareRequest {
+        candidate_load: None,
+        load_host_policy: None,
         candidate: None,
         turn: None,
         context: JointOperationContext {

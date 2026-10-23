@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 thinkthread-management = { git = "https://gitcode.com/aideveloper/capsule_public.git", rev = "6bef28e824b682cb7a2452855248a600af3c3491", version = "=2.3.0" }
 thiserror.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]

@@ -1026,6 +1026,8 @@ async fn candidate_source_fence_excludes_independent_host_steps_and_turns() {
         timeout_settlement_declared: false,
     };
     let target = HostTargetV1 {
+        logical_root_id: None,
+        root_binding_generation: None,
         schema_version: 1,
         public_runtime_id: record.runtime_id.clone(),
         live_binding: live.binding.clone(),

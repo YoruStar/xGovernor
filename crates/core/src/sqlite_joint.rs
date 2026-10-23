@@ -135,6 +135,14 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn validate_request(request: &JointPrepareRequest) -> Result<()> {
+    if (request.candidate_load.is_some()
+        && (request.candidate.is_some() || request.context.operation != "load"))
+        || request.candidate_load.is_some() != request.load_host_policy.is_some()
+    {
+        return Err(conflict(
+            "candidate load marker or frozen Host policy invalid",
+        ));
+    }
     let c = &request.context;
     request.binding.validate()?;
     if ![
@@ -285,7 +293,11 @@ pub(crate) fn check_fences(
         return Err(conflict("joint Root fence changed"));
     }
     if admission.candidate_epoch.is_some() {
-        crate::sqlite_candidate::check_owner(tx, admission)?;
+        if request.candidate_load.is_some() {
+            crate::sqlite_candidate_load::check_owner(tx, admission)?;
+        } else {
+            crate::sqlite_candidate::check_owner(tx, admission)?;
+        }
     }
     if let Some(epoch) = admission.source_epoch {
         let source: (u64, Option<String>) = tx.query_row(
@@ -295,6 +307,20 @@ pub(crate) fn check_fences(
         )?;
         if source.0 != epoch || source.1.as_deref() != Some(&admission.intent_id) {
             return Err(conflict("joint source fence changed"));
+        }
+    }
+    if let Some(epoch) = admission.host_root_runtime_generation {
+        let k = request
+            .candidate_load
+            .as_ref()
+            .ok_or_else(|| conflict("Host Root token without load"))?;
+        let current: u64 = tx.query_row(
+            "SELECT generation FROM joint_host_roots WHERE binding_id=?1",
+            [&k.root_binding.binding_id],
+            |r| r.get(0),
+        )?;
+        if current != epoch {
+            return Err(conflict("Host Root runtime generation changed"));
         }
     }
     let binding: (u64, String) = tx.query_row(
@@ -408,6 +434,7 @@ impl SqliteSessionRepository {
                 if encode(&decode::<JointPrepareRequest>(&old)?)?!=encoded {return Err(conflict("joint operation identity conflict"));} return decode(&admission);
             }
             if request.candidate.is_some() { crate::sqlite_candidate::validate_prepare(tx,&request,candidate_policy.as_ref())?; }
+            if request.candidate_load.is_some() { crate::sqlite_candidate_load::validate_prepare(tx,&request,candidate_policy.as_ref())?; }
             if ["open","load","checkpoint"].contains(&request.context.operation.as_str()) {
                 let (kind,id,split,joint,column)=if request.context.operation=="checkpoint" {
                     ("checkpoint",request.context.checkpoint_id.as_deref().unwrap(),"checkpoints","joint_checkpoints","checkpoint_id")
@@ -456,7 +483,7 @@ impl SqliteSessionRepository {
                     if !owned {return Err(conflict("joint parent does not own requested source"));}
                 }
                 tx.execute("INSERT INTO joint_bindings VALUES(?1,?2,?3,?4,?5,?6,1,'prepared',?7,?8)",
-                    params![binding.binding_id,binding.owner_kind,binding.configuration_revision,request.context.runtime_kind,tenant,request.root_id,id,request.candidate.as_ref().map(|c|&c.root_binding.binding_id).or_else(||request.parent_binding.as_ref().map(|v|&v.binding_id))])?;
+                    params![binding.binding_id,binding.owner_kind,binding.configuration_revision,request.context.runtime_kind,tenant,request.root_id,id,request.candidate.as_ref().map(|c|&c.root_binding.binding_id).or_else(||request.candidate_load.as_ref().map(|k|&k.root_binding.binding_id)).or_else(||request.parent_binding.as_ref().map(|v|&v.binding_id))])?;
             }
             if let Some(record)=&request.publication_input {
                 tx.execute("INSERT INTO joint_workspace_claims VALUES(?1,?2)",params![record.workspace.root,binding.binding_id])?;
@@ -485,7 +512,7 @@ impl SqliteSessionRepository {
                 let epoch:u64=tx.query_row("SELECT epoch FROM joint_fences WHERE kind='source' AND id=?1",[&request.source_id],|r|r.get(0))?;
                 (root_epoch,Some(epoch))
             };
-            let mut admission=JointAdmission{ candidate_epoch: None, intent_id:id.clone(),binding:binding.clone(),generation:1,root_epoch,source_epoch};
+            let mut admission=JointAdmission{ host_root_runtime_generation: None,  candidate_epoch: None, intent_id:id.clone(),binding:binding.clone(),generation:1,root_epoch,source_epoch};
             tx.execute("INSERT INTO joint_operations VALUES(?1,?2,?3,?4,?5,'prepared',NULL)",params![id,encoded,encode(&admission)?,binding.binding_id,tenant])?;
             if let Some(turn)=&request.turn {
                 tx.execute("INSERT INTO joint_turns VALUES(?1,?2,?3,?4,?5,NULL)",
@@ -521,12 +548,13 @@ impl SqliteSessionRepository {
                 tx.execute("INSERT INTO joint_reservations VALUES(?1,?2,?3,'reserved')",params![id,reservation.kind,reservation.units])?;
             }
             if let Some(parent)=&request.parent_binding {
-                tx.execute("INSERT INTO joint_refs VALUES('binding',?1,?2)",params![binding.binding_id,request.candidate.as_ref().map(|c|&c.root_binding.binding_id).unwrap_or(&parent.binding_id)])?;
+                tx.execute("INSERT INTO joint_refs VALUES('binding',?1,?2)",params![binding.binding_id,request.candidate.as_ref().map(|c|&c.root_binding.binding_id).or_else(||request.candidate_load.as_ref().map(|k|&k.root_binding.binding_id)).unwrap_or(&parent.binding_id)])?;
             }
             for native in &request.native {
                 tx.execute("INSERT INTO joint_native_steps VALUES(?1,?2,?3,?4,?5,NULL)",params![id,native.step,native.operation_id,native.digest,encode(native)?])?;
             }
             if request.candidate.is_some() { crate::sqlite_candidate::prepare(tx,&request,&mut admission)?; }
+            if request.candidate_load.is_some() { crate::sqlite_candidate_load::prepare(tx,&request,&mut admission)?; }
             Ok(admission)
         }).await
     }
@@ -659,9 +687,10 @@ impl SqliteSessionRepository {
                 params![admission.intent_id,step],|r|Ok((r.get(0)?,r.get(1)?)))?;
             let native:JointNativeIntent=decode(&intent)?;
             if native.compensation!=(stage=="compensating") {return Err(conflict("native dispatch phase mismatch"));}
-            if request.candidate.is_some() { native.validate_candidate_identity()?; }
+            if request.candidate.is_some() || request.candidate_load.is_some() { native.validate_candidate_identity()?; }
             if outcome.is_some() {return Ok(None);}
             if request.candidate.is_some() { crate::sqlite_candidate::before_claim(tx,&admission,&native)?; }
+            if request.candidate_load.is_some() { crate::sqlite_candidate_load::before_claim(tx,&admission,&native)?; }
             let unknown=JointNativeOutcome { query_attempts: 0,  observations: vec![], state:NativeOperationState::Unknown,resources:vec![],payload:serde_json::json!({"delivery":"sent_unknown"})};
             let changed=tx.execute("UPDATE joint_native_steps SET outcome_json=?1 WHERE intent_id=?2 AND step=?3 AND outcome_json IS NULL",
                 params![encode(&unknown)?,admission.intent_id,step])?;
@@ -703,6 +732,9 @@ impl SqliteSessionRepository {
             }
             if request.candidate.is_some() {
                 crate::sqlite_candidate::validate_step(tx, &admission, &native)?;
+            }
+            if request.candidate_load.is_some() {
+                crate::sqlite_candidate_load::validate_step(tx, &admission, &native)?;
             }
             if native.compensation != (stage == "compensating") {
                 return Err(conflict("native append phase mismatch"));
@@ -757,6 +789,7 @@ impl SqliteSessionRepository {
             let native:JointNativeIntent=decode(&native)?;
             if native.operation_id!=operation_id || native.digest!=digest {return Err(conflict("joint native result identity mismatch"));}
             if request.candidate.is_some() { return crate::sqlite_candidate::record(tx,&admission,&native,outcome); }
+            if request.candidate_load.is_some() { return crate::sqlite_candidate_load::record(tx,&admission,&native,outcome); }
             let mut outcome=outcome;
             let observed_resources=outcome.resources.clone();
             if let Some(old)=old {
@@ -853,6 +886,8 @@ impl SqliteSessionRepository {
                 params![record.runtime_id, admission.binding.binding_id],
             )?;
             publish(tx, &admission, &publication)?;
+            if request.candidate_load.is_some() { crate::sqlite_candidate_load::publish(tx, &admission, &request, &record)?; }
+            release_fences(tx,&admission.intent_id)?;
             Ok(record)
         })
         .await
@@ -918,6 +953,7 @@ impl SqliteSessionRepository {
                 params![record.checkpoint_id, record.binding.binding_id],
             )?;
             publish(tx, &admission, &publication)?;
+            release_fences(tx, &admission.intent_id)?;
             Ok(record)
         })
         .await
@@ -986,6 +1022,7 @@ impl SqliteSessionRepository {
                 params![admission.binding.binding_id,admission.generation],|r|r.get(0))?;
             if unsettled || refs || alive {return Err(conflict("joint compensation is not confirmed"));}
             if request.candidate.is_some() { crate::sqlite_candidate::finish_compensation(tx,&admission)?; }
+            if request.candidate_load.is_some() { crate::sqlite_candidate_load::finish_compensation(tx,&admission)?; }
             tx.execute("DELETE FROM joint_refs WHERE kind='binding' AND public_id=?1",[&admission.binding.binding_id])?;
             tx.execute("UPDATE joint_bindings SET state='removed' WHERE id=?1",[&admission.binding.binding_id])?;
             tx.execute("DELETE FROM joint_workspace_claims WHERE binding_id=?1",[&admission.binding.binding_id])?;
@@ -1067,7 +1104,6 @@ fn publish(
     if changed == 0 {
         return Err(conflict("joint publication has no reservation"));
     }
-    release_fences(tx, &admission.intent_id)?;
     Ok(())
 }
 

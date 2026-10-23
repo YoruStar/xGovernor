@@ -901,6 +901,8 @@ mod tests {
             compensation: false,
         };
         let request = JointPrepareRequest {
+            candidate_load: None,
+            load_host_policy: None,
             candidate: None,
             context,
             binding: binding.clone(),
@@ -925,6 +927,7 @@ mod tests {
             turn: None,
         };
         let admission = JointAdmission {
+            host_root_runtime_generation: None,
             candidate_epoch: None,
             intent_id: "original-open".into(),
             binding: binding.clone(),

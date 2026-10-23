@@ -166,12 +166,14 @@ impl JointNativeIntent {
             message: "candidate step identity invalid".into(),
         };
         let j = self.journal.as_ref().ok_or_else(invalid)?;
-        let checkpoint = self.method.starts_with("checkpoint.");
+        let checkpoint =
+            self.method.starts_with("checkpoint.") || self.method == "thinkthread.restore";
         let expected = match self.method.as_str() {
-            "checkpoint.create" if !self.compensation => "source_capture",
-            "thinkthread.fork" if !self.compensation => "fork",
-            "thinkthread.start" if !self.compensation => "start",
-            "thinkthread.stop" if !self.compensation => "stop",
+            "checkpoint.create" if !self.compensation => j.logical_action.as_str(),
+            "thinkthread.restore" if !self.compensation => "restore",
+            "thinkthread.fork" if !self.compensation => j.logical_action.as_str(),
+            "thinkthread.start" if !self.compensation => j.logical_action.as_str(),
+            "thinkthread.stop" if !self.compensation => j.logical_action.as_str(),
             "checkpoint.remove" | "thinkthread.stop" | "thinkthread.remove"
                 if self.compensation =>
             {
@@ -221,7 +223,7 @@ impl JointNativeIntent {
             "thinkthread.fork" => {
                 self.params["sourceThinkthreadId"].as_str() == Some(j.target.id.as_str())
             }
-            "thinkthread.start" | "checkpoint.create" => {
+            "thinkthread.start" | "checkpoint.create" | "thinkthread.restore" => {
                 self.params["thinkthreadId"].as_str() == Some(j.target.id.as_str())
             }
             "checkpoint.remove" => {
@@ -241,12 +243,29 @@ impl JointNativeIntent {
             return Err(invalid());
         }
         if !self.compensation {
-            let actions = ["source_capture", "fork", "start", "backing_capture", "stop"];
+            let save = ["source_capture", "fork", "start", "backing_capture", "stop"];
+            let load = [
+                "restore",
+                "backing_start",
+                "live_fork",
+                "backing_stop",
+                "live_start",
+                "live_capture",
+            ];
+            let action = j.logical_action.as_str();
+            let method = match action {
+                "source_capture" | "backing_capture" | "live_capture" => "checkpoint.create",
+                "restore" => "thinkthread.restore",
+                "fork" | "live_fork" => "thinkthread.fork",
+                "start" | "backing_start" | "live_start" => "thinkthread.start",
+                "stop" | "backing_stop" => "thinkthread.stop",
+                _ => return Err(invalid()),
+            };
             if j.attempt_no != 1
-                || actions.get(j.seq as usize).copied() != Some(j.logical_action.as_str())
-                || (j.logical_action != expected
-                    && !(self.method == "checkpoint.create"
-                        && j.logical_action == "backing_capture"))
+                || j.logical_action != expected
+                || self.method != method
+                || (save.get(j.seq as usize).copied() != Some(action)
+                    && load.get(j.seq as usize).copied() != Some(action))
             {
                 return Err(invalid());
             }

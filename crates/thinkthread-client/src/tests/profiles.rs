@@ -158,6 +158,7 @@ impl Fixture {
             compatibility_evidence_ref: "alpha13/compatibility".into(),
         };
         ExecutionProfile {
+            candidate_startup: None,
             experimental_candidate_save: None,
             profile_id: "research".into(),
             revision: name.into(),
@@ -213,9 +214,33 @@ impl Fixture {
             }],
         }
     }
+    fn startup(&self, name: &str) -> Option<CandidateStartupV1> {
+        let config = &self.configurations[name];
+        let native_config = config.config_root.join("config.toml");
+        let tt_profile_toml = config.config_root.join("fixture-profile.toml");
+        if !native_config.exists() {
+            return None;
+        }
+        Some(CandidateStartupV1 {
+            schema_version: 1,
+            agent: "xiaoo".into(),
+            native_config_sha256: host_bytes_digest(&std::fs::read(&native_config).unwrap()),
+            tt_profile_sha256: host_bytes_digest(&std::fs::read(&tt_profile_toml).unwrap()),
+            agent_executable: config.host_executable.clone(),
+            agent_sha256: host_bytes_digest(&std::fs::read(&config.host_executable).unwrap()),
+            native_config,
+            tt_profile_toml,
+            bridge_policy_ref: "builtin-xiaoo/v7".into(),
+            lsp_enabled: false,
+            hooker_default: "None".into(),
+            hooker_enabled: vec![],
+            hooker_plugins: vec![],
+        })
+    }
     fn manifest(&self, name: &str) -> DeploymentManifest {
         let p = self.profile(name);
         DeploymentManifest {
+            candidate_startup: self.startup(name),
             host_sha256: host_bytes_digest(
                 &std::fs::read(&self.configurations[name].host_executable).unwrap(),
             ),

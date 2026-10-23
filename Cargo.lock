@@ -3500,6 +3500,7 @@ dependencies = [
  "thinkthread-management",
  "thiserror 1.0.69",
  "tokio",
+ "toml",
  "tower",
  "tracing",
  "tracing-subscriber",

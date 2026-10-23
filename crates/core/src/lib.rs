@@ -21,6 +21,7 @@ pub mod security;
 pub mod session_lease;
 mod sqlite_cancel;
 mod sqlite_candidate;
+mod sqlite_candidate_load;
 mod sqlite_host;
 mod sqlite_joint;
 pub mod sqlite_repository;

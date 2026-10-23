@@ -1,0 +1,1415 @@
+use super::*;
+
+async fn setup_async() -> (
+    Fixture,
+    Arc<ProfileRouter>,
+    SessionApplication,
+    String,
+    JointCandidateStateV1,
+) {
+    let f = fixture();
+    let router = f.router(load_profile(&f), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let application = app(&f, &router, true);
+    let saved = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let cp = router
+        .repository()
+        .get_joint_checkpoint(&saved.checkpoint_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let k = router
+        .repository()
+        .get_joint_binding(cp.binding)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap();
+    (f, router, application, saved.checkpoint_id, k)
+}
+async fn candidate(
+    router: &Arc<ProfileRouter>,
+    k: &JointCandidateStateV1,
+) -> JointCandidateStateV1 {
+    router
+        .repository()
+        .get_joint_binding(k.binding.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap()
+}
+#[tokio::test]
+async fn load_preconditions_preserve_candidate_or_mark_exact_unavailable() {
+    for fault in [
+        "root_stopped",
+        "backing_missing",
+        "checkpoint_missing",
+        "backing_running",
+        "backing_recovery",
+        "restore_failed",
+    ] {
+        let (f, router, application, cp, k) = setup_async().await;
+        let path = &f.configurations["A"].base_environment["XG_TEST_STATE"];
+        let mut state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let b = k.backing_id.as_deref().unwrap();
+        match fault {
+            "root_stopped" => state["objects"][&k.lifecycle_parent_id]["state"] = json!("Stopped"),
+            "backing_missing" => {
+                state["objects"].as_object_mut().unwrap().remove(b);
+            }
+            "checkpoint_missing" => {
+                state["checkpoints"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(k.paired_checkpoint_id.as_deref().unwrap());
+            }
+            "backing_running" => state["objects"][b]["state"] = json!("Running"),
+            "backing_recovery" => state["objects"][b]["needsRecovery"] = json!(true),
+            "restore_failed" => control(&f, json!({"fail_method":"thinkthread.restore"})),
+            _ => unreachable!(),
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let before = mutations(&f).len();
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "blocked")
+                )
+                .await
+                .is_err(),
+            "{fault}"
+        );
+        let after = candidate(&router, &k).await;
+        assert_eq!(
+            after.state,
+            if fault == "root_stopped" {
+                "available"
+            } else {
+                "unavailable"
+            },
+            "{fault}"
+        );
+        assert!(after.owner_intent_id.is_none(), "{fault}");
+        assert_eq!(
+            mutations(&f).len() - before,
+            usize::from(fault == "restore_failed"),
+            "{fault}"
+        );
+        assert!(router.repository().get("blocked").await.unwrap().is_none());
+    }
+}
+#[tokio::test]
+async fn load_primary_main_effect_mismatches_keep_fences_and_exact_request() {
+    for action in [
+        "restore",
+        "backing_start",
+        "live_fork",
+        "backing_stop",
+        "live_start",
+        "live_capture",
+    ] {
+        let (f, router, application, cp, k) = setup_async().await;
+        control(&f, json!({"fault_action":action,"fault_result":null}));
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "bad-result")
+                )
+                .await
+                .is_err(),
+            "{action}"
+        );
+        let after = candidate(&router, &k).await;
+        assert!(after.owner_intent_id.is_some(), "{action}");
+        assert!(after.blocker.is_some(), "{action}");
+        assert!(router
+            .repository()
+            .get("bad-result")
+            .await
+            .unwrap()
+            .is_none());
+        let before = mutations(&f).len();
+        for pending in router
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap()
+        {
+            let _ = router.reconcile(pending, router.repository()).await;
+        }
+        assert_eq!(before, mutations(&f).len(), "{action}");
+        assert_eq!(after.backing_id, k.backing_id);
+        assert_eq!(after.paired_checkpoint_id, k.paired_checkpoint_id);
+    }
+}
+#[tokio::test]
+async fn load_compensation_owns_only_new_live_objects_and_keeps_original_pair() {
+    for action in ["live_fork", "backing_stop", "live_start", "live_capture"] {
+        let (f, router, application, cp, k) = setup_async().await;
+        control(
+            &f,
+            json!({"fail_method":match action {"live_fork"=>"thinkthread.fork","backing_stop"=>"thinkthread.stop","live_start"=>"thinkthread.start",_=>"checkpoint.create"},"fail_action":action,"failure_code":if action=="live_fork" {"ChildDerivationFailed"}else{"ExecutionFailed"}}),
+        );
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "failed")
+                )
+                .await
+                .is_err(),
+            "{action}"
+        );
+        let after = candidate(&router, &k).await;
+        assert_eq!(after.state, "available", "{action}: {:?}", after.blocker);
+        assert!(after.owner_intent_id.is_none(), "{action}");
+        let state: Value = serde_json::from_slice(
+            &std::fs::read(&f.configurations["A"].base_environment["XG_TEST_STATE"]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            state["objects"]
+                .get(k.backing_id.as_deref().unwrap())
+                .is_some(),
+            "{action}"
+        );
+        assert!(
+            state["checkpoints"]
+                .get(k.paired_checkpoint_id.as_deref().unwrap())
+                .is_some(),
+            "{action}"
+        );
+        assert_eq!(state["objects"].as_object().unwrap().len(), 2, "{action}");
+        assert_eq!(
+            state["objects"][k.backing_id.as_deref().unwrap()]["state"],
+            "Stopped"
+        );
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_candidate_allocations_v1 WHERE intent_id='load:failed' AND state!='released'",[],|r|r.get::<_,u32>(0)).unwrap(),0,"{action}");
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_refs WHERE kind='candidate_pending'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0,
+            "{action}"
+        );
+    }
+}
+fn process_load_input(root: &std::path::Path) -> Value {
+    let mut input = process_input(root);
+    input["profile"]["experimental_candidate_save"]["allow_load"] = json!(true);
+    std::fs::write(root.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+    wait_process(root, start_process(root, "open-save", false), "open-save");
+    let db = rusqlite::Connection::open(root.join("db")).unwrap();
+    let cp: String = db
+        .query_row("SELECT checkpoint_id FROM joint_checkpoints", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    input["load_checkpoint"] = json!(cp);
+    std::fs::write(root.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+    input
+}
+fn kill_at(root: &std::path::Path, action: &str, phase: &str) {
+    let marker = if phase == "sent" {
+        let method = match action {
+            "restore" => "thinkthread.restore",
+            "backing_start" | "live_start" => "thinkthread.start",
+            "live_fork" => "thinkthread.fork",
+            "backing_stop" => "thinkthread.stop",
+            _ => "checkpoint.create",
+        };
+        std::fs::write(
+            root.join("A/state.json.control"),
+            serde_json::to_vec(&json!({"gate_method":method,"gate_action":action})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("A/state.json.gate"), b"").unwrap();
+        root.join("A/state.json.gate.reached")
+    } else {
+        std::fs::write(
+            root.join("crash.json"),
+            serde_json::to_vec(&json!({"action":action,"phase":phase})).unwrap(),
+        )
+        .unwrap();
+        root.join("crash.json.reached")
+    };
+    let mut child = start_process(root, "load", phase != "sent");
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !marker.exists() && std::time::Instant::now() < until {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "{action}/{phase}: {status}: {}",
+                std::fs::read_to_string(root.join("load.log")).unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.exists(), "{action}/{phase}");
+    assert!(std::process::Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status()
+        .unwrap()
+        .success());
+    child.wait().unwrap();
+    if phase == "sent" {
+        std::fs::remove_file(root.join("A/state.json.gate")).unwrap();
+        std::fs::write(root.join("A/state.json.control"), b"{}").unwrap();
+    } else {
+        std::fs::remove_file(root.join("crash.json")).unwrap();
+    }
+}
+#[test]
+fn load_crash_matrix_reopens_all_owners_without_repeating_any_mutation() {
+    for action in [
+        "restore",
+        "backing_start",
+        "live_fork",
+        "backing_stop",
+        "live_start",
+        "live_capture",
+        "publication",
+    ] {
+        let phases: &[&str] = if action == "publication" {
+            &["published"]
+        } else {
+            &["persisted", "claimed", "sent", "response", "recorded"]
+        };
+        for phase in phases {
+            let root = tempfile::tempdir().unwrap();
+            process_load_input(root.path());
+            kill_at(root.path(), action, phase);
+            let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+            let identities: Vec<(String, String)> = db
+                .prepare(
+                    "SELECT step,intent_json FROM joint_native_steps WHERE intent_id='load:loaded'",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            if *phase != "published" {
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM joint_fences WHERE holder='load:loaded'",
+                        [],
+                        |r| r.get::<_, u32>(0)
+                    )
+                    .unwrap(),
+                    2
+                );
+            }
+            drop(db);
+            wait_process(
+                root.path(),
+                start_process(
+                    root.path(),
+                    if *phase == "claimed" {
+                        "load-blocked"
+                    } else {
+                        "load"
+                    },
+                    false,
+                ),
+                if *phase == "claimed" {
+                    "load-blocked"
+                } else {
+                    "load"
+                },
+            );
+            let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+            for (step, intent) in identities {
+                assert_eq!(db.query_row("SELECT intent_json FROM joint_native_steps WHERE intent_id='load:loaded' AND step=?1",[step],|r|r.get::<_,String>(0)).unwrap(),intent,"{action}/{phase}");
+            }
+            let stage: String = db
+                .query_row(
+                    "SELECT stage FROM joint_operations WHERE id='load:loaded'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                stage == "published",
+                *phase != "claimed",
+                "{action}/{phase}"
+            );
+            let mut seen = BTreeSet::new();
+            for line in std::fs::read_to_string(root.path().join("A/trace"))
+                .unwrap()
+                .lines()
+            {
+                let v: Value = serde_json::from_str(line).unwrap();
+                if v["method"] != "operation.get" {
+                    if let Some(id) = v["params"]["operationId"].as_str() {
+                        assert!(
+                            seen.insert(id.to_owned()),
+                            "{action}/{phase} duplicate UUID {id}"
+                        );
+                    }
+                }
+            }
+            if stage == "published" {
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM joint_host_targets WHERE runtime_id='loaded'",
+                        [],
+                        |r| r.get::<_, u32>(0)
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM joint_refs WHERE kind='candidate_live'",
+                        [],
+                        |r| r.get::<_, u32>(0)
+                    )
+                    .unwrap(),
+                    1
+                );
+            } else {
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM joint_fences WHERE holder='load:loaded'",
+                        [],
+                        |r| r.get::<_, u32>(0)
+                    )
+                    .unwrap(),
+                    2
+                );
+                assert_eq!(db.query_row("SELECT count(*) FROM joint_candidates_v1 WHERE json_extract(verification_json,'$.owner_intent_id')='load:loaded' AND blocker_json IS NOT NULL",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+            }
+            eprintln!(
+                "load crash action={action} phase={phase} stage={stage} duplicate_mutations=0"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn load_publication_rolls_back_host_and_references_at_each_write_boundary() {
+    for (table,event,condition) in [
+        ("joint_sessions","INSERT","NEW.runtime_id='atomic-live'"),
+        ("joint_operations","UPDATE","NEW.id='load:atomic-live' AND NEW.stage='published'"),
+        ("joint_refs","UPDATE","NEW.kind='candidate_live'"),
+        ("joint_cleanup_items_v1","INSERT","NEW.origin_intent_id='load:atomic-live'"),
+        ("joint_candidate_allocations_v1","UPDATE","NEW.intent_id='load:atomic-live' AND NEW.kind='live_child' AND NEW.allocation_key='live'"),
+        ("joint_host_targets","INSERT","NEW.runtime_id='atomic-live'"),
+        ("joint_host_workspace","INSERT","NEW.binding_id='loaded-binding-atomic-live'"),
+        ("joint_fences","UPDATE","OLD.holder='load:atomic-live' AND NEW.holder IS NULL"),
+    ] {
+        let (f,router,application,cp,k)=setup_async().await;
+        let db=rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        db.execute_batch(&format!("CREATE TRIGGER reject_load_publication BEFORE {event} ON {table} WHEN {condition} BEGIN SELECT RAISE(ABORT,'injected publication failure'); END;")).unwrap();
+        assert!(application.load_checkpoint(&SecurityContext::admin("operator"),load_request(&cp,"atomic-live")).await.is_err(),"{table}");
+        assert!(router.repository().get("atomic-live").await.unwrap().is_none(),"{table}");
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_host_targets WHERE runtime_id='atomic-live'",[],|r|r.get::<_,u32>(0)).unwrap(),0,"{table}");
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_refs WHERE kind='candidate_live'",[],|r|r.get::<_,u32>(0)).unwrap(),0,"{table}");
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_cleanup_items_v1 WHERE origin_intent_id='load:atomic-live'",[],|r|r.get::<_,u32>(0)).unwrap(),0,"{table}");
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_refs WHERE kind='candidate_pending'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+        assert_eq!(candidate(&router,&k).await.owner_intent_id.as_deref(),Some("load:atomic-live"));
+        db.execute_batch("DROP TRIGGER reject_load_publication").unwrap();
+        let before=mutations(&f).len();
+        application.load_checkpoint(&SecurityContext::admin("operator"),load_request(&cp,"atomic-live")).await.unwrap();
+        assert_eq!(before,mutations(&f).len(),"{table}");
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_host_targets WHERE runtime_id='atomic-live'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+    }
+}
+#[tokio::test]
+async fn loaded_host_mapping_uses_separate_root_keys_and_preserves_workspace_on_receipt_replay() {
+    let (f, router, application, cp, k) = setup_async().await;
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "host-live"),
+        )
+        .await
+        .unwrap();
+    let repo = router.repository();
+    let record = repo.get("host-live").await.unwrap().unwrap();
+    let (target, policy) = repo
+        .host_repository()
+        .unwrap()
+        .host_target("host-live".into())
+        .await
+        .unwrap();
+    assert_ne!(target.root_id, target.logical_root().to_owned());
+    assert_eq!(target.root_id, k.lifecycle_parent_id);
+    assert_eq!(target.logical_root(), k.logical_root_id);
+    let mut context = f.ctx("A", "host_write", "host-live");
+    context.source_runtime_id = Some("host-live".into());
+    context.target_runtime_id = None;
+    context.intent_id = "write-live".into();
+    let write = JointHostRequest::Write {
+        path: "restored.txt".into(),
+        content: b"live write".to_vec(),
+        mode: operation_protocol::capability::filesystem::WriteMode::Overwrite,
+        create_parents: false,
+    };
+    let access = router
+        .prepare_host_operation(context, record.clone(), write.clone(), repo.clone())
+        .await
+        .unwrap();
+    let _ = policy;
+    access.backend.write_host(write).await.unwrap();
+    let mut read_context = f.ctx("A", "host_read", "host-live");
+    read_context.source_runtime_id = Some("host-live".into());
+    read_context.target_runtime_id = None;
+    read_context.intent_id = "read-live".into();
+    let read = router
+        .prepare_host_operation(
+            read_context,
+            record.clone(),
+            JointHostRequest::Read {
+                path: "restored.txt".into(),
+            },
+            repo.clone(),
+        )
+        .await
+        .unwrap();
+    let bytes = read
+        .backend
+        .files()
+        .read_bytes(
+            operation_protocol::capability::filesystem::ReadBytesRequest {
+                path: operation_protocol::BackendPath("restored.txt".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"live write");
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let before:String=db.query_row("SELECT json_array(generation,epoch,dirty,active_intent,last_settled) FROM joint_host_workspace WHERE binding_id=?1",[&target.live_binding.binding_id],|r|r.get(0)).unwrap();
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "host-live"),
+        )
+        .await
+        .unwrap();
+    let after:String=db.query_row("SELECT json_array(generation,epoch,dirty,active_intent,last_settled) FROM joint_host_workspace WHERE binding_id=?1",[&target.live_binding.binding_id],|r|r.get(0)).unwrap();
+    assert_eq!(before, after);
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(&f.configurations["A"].base_environment["XG_TEST_STATE"]).unwrap(),
+    )
+    .unwrap();
+    assert!(state["files"][&target.native_child_id]["restored.txt"].is_string());
+    assert!(state["files"]
+        .get(k.backing_id.as_deref().unwrap())
+        .is_none());
+}
+
+#[tokio::test]
+async fn load_owner_cas_rejects_parallel_and_forged_generation_sources() {
+    let (f, router, application, cp, k) = setup_async().await;
+    control(&f, json!({"domain_state":"needs_recovery"}));
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "owner-one")
+        )
+        .await
+        .is_err());
+    let pending = router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|o| o.request.candidate_load.is_some())
+        .unwrap();
+    assert_ne!(pending.admission.binding, k.binding);
+    assert!(pending.admission.candidate_epoch.is_some());
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let count = mutations(&f).len();
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "owner-two")
+        )
+        .await
+        .is_err());
+    for change in ["holder", "generation", "candidate", "operation"] {
+        let mut req = pending.request.clone();
+        req.context.intent_id = format!("forged-{change}");
+        req.context.target_runtime_id = Some(format!("forged-{change}"));
+        req.binding.binding_id = format!("forged-{change}");
+        if let Some(record) = req.publication_input.as_mut() {
+            record.runtime_id = req.context.target_runtime_id.clone().unwrap();
+            record.execution_backing = SessionExecutionBacking::JointV1 {
+                binding: req.binding.clone(),
+            };
+            record.runtime.state = json!({"binding_id":req.binding.binding_id});
+        }
+        let load = req.candidate_load.as_mut().unwrap();
+        match change {
+            "holder" => {
+                load.owner_intent_id = Some(req.context.intent_id.clone());
+                load.owner_epoch += 1;
+            }
+            "generation" => load.generation += 1,
+            "candidate" => req.candidate = Some(k.provenance.clone()),
+            "operation" => req.context.operation = "checkpoint".into(),
+            _ => unreachable!(),
+        }
+        let independent = f
+            .guard
+            .repository(budget())
+            .unwrap()
+            .with_joint_candidate_transactions(policy())
+            .unwrap()
+            .with_joint_transactions();
+        assert!(
+            independent.prepare_joint_operation(req).await.is_err(),
+            "{change}"
+        );
+    }
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(count, mutations(&f).len());
+    control(&f, json!({}));
+    router
+        .reconcile(pending, router.repository())
+        .await
+        .unwrap();
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "owner-two"),
+        )
+        .await
+        .unwrap();
+}
+#[tokio::test]
+async fn loaded_live_routes_refuse_foreign_binding_branch_parent_and_recipient() {
+    let (f, router, application, cp, k) = setup_async().await;
+    for id in ["a", "b"] {
+        application
+            .load_checkpoint(&SecurityContext::admin("operator"), load_request(&cp, id))
+            .await
+            .unwrap();
+    }
+    let repo = router.repository();
+    let a = repo.get("a").await.unwrap().unwrap();
+    let b = repo.get("b").await.unwrap().unwrap();
+    let original = mutations(&f).len();
+    for replacement in [
+        k.binding.clone(),
+        b.execution_backing.joint().unwrap().clone(),
+    ] {
+        let mut false_record = a.clone();
+        false_record.execution_backing = SessionExecutionBacking::JointV1 {
+            binding: replacement,
+        };
+        assert!(router
+            .ensure_attached(&false_record, repo.clone())
+            .await
+            .is_err());
+        assert!(router
+            .check_alive(&false_record, repo.clone())
+            .await
+            .is_err());
+        assert!(router
+            .prepare_host_operation(
+                f.ctx("A", "read", "a"),
+                false_record.clone(),
+                JointHostRequest::Read { path: "x".into() },
+                repo.clone()
+            )
+            .await
+            .is_err());
+    }
+    let (target, _) = repo
+        .host_repository()
+        .unwrap()
+        .host_target("a".into())
+        .await
+        .unwrap();
+    for (field, value) in [
+        ("parentId", json!("foreign")),
+        ("rootId", json!("foreign")),
+        ("fsBranchId", json!("foreign")),
+        ("fs", json!("/foreign")),
+        (
+            "derivation",
+            json!({"kind":"fork","sourceThinkthreadId":"foreign"}),
+        ),
+    ] {
+        control(&f, json!({"view_field":field,"view_value":value}));
+        assert!(!router.check_alive(&a, repo.clone()).await.unwrap());
+        assert!(router
+            .prepare_host_operation(
+                f.ctx("A", "read", "a"),
+                a.clone(),
+                JointHostRequest::Read { path: "x".into() },
+                repo.clone()
+            )
+            .await
+            .is_err());
+    }
+    control(&f, json!({}));
+    for recipient in [&k.lifecycle_parent_id, k.backing_id.as_ref().unwrap()] {
+        let mut context = f.ctx("A", "turn", "a");
+        context.source_runtime_id = Some("a".into());
+        context.target_runtime_id = None;
+        let owner=RootSessionOwner::new(f.configurations["A"].clone(),serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":f.configurations["A"].fs_root,"models":[],"allowSharedFs":false})).unwrap(),"A".into(),0,0,3000).unwrap();
+        let turn = owner
+            .admit_message(
+                context,
+                a.clone(),
+                serde_json::from_value(json!({"runtime_id":"a","text":"target check"})).unwrap(),
+                "target-check".into(),
+                repo.clone(),
+            )
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT intent_json FROM joint_native_steps WHERE intent_id=?1",
+                [&turn.admission.intent_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut n: JointNativeIntent = serde_json::from_str(&raw).unwrap();
+        n.params["recipientThinkthreadId"] = json!(recipient);
+        let client = f.configurations["A"].connect().await.unwrap();
+        n.digest = sdk::operation_digest(client.context(), "message.send", &n.params).unwrap();
+        db.execute(
+            "UPDATE joint_native_steps SET intent_json=?1,digest=?2 WHERE intent_id=?3",
+            rusqlite::params![
+                serde_json::to_string(&n).unwrap(),
+                n.digest,
+                turn.admission.intent_id
+            ],
+        )
+        .unwrap();
+        assert!(
+            crate::durable_operation::DurableManagementOperation::new(&client, repo.clone())
+                .execute(turn.admission.clone(), "message")
+                .await
+                .is_err()
+        );
+        client.close().await.unwrap();
+        db.execute(
+            "DELETE FROM joint_turns WHERE intent_id=?1",
+            [&turn.admission.intent_id],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM joint_native_steps WHERE intent_id=?1",
+            [&turn.admission.intent_id],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM execution_admissions WHERE intent_id=?1",
+            [&turn.admission.intent_id],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM joint_operations WHERE id=?1",
+            [&turn.admission.intent_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE joint_fences SET holder=NULL WHERE holder=?1",
+            [&turn.admission.intent_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE joint_sessions SET status='idle',body=?1 WHERE runtime_id='a'",
+            [serde_json::to_string(&a).unwrap()],
+        )
+        .unwrap();
+    }
+    assert_eq!(original, mutations(&f).len());
+    let path = &f.configurations["A"].base_environment["XG_TEST_STATE"];
+    let mut state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    state["objects"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&target.native_child_id);
+    std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(!router.check_alive(&a, repo.clone()).await.unwrap());
+}
+
+#[tokio::test]
+async fn startup_declaration_checks_every_independent_deployment_input() {
+    let f = fixture();
+    let profile = load_profile(&f);
+    let declaration = profile.candidate_startup.as_ref().unwrap();
+    assert!(serde_json::to_value(declaration)
+        .unwrap()
+        .get("plugin_ids")
+        .is_none());
+    for field in [
+        "schema_version",
+        "agent",
+        "native_config",
+        "native_config_sha256",
+        "tt_profile_toml",
+        "tt_profile_sha256",
+        "agent_executable",
+        "agent_sha256",
+        "bridge_policy_ref",
+        "lsp_enabled",
+        "hooker_default",
+        "hooker_enabled",
+        "hooker_plugins",
+    ] {
+        let mut encoded = serde_json::to_value(&profile).unwrap();
+        let value = &mut encoded["candidate_startup"][field];
+        *value = match value {
+            Value::Bool(_) => json!(true),
+            Value::Number(_) => json!(2),
+            Value::Array(_) => json!(["unexpected"]),
+            _ => json!("unexpected"),
+        };
+        let changed: ExecutionProfile = serde_json::from_value(encoded).unwrap();
+        assert!(f.revision(changed).is_err(), "{field}");
+    }
+    let mut permit = serde_json::to_value(permit()).unwrap();
+    permit["allow_load"] = Value::Null;
+    let normalized: ExperimentalCandidateSavePermitV1 = serde_json::from_value(permit).unwrap();
+    assert_eq!(
+        serde_json::to_value(normalized).unwrap(),
+        serde_json::to_value(super::permit()).unwrap()
+    );
+    let manifest = f.manifest("A");
+    let mut without_manifest = manifest.clone();
+    without_manifest.candidate_startup = None;
+    assert!(profile
+        .validate(&without_manifest, &f.configurations["A"])
+        .is_err());
+    let plain = f.profile("A");
+    let router = f.router(plain, true).unwrap();
+    f.open(&router, "A", "ordinary").await.unwrap();
+    let before = mutations(&f).len();
+    assert!(app(&f, &router, true)
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("ordinary"))
+        .await
+        .is_err());
+    assert_eq!(before, mutations(&f).len());
+}
+#[tokio::test]
+async fn loaded_host_rejects_exchanged_root_and_generation_fields_and_unknown_references() {
+    let (f, router, application, cp, k) = setup_async().await;
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "exact-live"),
+        )
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let (raw, root_epoch): (String, u64) = (
+        db.query_row(
+            "SELECT target_json FROM joint_host_targets WHERE runtime_id='exact-live'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        db.query_row(
+            "SELECT generation FROM joint_host_roots WHERE binding_id=?1",
+            [&k.root_binding.binding_id],
+            |r| r.get(0),
+        )
+        .unwrap(),
+    );
+    let original: Value = serde_json::from_str(&raw).unwrap();
+    for field in [
+        "root_id",
+        "logical_root_id",
+        "root_binding_generation",
+        "root_runtime_generation",
+        "native_child_id",
+        "branch_id",
+        "binding_generation",
+    ] {
+        let mut changed = original.clone();
+        changed[field] = if field.contains("generation") {
+            json!(999)
+        } else {
+            json!("foreign")
+        };
+        db.execute(
+            "UPDATE joint_host_targets SET target_json=?1 WHERE runtime_id='exact-live'",
+            [serde_json::to_string(&changed).unwrap()],
+        )
+        .unwrap();
+        assert!(
+            router
+                .repository()
+                .host_repository()
+                .unwrap()
+                .host_target("exact-live".into())
+                .await
+                .is_err(),
+            "{field}"
+        );
+        db.execute(
+            "UPDATE joint_host_targets SET target_json=?1 WHERE runtime_id='exact-live'",
+            [&raw],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE joint_host_roots SET generation=generation+1 WHERE binding_id=?1",
+        [&k.root_binding.binding_id],
+    )
+    .unwrap();
+    assert!(router
+        .repository()
+        .host_repository()
+        .unwrap()
+        .host_target("exact-live".into())
+        .await
+        .is_err());
+    db.execute(
+        "UPDATE joint_host_roots SET generation=?1 WHERE binding_id=?2",
+        rusqlite::params![root_epoch, k.root_binding.binding_id],
+    )
+    .unwrap();
+    let record = router
+        .repository()
+        .get("exact-live")
+        .await
+        .unwrap()
+        .unwrap();
+    let binding = record.execution_backing.joint().unwrap();
+    for (kind, target) in [
+        ("unknown", binding.binding_id.as_str()),
+        ("candidate_live", k.binding.binding_id.as_str()),
+        ("binding", k.root_binding.binding_id.as_str()),
+    ] {
+        db.execute(
+            "INSERT INTO joint_refs VALUES(?1,'unrelated',?2)",
+            rusqlite::params![kind, target],
+        )
+        .unwrap();
+        if kind == "candidate_live" {
+            assert!(application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "refuse-new")
+                )
+                .await
+                .is_err());
+        } else {
+            assert!(router
+                .ensure_attached(&record, router.repository())
+                .await
+                .is_err());
+        }
+        db.execute(
+            "DELETE FROM joint_refs WHERE public_id='unrelated' AND kind=?1",
+            [kind],
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn candidate_load_capacity_checks_reserved_live_and_proof_peaks_without_blocking_recovery() {
+    for kind in ["pending_child", "live_child", "proof_checkpoint"] {
+        let f = fixture();
+        let mut p = load_profile(&f);
+        let permit = p.experimental_candidate_save.as_mut().unwrap();
+        permit
+            .policy
+            .limits
+            .insert(kind.into(), if kind == "proof_checkpoint" { 3 } else { 1 });
+        permit.policy_digest = permit.policy.digest();
+        let router = f.router(p, true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let application = app(&f, &router, true);
+        let cp = application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .unwrap()
+            .checkpoint_id;
+        let other = application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .unwrap()
+            .checkpoint_id;
+        if kind == "proof_checkpoint" {
+            // Two retained source proofs and one live proof consume all three slots.
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "first"),
+                )
+                .await
+                .unwrap();
+        } else {
+            control(&f, json!({"domain_state":"needs_recovery"}));
+            assert!(application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "first")
+                )
+                .await
+                .is_err());
+        }
+        let before = mutations(&f).len();
+        let snapshot = owned_snapshot::database(&f.root.path().join("db"));
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&other, "over-limit")
+                )
+                .await
+                .is_err(),
+            "{kind}"
+        );
+        assert_eq!(before, mutations(&f).len());
+        assert_eq!(
+            snapshot,
+            owned_snapshot::database(&f.root.path().join("db"))
+        );
+        if kind != "proof_checkpoint" {
+            control(&f, json!({}));
+            for pending in router
+                .repository()
+                .pending_joint_operations()
+                .await
+                .unwrap()
+            {
+                router
+                    .reconcile(pending, router.repository())
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                router.repository().get("first").await.unwrap().is_some(),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn load_permit_fields_refuse_preexisting_candidate_before_prepare() {
+    for fault in [
+        "principal",
+        "tenant",
+        "revision",
+        "release",
+        "expiry",
+        "scope",
+        "digest",
+        "missing",
+        "allow_load",
+    ] {
+        let f = fixture();
+        let mut p = load_profile(&f);
+        let permit = p.experimental_candidate_save.as_mut().unwrap();
+        match fault {
+            "principal" => permit.principal = "other".into(),
+            "tenant" => permit.tenant_key = "tenant/other".into(),
+            "revision" => permit.profile_revision = "other".into(),
+            "release" => permit.release_ref = "other".into(),
+            "expiry" => permit.expires_at_ms = 100,
+            "scope" => permit.environment_scope = "outside_workspace".into(),
+            "digest" => permit.policy_digest = "wrong".into(),
+            "allow_load" => permit.allow_load = false,
+            _ => {}
+        }
+        if fault == "missing" {
+            p.experimental_candidate_save = None;
+        }
+        let router = f.router(p, true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let seed: Arc<dyn SessionRepository> = Arc::new(
+            f.guard
+                .repository(budget())
+                .unwrap()
+                .with_joint_candidate_transactions(policy())
+                .unwrap()
+                .with_joint_transactions(),
+        );
+        let mut context = f.ctx("A", "checkpoint", "source");
+        context.intent_id = "seed".into();
+        context.source_runtime_id = Some("source".into());
+        context.target_runtime_id = None;
+        context.checkpoint_id = Some("existing-candidate".into());
+        crate::candidate_save::save(
+            &f.configurations["A"],
+            context,
+            seed.get("source").await.unwrap().unwrap(),
+            seed,
+            policy(),
+            100,
+            3000,
+        )
+        .await
+        .unwrap();
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let count = mutations(&f).len();
+        assert!(
+            app(&f, &router, true)
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request("existing-candidate", "not-admitted")
+                )
+                .await
+                .is_err(),
+            "{fault}"
+        );
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(count, mutations(&f).len(), "{fault}");
+    }
+}
+
+#[test]
+fn loaded_message_and_host_reopen_their_original_child_requests_after_process_death() {
+    for (mode, method) in [
+        ("loaded-message", "message.send"),
+        ("loaded-host-write", "thinkthread.write"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut input = process_load_input(root.path());
+        input["load_runtime"] = json!("loaded");
+        input["followup_message"] = json!("continue this live session");
+        std::fs::write(
+            root.path().join("input.json"),
+            serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+        wait_process(
+            root.path(),
+            start_process(root.path(), "load", false),
+            "load",
+        );
+        std::fs::write(
+            root.path().join("A/state.json.control"),
+            serde_json::to_vec(&json!({"gate_method":method})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("A/state.json.gate"), b"").unwrap();
+        let mut child = start_process(root.path(), mode, false);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !root.path().join("A/state.json.gate.reached").exists()
+            && std::time::Instant::now() < until
+        {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(root.path().join(format!("{mode}.log"))).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(root.path().join("A/state.json.gate.reached").exists());
+        assert!(std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status()
+            .unwrap()
+            .success());
+        child.wait().unwrap();
+        std::fs::remove_file(root.path().join("A/state.json.gate")).unwrap();
+        std::fs::write(root.path().join("A/state.json.control"), b"{}").unwrap();
+        wait_process(
+            root.path(),
+            start_process(root.path(), "resume", false),
+            "resume",
+        );
+        let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        let target:String=db.query_row("SELECT json_extract(target_json,'$.native_child_id') FROM joint_host_targets WHERE runtime_id='loaded'",[],|r|r.get(0)).unwrap();
+        let calls: Vec<Value> = std::fs::read_to_string(root.path().join("A/trace"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|v: &Value| v["method"] == method)
+            .collect();
+        let live: Vec<_> = calls
+            .iter()
+            .filter(|v| {
+                v["params"][if method == "message.send" {
+                    "recipientThinkthreadId"
+                } else {
+                    "thinkthreadId"
+                }] == target
+            })
+            .collect();
+        assert_eq!(live.len(), 1, "{mode}: {calls:?}");
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM joint_fences WHERE holder IS NOT NULL",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn loaded_child_cancel_keeps_same_target_and_checkpoint_boundary_rules() {
+    let (f, router, application, cp, k) = setup_async().await;
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "cancel-live"),
+        )
+        .await
+        .unwrap();
+    let repo = router.repository();
+    let session = repo.get("cancel-live").await.unwrap().unwrap();
+    control(&f, json!({"message_running":true}));
+    let config = f.configurations["A"].clone();
+    let create=serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"models":[],"allowSharedFs":false})).unwrap();
+    let owner = RootSessionOwner::new(config.clone(), create, "A".into(), 0, 0, 3000).unwrap();
+    let turn = owner
+        .admit_message(
+            f.ctx("A", "turn", "cancel-live"),
+            session.clone(),
+            serde_json::from_value(
+                json!({"runtime_id":"cancel-live","text":"pending loaded turn"}),
+            )
+            .unwrap(),
+            "loaded-cancel-turn".into(),
+            repo.clone(),
+        )
+        .await
+        .unwrap();
+    let client = config.connect().await.unwrap();
+    crate::durable_operation::DurableManagementOperation::new(&client, repo.clone())
+        .execute(turn.admission.clone(), "message")
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    router
+        .cancel_turn(
+            f.ctx("A", "cancel", "cancel-live"),
+            session,
+            Some("loaded-cancel-turn".into()),
+            repo.clone(),
+        )
+        .await
+        .unwrap();
+    let pending = repo
+        .get_joint_operation(turn.admission.clone())
+        .await
+        .unwrap()
+        .operation;
+    router.reconcile(pending, repo.clone()).await.unwrap();
+    let terminal = repo
+        .joint_turn_result(turn.admission)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(terminal.cancelled);
+    let target = repo
+        .host_repository()
+        .unwrap()
+        .host_target("cancel-live".into())
+        .await
+        .unwrap()
+        .0;
+    let cancels: Vec<_> = mutations(&f)
+        .into_iter()
+        .filter(|v| v["method"] == "message.cancel")
+        .collect();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        cancels[0]["params"]["recipientThinkthreadId"],
+        target.native_child_id
+    );
+    assert_eq!(candidate(&router, &k).await.state, "available");
+}
+#[tokio::test]
+async fn distinct_candidate_versions_keep_restore_fork_and_capture_chains_separate() {
+    let (f, router, application, first, k1) = setup_async().await;
+    let second = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap()
+        .checkpoint_id;
+    let k2 = router
+        .repository()
+        .get_joint_checkpoint(&second)
+        .await
+        .unwrap()
+        .unwrap();
+    let k2 = router
+        .repository()
+        .get_joint_binding(k2.binding)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert_ne!(k1.backing_id, k2.backing_id);
+    assert_ne!(k1.paired_checkpoint_id, k2.paired_checkpoint_id);
+    for (cp, k, id) in [(&first, &k1, "version-a"), (&second, &k2, "version-b")] {
+        application
+            .load_checkpoint(&SecurityContext::admin("operator"), load_request(cp, id))
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT request_json FROM joint_operations WHERE id=?1",
+                [format!("load:{id}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let request: JointPrepareRequest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            request.native[0].params["checkpointId"].as_str(),
+            k.paired_checkpoint_id.as_deref()
+        );
+        assert_eq!(
+            request.native[0].params["thinkthreadId"].as_str(),
+            k.backing_id.as_deref()
+        );
+        let binding = router
+            .repository()
+            .get(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .execution_backing
+            .joint()
+            .unwrap()
+            .clone();
+        let live = router
+            .repository()
+            .get_joint_binding(binding)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live.creation.candidate_load.unwrap().binding, k.binding);
+    }
+}
+
+#[test]
+fn load_compensation_process_windows_preserve_borrowed_pair_and_exact_cleanup_requests() {
+    for action in [
+        "compensation:checkpoint.remove:proof",
+        "compensation:live_stop",
+        "compensation:thinkthread.remove",
+        "compensation:backing_stop",
+    ] {
+        for phase in ["persisted", "sent", "response", "recorded"] {
+            let root = tempfile::tempdir().unwrap();
+            process_load_input(root.path());
+            let control = if action == "compensation:backing_stop" {
+                json!({"fail_method":"thinkthread.stop","fail_action":"backing_stop"})
+            } else {
+                json!({"capture_field":"sessionFormat","capture_value":{"id":"wrong","version":1},"backing_only":true})
+            };
+            std::fs::write(
+                root.path().join("A/state.json.control"),
+                serde_json::to_vec(&control).unwrap(),
+            )
+            .unwrap();
+            let marker = if phase == "sent" {
+                let mut configured = control.clone();
+                configured["gate_method"] = json!(match action {
+                    "compensation:checkpoint.remove:proof" => "checkpoint.remove",
+                    "compensation:thinkthread.remove" => "thinkthread.remove",
+                    _ => "thinkthread.stop",
+                });
+                configured["gate_action"] = json!(match action {
+                    "compensation:checkpoint.remove:proof" | "compensation:thinkthread.remove" =>
+                        "compensate_remove",
+                    "compensation:backing_stop" => "compensate_backing_stop",
+                    _ => "compensate_live_stop",
+                });
+                std::fs::write(
+                    root.path().join("A/state.json.control"),
+                    serde_json::to_vec(&configured).unwrap(),
+                )
+                .unwrap();
+                std::fs::write(root.path().join("A/state.json.gate"), b"").unwrap();
+                root.path().join("A/state.json.gate.reached")
+            } else {
+                std::fs::write(
+                    root.path().join("crash.json"),
+                    serde_json::to_vec(&json!({"action":action,"phase":phase})).unwrap(),
+                )
+                .unwrap();
+                root.path().join("crash.json.reached")
+            };
+            let mut child = start_process(root.path(), "load-blocked", phase != "sent");
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while !marker.exists() && std::time::Instant::now() < until {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "{action}/{phase}: {}",
+                    std::fs::read_to_string(root.path().join("load-blocked.log")).unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(marker.exists(), "{action}/{phase}");
+            assert!(std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .status()
+                .unwrap()
+                .success());
+            child.wait().unwrap();
+            for path in [
+                root.path().join("crash.json"),
+                root.path().join("A/state.json.gate"),
+            ] {
+                let _ = std::fs::remove_file(path);
+            }
+            std::fs::write(root.path().join("A/state.json.control"), b"{}").unwrap();
+            wait_process(
+                root.path(),
+                start_process(root.path(), "load-blocked", false),
+                "load-blocked",
+            );
+            let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+            assert_eq!(
+                db.query_row(
+                    "SELECT stage FROM joint_operations WHERE id='load:loaded'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "compensated",
+                "{action}/{phase}"
+            );
+            assert_eq!(
+                db.query_row("SELECT state FROM joint_candidates_v1", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "available"
+            );
+            let mut ids = BTreeSet::new();
+            for line in std::fs::read_to_string(root.path().join("A/trace"))
+                .unwrap()
+                .lines()
+            {
+                let v: Value = serde_json::from_str(line).unwrap();
+                if v["method"] != "operation.get" {
+                    if let Some(id) = v["params"]["operationId"].as_str() {
+                        assert!(ids.insert(id.to_owned()), "{action}/{phase}");
+                    }
+                }
+            }
+            let state: Value =
+                serde_json::from_slice(&std::fs::read(root.path().join("A/state.json")).unwrap())
+                    .unwrap();
+            assert_eq!(state["objects"].as_object().unwrap().len(), 2);
+            assert_eq!(state["checkpoints"].as_object().unwrap().len(), 2);
+            eprintln!("load cleanup action={action} phase={phase} stage=compensated borrowed_pair=preserved duplicate_mutations=0");
+        }
+    }
+}

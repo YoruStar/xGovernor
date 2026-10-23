@@ -34,7 +34,14 @@ impl RootSessionOwner {
             || !request.ext.is_empty()
             || request.entry != Default::default()
             || !session.capabilities.runtime.is_empty()
-            || !session.capabilities.sandbox.is_empty()
+            || session.capabilities.sandbox.iter().any(|c| {
+                !matches!(
+                    c,
+                    SandboxCapability::Exec
+                        | SandboxCapability::FileRead
+                        | SandboxCapability::FileWrite
+                )
+            })
         {
             return Err(unsupported_joint("message_profile"));
         }
@@ -50,7 +57,11 @@ impl RootSessionOwner {
         {
             return Err(unavailable("Message execution requires recovery"));
         }
-        let root = self.bound_root(&session, repository.clone()).await?;
+        let target = self.bound_target(&session, repository.clone()).await?;
+        if target.branch.is_none() && !session.capabilities.sandbox.is_empty() {
+            return Err(unsupported_joint("message_profile"));
+        }
+        let root = target.id;
         let client = self.connect().await?;
         let params = serde_json::to_value(sdk::MessageSendRequest {
             recipient_thinkthread_id: root,
@@ -92,6 +103,8 @@ impl RootSessionOwner {
             .map_err(|_| unavailable("Management close failed"))?;
         let admission = repository
             .prepare_joint_operation(JointPrepareRequest {
+                candidate_load: None,
+                load_host_policy: None,
                 candidate: None,
                 context,
                 binding,
@@ -150,7 +163,7 @@ impl RootSessionOwner {
             .get(&pending.request.source_id)
             .await?
             .ok_or_else(|| unavailable("Message Session missing"))?;
-        let root = match self.bound_root(&record, repository.clone()).await {
+        let target = match self.bound_target(&record, repository.clone()).await {
             Ok(root) => root,
             Err(error) => {
                 if let Some(terminal) = repository
@@ -162,6 +175,7 @@ impl RootSessionOwner {
                 return Err(error);
             }
         };
+        let root = target.id.clone();
         let (native, _) = &pending.native[0];
         let request: sdk::MessageSendRequest = serde_json::from_value(native.params.clone())
             .map_err(|_| unavailable("persisted Message invalid"))?;
@@ -182,23 +196,17 @@ impl RootSessionOwner {
                     })
                     .await
                     .map_err(|_| unavailable("Message readiness observation failed"))?;
-                if view.thinkthread_id != root
-                    || view.root_id != root
-                    || view.parent_id.is_some()
-                    || view.fs != self.config.fs_root
-                    || view.fs_branch_id.is_some()
-                {
+                if !target.matches(&view, &self.config.fs_root) {
                     return Err(unavailable("Message Root observation identity changed"));
                 }
-                if view.thinkthread_id == root
-                    && view.root_id == root
+                if target.matches(&view, &self.config.fs_root)
                     && (view.state.eq_ignore_ascii_case("stopped") || view.needs_recovery)
                 {
                     repository
                         .invalidate_joint_turn(pending.admission.clone())
                         .await?;
                 }
-                self.validate_view(&root, &view, true)?;
+                self.validate_bound_view(&target, &view, true)?;
             }
             let bridge = DurableManagementOperation::new(&client, repository.clone());
             let admitted = loop {
@@ -224,7 +232,7 @@ impl RootSessionOwner {
                             })
                             .await
                             .map_err(|_| unavailable("failed admission readiness unavailable"))?;
-                        self.validate_view(&root, &view, true)?;
+                        self.validate_bound_view(&target, &view, true)?;
                         client
                             .close()
                             .await
@@ -287,16 +295,15 @@ impl RootSessionOwner {
                     })
                     .await
                     .map_err(|_| unavailable("terminal Session readiness unavailable"))?;
-                if view.thinkthread_id != root
-                    || view.root_id != root
-                    || view.parent_id.is_some()
-                    || view.fs != self.config.fs_root
-                    || view.fs_branch_id.is_some()
-                {
+                if !target.matches(&view, &self.config.fs_root) {
                     return Err(unavailable("Message Root observation identity changed"));
                 }
                 if self
-                    .validate_view(&root, &view, message.state == sdk::MessageState::Completed)
+                    .validate_bound_view(
+                        &target,
+                        &view,
+                        message.state == sdk::MessageState::Completed,
+                    )
                     .is_err()
                     && view.state.eq_ignore_ascii_case("running")
                     && !view.needs_recovery

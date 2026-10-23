@@ -200,6 +200,8 @@ impl Fixture {
             timeout_settlement_declared: false,
         };
         let target = HostTargetV1 {
+            logical_root_id: None,
+            root_binding_generation: None,
             schema_version: 1,
             public_runtime_id: "live".into(),
             live_binding: binding,
@@ -1573,6 +1575,8 @@ async fn durable_claim_survives_process_exit_and_fences_turn_and_capture() {
             c.checkpoint_id = Some("checkpoint".into());
         }
         let mut request = JointPrepareRequest {
+            candidate_load: None,
+            load_host_policy: None,
             candidate: None,
             context: c,
             binding: f.target.live_binding.clone(),
@@ -1888,6 +1892,8 @@ fn close_request(f: &Fixture, id: &str) -> JointPrepareRequest {
     let mut context = f.context(id);
     context.operation = "close".into();
     JointPrepareRequest {
+        candidate_load: None,
+        load_host_policy: None,
         candidate: None,
         context,
         binding: f.target.live_binding.clone(),
@@ -2769,6 +2775,7 @@ mod execution_profiles {
             "experiment_allowlist":[{"approval_ref":"research/approval","principal":"fixture","tenant_key":"tenant/a","profile_revision":"fixed","release_ref":"alpha13","workload":"research","capability_subset":operations,"expires_at_ms":1000}]
         })).unwrap();
         let manifest = DeploymentManifest {
+            candidate_startup: None,
             host_sha256: host_bytes_digest(&std::fs::read(&f.config.host_executable).unwrap()),
             owner_kind: p.owner_kind.clone(),
             runtime_kind: p.runtime_kind.clone(),
@@ -3367,6 +3374,8 @@ async fn candidate_root_holds_preserve_host_writes_after_publication_and_reopen(
     context.checkpoint_id = Some("saved-public".into());
     let first = native(0, "source_capture", "checkpoint.create", "native-child");
     let prepared = JointPrepareRequest {
+        candidate_load: None,
+        load_host_policy: None,
         context,
         binding: binding.clone(),
         root_id: "native-root".into(),

@@ -4,15 +4,15 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use xgovernor_core::*;
 
-fn failure() -> SessionDomainError {
+pub(crate) fn failure() -> SessionDomainError {
     SessionDomainError::Unavailable {
         message: "candidate operation requires reconciliation".into(),
     }
 }
-fn value<T: serde::Serialize>(v: &T) -> Result<Value, SessionDomainError> {
+pub(crate) fn value<T: serde::Serialize>(v: &T) -> Result<Value, SessionDomainError> {
     serde_json::to_value(v).map_err(|_| failure())
 }
-fn native(
+pub(crate) fn native(
     client: &sdk::ThinkThreadClient,
     seq: u32,
     action: &str,
@@ -22,7 +22,7 @@ fn native(
     compensation: bool,
 ) -> Result<JointNativeIntent, SessionDomainError> {
     let uuid = uuid::Uuid::new_v4().to_string();
-    let checkpoint = method.starts_with("checkpoint.");
+    let checkpoint = method.starts_with("checkpoint.") || method == "thinkthread.restore";
     Ok(JointNativeIntent {
         journal: Some(JointStepIdentityV1 {
             schema_version: 1,
@@ -57,7 +57,7 @@ fn native(
         compensation,
     })
 }
-fn validate_view(
+pub(crate) fn validate_view(
     v: &sdk::ThinkThreadView,
     id: &str,
     root: &str,
@@ -186,6 +186,8 @@ pub(crate) async fn save(
     };
     let source_runtime_id = session.runtime_id.clone();
     let request = JointPrepareRequest {
+        candidate_load: None,
+        load_host_policy: None,
         candidate: Some(JointCandidatePrepareV1 {
             schema_version: 1,
             source_snapshot: session,
@@ -452,7 +454,10 @@ async fn run(
     result
 }
 
-async fn retain_unconfirmed(repo: &Arc<dyn SessionRepository>, admission: &JointAdmission) {
+pub(crate) async fn retain_unconfirmed(
+    repo: &Arc<dyn SessionRepository>,
+    admission: &JointAdmission,
+) {
     let Ok(current) = repo.get_joint_operation(admission.clone()).await else {
         return;
     };
@@ -472,6 +477,20 @@ async fn retain_unconfirmed(repo: &Arc<dyn SessionRepository>, admission: &Joint
     {
         return;
     }
+    if current.operation.request.candidate_load.is_some()
+        && current.operation.native.last().is_some_and(|(_, outcome)| {
+            outcome.as_ref().is_some_and(|o| {
+                matches!(
+                    o.state,
+                    NativeOperationState::Completed
+                        | NativeOperationState::Failed
+                        | NativeOperationState::NotSent
+                )
+            })
+        })
+    {
+        return;
+    }
     if let Some((native, _)) = current.operation.native.last() {
         let _ = observe(
             repo,
@@ -488,7 +507,7 @@ async fn retain_unconfirmed(repo: &Arc<dyn SessionRepository>, admission: &Joint
     }
 }
 
-async fn not_sent(
+pub(crate) async fn not_sent(
     repo: &Arc<dyn SessionRepository>,
     a: &JointAdmission,
     n: &JointNativeIntent,
@@ -509,7 +528,7 @@ async fn not_sent(
     .await
 }
 
-async fn step(
+pub(crate) async fn step(
     client: &sdk::ThinkThreadClient,
     repo: &Arc<dyn SessionRepository>,
     a: &JointAdmission,
@@ -619,11 +638,12 @@ async fn step(
         match response {
             Ok((handle, result)) => {
                 handle_matches(n, &handle)?;
-                let state = if n.method.starts_with("checkpoint.") {
-                    result["state"].as_str().ok_or_else(failure)?.to_owned()
-                } else {
-                    "accepted".into()
-                };
+                let state =
+                    if n.method.starts_with("checkpoint.") || n.method == "thinkthread.restore" {
+                        result["state"].as_str().ok_or_else(failure)?.to_owned()
+                    } else {
+                        "accepted".into()
+                    };
                 observe(repo, a, n, "response", &state, result, None, None, None).await?;
             }
             Err(error) => {
@@ -761,7 +781,43 @@ async fn step(
         let j = n.journal.as_ref().ok_or_else(failure)?;
         let mut capture = None;
         let mut fresh = None;
-        if n.method == "checkpoint.create" {
+        if n.method == "thinkthread.restore" {
+            let v = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: j.target.id.clone(),
+                })
+                .await
+                .map_err(|_| failure())?;
+            validate_view(&v, &j.target.id, &c.native_root_id, &config.fs_root, false)?;
+            if result["kind"] != "restored"
+                || result["checkpointId"] != n.params["checkpointId"]
+                || result["thinkthreadId"] != j.target.id
+                || result["contentRevision"] != value(&v.content_revision)?
+                || result["resolvedIfContentRevision"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_none_or(|old| v.content_revision.0 <= old)
+                || v.restored_from_checkpoint_id.as_deref() != n.params["checkpointId"].as_str()
+                || v.last_restore_request_id.as_deref() != Some(&j.domain_request_id)
+                || !v.state.eq_ignore_ascii_case("stopped")
+            {
+                observe(
+                    repo,
+                    a,
+                    n,
+                    "verification",
+                    "succeeded",
+                    result,
+                    Some(value(&v)?),
+                    None,
+                    Some("main_effect_identity_mismatch".into()),
+                )
+                .await?;
+                return current_outcome(repo, a, n).await;
+            }
+            fresh = Some(value(&v)?);
+        } else if n.method == "checkpoint.create" {
             if result["kind"] != "created"
                 || result["checkpointId"].as_str().is_none_or(str::is_empty)
             {
@@ -1042,7 +1098,7 @@ async fn step(
     .await?;
     current_outcome(repo, a, n).await
 }
-async fn current_outcome(
+pub(crate) async fn current_outcome(
     repo: &Arc<dyn SessionRepository>,
     a: &JointAdmission,
     n: &JointNativeIntent,
@@ -1088,6 +1144,28 @@ async fn dispatch(
             )
             .await
             .map(|r| (r.operation, serde_json::to_value(r.request).unwrap())),
+        "thinkthread.restore" => {
+            let mut params = n.params.clone();
+            if params["ifContentRevision"] != json!({"kind":"current"}) {
+                return Err(sdk::ManagementError::Configuration(
+                    "invalid restore selector".into(),
+                ));
+            }
+            params
+                .as_object_mut()
+                .ok_or_else(|| sdk::ManagementError::Configuration("invalid restore".into()))?
+                .remove("ifContentRevision");
+            client
+                .thinkthreads()
+                .restore_current_with_operation(
+                    n.operation_id.clone(),
+                    serde_json::from_value(params).map_err(|_| {
+                        sdk::ManagementError::Configuration("invalid restore".into())
+                    })?,
+                )
+                .await
+                .map(|r| (r.operation, serde_json::to_value(r.request).unwrap()))
+        }
         "checkpoint.remove" => client
             .checkpoints()
             .remove_with_operation(
@@ -1147,7 +1225,7 @@ async fn query(
     n: &JointNativeIntent,
     c: &JointCandidatePrepareV1,
 ) -> Result<(String, Value, Option<Value>), SessionDomainError> {
-    if n.method.starts_with("checkpoint.") {
+    if n.method.starts_with("checkpoint.") || n.method == "thinkthread.restore" {
         let request = client
             .checkpoints()
             .get_request(sdk::CheckpointRequestGetRequest {
@@ -1166,6 +1244,8 @@ async fn query(
             || request.kind
                 != if n.method == "checkpoint.create" {
                     sdk::CheckpointRequestKind::Create
+                } else if n.method == "thinkthread.restore" {
+                    sdk::CheckpointRequestKind::Restore
                 } else {
                     sdk::CheckpointRequestKind::Remove
                 }
@@ -1176,9 +1256,13 @@ async fn query(
             .as_str()
             .ok_or_else(failure)?
             .to_owned();
+        let mut result = value(&request.result)?;
+        if n.method == "thinkthread.restore" && result.is_object() {
+            result["resolvedIfContentRevision"] = value(&request.resolved_if_content_revision)?;
+        }
         Ok((
             state,
-            value(&request.result)?,
+            result,
             request.error.as_ref().map(value).transpose()?,
         ))
     } else {
@@ -1200,7 +1284,7 @@ async fn query(
         ))
     }
 }
-async fn observe(
+pub(crate) async fn observe(
     repo: &Arc<dyn SessionRepository>,
     a: &JointAdmission,
     n: &JointNativeIntent,
@@ -1239,7 +1323,8 @@ async fn observe(
     let identity = host_digest(
         &json!({"origin":origin,"state":state,"result":result,"fresh":fresh,"capture":capture}),
     );
-    let settled = state == "succeeded"
+    let settled = origin == "verification"
+        && state == "succeeded"
         && blocker.is_none()
         && (n.effect == NativeEffect::Remove || fresh.is_some())
         && (n.method != "checkpoint.create" || capture.is_some());
@@ -1409,7 +1494,7 @@ async fn compensate(
 }
 
 #[cfg(test)]
-async fn boundary(phase: &str, native: &JointNativeIntent) {
+pub(crate) async fn boundary(phase: &str, native: &JointNativeIntent) {
     if std::env::var_os("XG_SAVE_CRASH_CONTROL").is_none() {
         return;
     }
@@ -1418,17 +1503,27 @@ async fn boundary(phase: &str, native: &JointNativeIntent) {
     } else {
         native.journal.as_ref().unwrap().logical_action.clone()
     };
+    if native.compensation && native.method == "thinkthread.stop" {
+        if let Some(j) = &native.journal {
+            if j.logical_action == "compensate_backing_stop" {
+                action = "compensation:backing_stop".into();
+            }
+            if j.logical_action == "compensate_live_stop" {
+                action = "compensation:live_stop".into();
+            }
+        }
+    }
     if native.compensation && native.method == "checkpoint.remove" {
         let path = std::env::var("XG_NATIVE_SAVE_CONFIG").unwrap();
         let input: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let db = rusqlite::Connection::open(input["database"].as_str().unwrap()).unwrap();
-        let proof:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidates_v1 WHERE source_proof_checkpoint_id=?1)",[&native.journal.as_ref().unwrap().target.id],|r|r.get(0)).unwrap();
+        let proof:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidate_allocations_v1 WHERE allocation_key='proof' AND native_id=?1)",[&native.journal.as_ref().unwrap().target.id],|r|r.get(0)).unwrap();
         action.push_str(if proof { ":proof" } else { ":retained" });
     }
     crash_boundary(phase, &action, &native.operation_id).await;
 }
 #[cfg(test)]
-async fn publication_boundary() {
+pub(crate) async fn publication_boundary() {
     crash_boundary("published", "publication", "").await;
 }
 #[cfg(test)]
@@ -1449,6 +1544,13 @@ async fn crash_boundary(phase: &str, action: &str, uuid: &str) {
     for _ in 0..1500 {
         if !std::path::Path::new(&path).exists() {
             return;
+        }
+        if let Ok(raw) = std::fs::read(&path) {
+            if serde_json::from_slice::<Value>(&raw)
+                .is_ok_and(|next| next["phase"] != phase || next["action"] != action)
+            {
+                return;
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

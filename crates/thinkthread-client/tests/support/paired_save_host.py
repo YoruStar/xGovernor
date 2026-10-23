@@ -1,5 +1,7 @@
 #!/usr/bin/python3
 """Typed Management transport with durable fixture operations and private children."""
+import base64
+import hashlib
 import fcntl
 import json
 import os
@@ -46,6 +48,7 @@ while True:
         if os.path.exists(state_path+".control"):
             with open(state_path+".control") as inp: control=json.load(inp)
         checked=False
+        action=None
         if p.get("operationId") and method!="operation.get" and os.environ.get("XG_TEST_DB"):
             db=sqlite3.connect(os.environ["XG_TEST_DB"])
             if method=="message.cancel":
@@ -54,7 +57,8 @@ while True:
                 row=db.execute("SELECT n.intent_json,n.outcome_json,o.request_json FROM joint_native_steps n JOIN joint_operations o ON o.id=n.intent_id WHERE n.operation_id=?",[p["operationId"]]).fetchone()
             assert row is not None
             identity,outcome,prepared=(json.loads(v) for v in row)
-            if prepared.get("candidate"):
+            action=(identity.get("journal") or {}).get("logical_action")
+            if prepared.get("candidate") or prepared.get("candidate_load"):
                 assert identity["method"]==method and identity["operation_id"]==p["operationId"] and identity["digest"]==p["operationDigest"]
                 assert identity["params"]=={k:v for k,v in p.items() if k not in ("operationId","operationDigest")}
                 assert outcome["state"]=="unknown"
@@ -68,7 +72,7 @@ while True:
         checkpoint_role="proof" if state.get("checkpoints",{}).get(p.get("checkpointId"),{}).get("sourceThinkthreadId")==root_id else "retained"
         result=None; error=None; operation=p.get("operationId")
         handle=dict(scope="thinkthread",operationId=operation,operationDigest=p.get("operationDigest"))
-        fail = control.get("fail_method")==method and (not control.get("fail_backing_only") or p.get("thinkthreadId")!=root_id)
+        fail = control.get("fail_method")==method and (not control.get("fail_action") or control["fail_action"]==action) and (not control.get("fail_backing_only") or p.get("thinkthreadId")!=root_id)
         if fail:
             code=control.get("failure_code","ExecutionFailed")
             attempted="attempted-"+operation
@@ -77,8 +81,8 @@ while True:
                 state["objects"][attempted]=view(attempted,"Stopped",root_id,"partial-branch-"+operation)
             error=dict(code=code,message="injected terminal failure",retryable=False,delivery="accepted",details=details if method=="thinkthread.fork" else None)
             state["operations"][operation]=dict(operation=handle,method=method,state="failed",acceptedAt="2026-01-01T00:00:00Z",error=error)
-            if method=="checkpoint.create":
-                r=request(operation,"create",None,"failed");r["error"]={"code":error["code"],"message":error["message"]}
+            if method in ("checkpoint.create","thinkthread.restore"):
+                r=request(operation,"create" if method=="checkpoint.create" else "restore",None,"failed");r["error"]={"code":error["code"],"message":error["message"]}
                 state["requests"][r["requestId"]]=r
             control.pop("fail_method")
             with open(state_path+".control","w") as out:json.dump(control,out)
@@ -106,6 +110,7 @@ while True:
         elif method=="thinkthread.fork":
             identity="child-"+operation; branch="branch-"+operation
             state["objects"][identity]=view(identity,"Ready",p["parentThinkthreadId"],branch)
+            state["objects"][identity]["derivation"]["sourceThinkthreadId"]=p["sourceThinkthreadId"]
             result=dict(operation=handle,thinkthreadId=identity,sourceThinkthreadId=p["sourceThinkthreadId"],parentThinkthreadId=p["parentThinkthreadId"],state="ready",fs="private",fsBranchId=branch)
         elif method in ("thinkthread.stop","thinkthread.remove"):
             targets=[]
@@ -114,14 +119,24 @@ while True:
                 else: state["objects"].pop(identity,None)
                 targets.append(dict(thinkthreadId=identity,changed=True,accepted=True,status="stopped" if method.endswith("stop") else "removed"))
             result=dict(operation=handle,targets=targets)
+        elif method=="thinkthread.restore":
+            v=state["objects"][p["thinkthreadId"]]
+            previous=v["contentRevision"]
+            v["contentRevision"]=str(int(previous)+1)
+            v.update(state="Stopped",restoredFromCheckpointId=p["checkpointId"],lastRestoreRequestId="req-"+operation)
+            r=request(operation,"restore",dict(kind="restored",checkpointId=p["checkpointId"],thinkthreadId=p["thinkthreadId"],contentRevision=v["contentRevision"]))
+            r["resolvedIfContentRevision"]=previous
+            state["requests"][r["requestId"]]=r
+            result=dict(operation=handle,request=request(operation,"restore",None,"accepted"))
         elif method=="checkpoint.create":
             identity="ckpt-"+operation; target=p["thinkthreadId"]; v=state["objects"][target]
             r=request(operation,"create",dict(kind="created",checkpointId=identity))
             state["requests"][r["requestId"]]=r
-            state["checkpoints"][identity]=dict(id=identity,sourceThinkthreadId=target,sourcePresent=True,createdAtUnixMs="1",state="available",sourceContentRevision="1",sourceFsKind="private" if "fsBranchId" in v else "direct",sessionFormat=dict(id="fixture-native",version=1),boundary="terminal",sessionArtifactDigest="b"*64,sessionArtifactBytes="12",fsSnapshotId="snapshot-"+operation,fsLogicalBytes="1",createdByRequestId=r["requestId"],label=None)
+            state["checkpoints"][identity]=dict(id=identity,sourceThinkthreadId=target,sourcePresent=True,createdAtUnixMs="1",state="available",sourceContentRevision=v["contentRevision"],sourceFsKind="private" if "fsBranchId" in v else "direct",sessionFormat=dict(id="fixture-native",version=1),boundary="terminal",sessionArtifactDigest="b"*64,sessionArtifactBytes="12",fsSnapshotId="snapshot-"+operation,fsLogicalBytes="1",createdByRequestId=r["requestId"],label=None)
             result=dict(operation=handle,request=request(operation,"create",dict(kind="created",checkpointId=identity),"accepted"))
         elif method=="checkpoint.get":
-            result=dict(state["checkpoints"][p["checkpointId"]])
+            result=dict(state["checkpoints"].get(p["checkpointId"],{}))
+            if not result: error=dict(code="CheckpointNotFound",message="missing",retryable=False,delivery="not_sent")
             field=control.get("capture_field")
             if field and (not control.get("backing_only") or result["sourceThinkthreadId"]!=root_id): result[field]=control.get("capture_value","mismatch")
         elif method=="checkpoint.request.get":
@@ -131,8 +146,9 @@ while True:
             if sequence:
                 counts=state.setdefault("domain_queries",{});index=counts.get(p["requestId"],0)
                 r["state"]=sequence[min(index,len(sequence)-1)];counts[p["requestId"]]=index+1
-            if "request_result" in control and r["kind"]=="create":r["result"]=control["request_result"]
+            if "request_result" in control and (r["kind"]=="create" or control.get("restore_result")):r["result"]=control["request_result"]
             if control.get("request_not_found"):error=dict(code="CheckpointRequestNotFound",message="unknown request",retryable=False,delivery="not_sent")
+            if "restore_result_value" in control and r["kind"]=="restore": r["result"]=control["restore_result_value"]
             result=dict(request=r,continuationMessage=None,continuationRecovery=None,recoveryBlocker=None)
         elif method=="checkpoint.remove":
             state["checkpoints"].pop(p["checkpointId"],None)
@@ -143,6 +159,23 @@ while True:
             result=state["operations"].get(p["operationId"])
             if result is not None and result["method"]=="thinkthread.stop" and control.get("stop_domain"):
                 result=dict(result);result["state"]=control["stop_domain"]
+        elif method=="thinkthread.read":
+            data=base64.b64decode(state.setdefault("files",{}).setdefault(p["thinkthreadId"],{}).get(p["path"],""))
+            frame(req,dict(thinkthreadId=p["thinkthreadId"],bytesRead=len(data)))
+            if data: sys.stdout.buffer.write(struct.pack(">I",len(data))+data)
+            sys.stdout.buffer.write(struct.pack(">I",0));sys.stdout.buffer.flush()
+            continue
+        elif method=="thinkthread.write":
+            data=bytearray()
+            while True:
+                length=struct.unpack(">I",sys.stdin.buffer.read(4))[0]
+                if length==0:break
+                data.extend(sys.stdin.buffer.read(length))
+            assert len(data)==p["byteLength"] and hashlib.sha256(data).hexdigest()==p["sha256"]
+            state.setdefault("files",{}).setdefault(p["thinkthreadId"],{})[p["path"]]=base64.b64encode(data).decode()
+            result=dict(operation=handle,thinkthreadId=p["thinkthreadId"],bytesWritten=len(data))
+        elif method=="thinkthread.exec":
+            result=dict(operation=handle,thinkthreadId=p["thinkthreadId"],reason="exited",code=0,stdoutBase64=base64.b64encode(b"fixture exec").decode(),stderrBase64="")
         elif method=="message.cancel":
             message=state["messages"][p["messageId"]];message.update(state="cancelled",replyText=None,replyTruncated=False,completedAtUnixMs="2")
             result=dict(operation=handle,message=message)
@@ -162,10 +195,13 @@ while True:
                 result["result"]=control.get("operation_result")
         if operation and result is not None and method!="operation.get":
             raw={k:v for k,v in result.items() if k!="operation"}
-            state["operations"][operation]=dict(operation=handle,method=method,state="succeeded",acceptedAt="2026-01-01T00:00:00Z",result=raw)
+            state["operations"][operation]=dict(operation=handle,method=method,state="succeeded",acceptedAt="2026-01-01T00:00:00Z",completedAt="2026-01-01T00:00:01Z",result=raw)
+            if control.get("fault_action")==action and "fault_result" in control:
+                if method in ("checkpoint.create","thinkthread.restore"):state["requests"]["req-"+operation]["result"]=control["fault_result"]
+                else:state["operations"][operation]["result"]=control["fault_result"]
         with open(state_path,"w") as out: json.dump(state,out)
         target=p.get("thinkthreadId",p.get("sourceThinkthreadId",(p.get("thinkthreadIds") or [""])[0]))
-        if control.get("gate_method")==method and (not control.get("gate_target") or (control["gate_target"]=="root")== (target==root_id)) and (not control.get("gate_checkpoint_role") or control["gate_checkpoint_role"]==checkpoint_role):
+        if control.get("gate_method")==method and (not control.get("gate_action") or control["gate_action"]==action) and (not control.get("gate_target") or (control["gate_target"]=="root")== (target==root_id)) and (not control.get("gate_checkpoint_role") or control["gate_checkpoint_role"]==checkpoint_role):
             gate=state_path+".gate"
             with open(gate+".reached","w") as out:json.dump(dict(method=method,params=p,result=result,error=error),out)
             if control.get("release_gate_lock"):fcntl.flock(lock,fcntl.LOCK_UN)

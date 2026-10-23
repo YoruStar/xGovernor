@@ -186,4 +186,5 @@ mod profile_tests;
 #[path = "tests/root_owner.rs"]
 mod root_owner_tests;
 
+mod candidate_load;
 mod candidate_save;

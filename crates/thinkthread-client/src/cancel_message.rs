@@ -30,6 +30,21 @@ impl RootSessionOwner {
         {
             return Err(unsupported_joint("cancel_profile"));
         }
+        let binding = session.execution_backing.joint().ok_or_else(unresolved)?;
+        if repository
+            .get_joint_binding(binding.clone())
+            .await?
+            .is_some_and(|b| b.creation.candidate_load.is_some())
+        {
+            let current = repository
+                .get(&session.runtime_id)
+                .await?
+                .ok_or_else(unresolved)?;
+            if current.execution_backing.joint() != Some(binding) {
+                return Err(identity_mismatch());
+            }
+            self.bound_target(&current, repository.clone()).await?;
+        }
         let Some(turn) = repository
             .prepare_joint_cancel(context, session, turn_id)
             .await?
@@ -83,6 +98,14 @@ impl RootSessionOwner {
         message_id: &str,
         repository: Arc<dyn SessionRepository>,
     ) -> Result<(), SessionDomainError> {
+        let record = repository
+            .get(&pending.request.source_id)
+            .await?
+            .ok_or_else(unresolved)?;
+        let target = self.bound_target(&record, repository.clone()).await?;
+        if pending.request.native[0].params["recipientThinkthreadId"] != target.id {
+            return Err(identity_mismatch());
+        }
         let Some(mut control) = repository
             .joint_cancel_control(pending.admission.clone())
             .await?

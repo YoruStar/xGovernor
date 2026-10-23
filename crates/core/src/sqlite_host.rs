@@ -66,6 +66,7 @@ fn validate_target(
     tx: &Transaction<'_>,
     t: &HostTargetV1,
     p: &HostCapabilityPolicyV1,
+    allow_running: bool,
 ) -> Result<()> {
     p.validate()?;
     if t.schema_version != 1
@@ -74,6 +75,8 @@ fn validate_target(
         || t.native_child_id.is_empty()
         || t.branch_id.is_empty()
         || t.native_child_id == t.root_id
+        || t.logical_root_id.as_ref().is_some_and(|id| id.is_empty())
+        || t.logical_root_id.is_some() != t.root_binding_generation.is_some()
         || t.owner_ref != t.tenant_key
         || t.deployment_id != p.deployment_id
         || t.live_binding.configuration_revision != p.configuration_revision
@@ -83,8 +86,8 @@ fn validate_target(
     {
         return Err(conflict("invalid or unsupported exact Host target"));
     }
-    let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings b ON s.binding_id=b.id JOIN joint_roots r ON r.id=b.root_id JOIN joint_bindings rb ON rb.id=r.binding_id JOIN joint_host_roots hr ON hr.binding_id=rb.id WHERE s.runtime_id=?1 AND s.binding_id=?2 AND b.state='active' AND b.generation=?3 AND b.tenant_key=?4 AND b.owner_kind=?5 AND b.revision=?6 AND b.root_id=?7 AND r.binding_id=?8 AND rb.state='active' AND hr.generation=?9 AND r.owner_kind=b.owner_kind AND r.revision=b.revision AND r.tenant_key=b.tenant_key AND s.status IN ('idle','failed'))",
-        params![t.public_runtime_id,t.live_binding.binding_id,t.binding_generation,t.tenant_key,t.live_binding.owner_kind,t.live_binding.configuration_revision,t.root_id,t.root_binding_id,t.root_runtime_generation], |r| r.get(0))?;
+    let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_sessions s JOIN joint_bindings b ON s.binding_id=b.id JOIN joint_roots r ON r.id=b.root_id JOIN joint_bindings rb ON rb.id=r.binding_id JOIN joint_host_roots hr ON hr.binding_id=rb.id WHERE s.runtime_id=?1 AND s.binding_id=?2 AND b.state='active' AND b.generation=?3 AND b.tenant_key=?4 AND b.owner_kind=?5 AND b.revision=?6 AND b.root_id=?7 AND r.binding_id=?8 AND rb.state='active' AND hr.generation=?9 AND r.owner_kind=b.owner_kind AND r.revision=b.revision AND r.tenant_key=b.tenant_key AND (s.status IN ('idle','failed') OR (?10 AND s.status='running')))",
+        params![t.public_runtime_id,t.live_binding.binding_id,t.binding_generation,t.tenant_key,t.live_binding.owner_kind,t.live_binding.configuration_revision,t.logical_root(),t.root_binding_id,t.root_runtime_generation,allow_running], |r| r.get(0))?;
     if !good {
         return Err(conflict("Host target is not an active owned live binding"));
     }
@@ -93,6 +96,11 @@ fn validate_target(
         [&t.root_binding_id],
         |r| r.get(0),
     )?;
+    if t.root_binding_generation
+        .is_some_and(|g| g != root_binding_generation)
+    {
+        return Err(conflict("Host Root binding generation mismatch"));
+    }
     for (binding, generation, kind, id) in [
         (
             &t.root_binding_id,
@@ -113,10 +121,16 @@ fn validate_target(
             &t.branch_id,
         ),
     ] {
-        let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND root_id=?3 AND kind=?4 AND native_id=?5 AND absent=0)",params![binding,generation,t.root_id,kind,id],|r|r.get(0))?;
+        let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND root_id=?3 AND kind=?4 AND native_id=?5 AND absent=0)",params![binding,generation,t.logical_root(),kind,id],|r|r.get(0))?;
         if !good {
             return Err(conflict("Host target object ownership mismatch"));
         }
+    }
+    let host_holds: u64 = tx.query_row("SELECT count(*) FROM joint_refs r JOIN joint_host_intents h ON h.intent_id=r.public_id JOIN joint_operations o ON o.id=h.intent_id WHERE r.kind='host_hold' AND r.binding_id=?1 AND json_extract(h.body,'$.prepared.target.root_binding_id')=r.binding_id AND json_extract(h.body,'$.access.admission.intent_id')=o.id AND json_extract(h.body,'$.cleanup_state')!='done'",[&t.root_binding_id],|r|r.get(0))?;
+    if crate::sqlite_candidate::unprotected_refs(tx, &t.live_binding.binding_id)? > 1
+        || crate::sqlite_candidate::unprotected_refs(tx, &t.root_binding_id)? > 1 + host_holds
+    {
+        return Err(conflict("Host target has unexplained references"));
     }
     let body: String = tx.query_row(
         "SELECT body FROM joint_sessions WHERE runtime_id=?1",
@@ -197,7 +211,7 @@ fn check(tx: &Transaction<'_>, a: &HostAccessTokenV1, active: bool) -> Result<Ho
             return Err(conflict("Host operation is not active"));
         }
         check_fences(tx, &request, &a.admission)?;
-        validate_target(tx, &h.prepared.target, &h.prepared.policy)?;
+        validate_target(tx, &h.prepared.target, &h.prepared.policy, false)?;
         let (target, policy): (String, String) = tx.query_row(
             "SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id=?1",
             [&h.prepared.target.public_runtime_id],
@@ -352,6 +366,41 @@ fn verify_request(p: &HostPreparedV1) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn register_host_target_tx(
+    tx: &Transaction<'_>,
+    target: &HostTargetV1,
+    policy: &HostCapabilityPolicyV1,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO joint_host_roots VALUES(?1,1)",
+        [&target.root_binding_id],
+    )?;
+    validate_target(tx, target, policy, false)?;
+    let old: Option<(String, String)> = tx
+        .query_row(
+            "SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id=?1",
+            [&target.public_runtime_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some(old) = old {
+        return if old == (encode(&target)?, encode(&policy)?) {
+            Ok(())
+        } else {
+            Err(conflict("Host target registration is immutable"))
+        };
+    }
+    tx.execute(
+        "INSERT INTO joint_host_targets VALUES(?1,?2,?3)",
+        params![target.public_runtime_id, encode(&target)?, encode(&policy)?],
+    )?;
+    tx.execute(
+        "INSERT INTO joint_host_workspace VALUES(?1,?2,0,0,NULL,NULL)",
+        params![target.live_binding.binding_id, target.binding_generation],
+    )?;
+    Ok(())
+}
+
 #[async_trait]
 impl HostRepository for SqliteSessionRepository {
     async fn register_host_target(
@@ -359,37 +408,8 @@ impl HostRepository for SqliteSessionRepository {
         target: HostTargetV1,
         policy: HostCapabilityPolicyV1,
     ) -> std::result::Result<(), SessionDomainError> {
-        self.joint_transaction(move |tx| {
-            tx.execute(
-                "INSERT OR IGNORE INTO joint_host_roots VALUES(?1,1)",
-                [&target.root_binding_id],
-            )?;
-            validate_target(tx, &target, &policy)?;
-            let old: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id=?1",
-                    [&target.public_runtime_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some(old) = old {
-                return if old == (encode(&target)?, encode(&policy)?) {
-                    Ok(())
-                } else {
-                    Err(conflict("Host target registration is immutable"))
-                };
-            }
-            tx.execute(
-                "INSERT INTO joint_host_targets VALUES(?1,?2,?3)",
-                params![target.public_runtime_id, encode(&target)?, encode(&policy)?],
-            )?;
-            tx.execute(
-                "INSERT INTO joint_host_workspace VALUES(?1,?2,0,0,NULL,NULL)",
-                params![target.live_binding.binding_id, target.binding_generation],
-            )?;
-            Ok(())
-        })
-        .await
+        self.joint_transaction(move |tx| register_host_target_tx(tx, &target, &policy))
+            .await
     }
     async fn host_target(
         &self,
@@ -402,7 +422,7 @@ impl HostRepository for SqliteSessionRepository {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let (t, p) = (decode(&t)?, decode(&p)?);
-            validate_target(tx, &t, &p)?;
+            validate_target(tx, &t, &p, true)?;
             Ok((t, p))
         })
         .await
@@ -412,7 +432,7 @@ impl HostRepository for SqliteSessionRepository {
         prepared: HostPreparedV1,
     ) -> std::result::Result<HostAccessTokenV1, SessionDomainError> {
         self.joint_transaction(move |tx| {
-            verify_request(&prepared)?; validate_target(tx,&prepared.target,&prepared.policy)?;
+            verify_request(&prepared)?; validate_target(tx,&prepared.target,&prepared.policy,false)?;
             let t=&prepared.target; let c=&prepared.context;
             let configured:(String,String)=tx.query_row("SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id=?1",[&t.public_runtime_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
             if configured!=(encode(t)?,encode(&prepared.policy)?) {return Err(conflict("Host configuration differs from registration"));}
@@ -420,14 +440,14 @@ impl HostRepository for SqliteSessionRepository {
             if exists {let old=load(tx,&c.intent_id)?; return if encode(&old.prepared)?==encode(&prepared)? {Ok(old.access)}else{Err(conflict("Host replay input changed"))};}
             let (count,bytes):(u32,u64)=tx.query_row("SELECT count(*),coalesce(sum(bytes),0) FROM joint_host_allocations WHERE owner=?1 AND state!='released'",[&t.owner_ref],|r|Ok((r.get(0)?,r.get(1)?)))?;
             if count>=prepared.policy.max_inflight || bytes.checked_add(prepared.request.reserved_bytes()).is_none_or(|n|n>prepared.policy.max_reserved_bytes) {return Err(SessionDomainError::QuotaExceeded {scope:"host_resources".into(),limit:prepared.policy.max_inflight}.into());}
-            let (root_epoch,holder):(u64,Option<String>)=tx.query_row("SELECT epoch,holder FROM joint_fences WHERE kind='root' AND id=?1",[&t.root_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (root_epoch,holder):(u64,Option<String>)=tx.query_row("SELECT epoch,holder FROM joint_fences WHERE kind='root' AND id=?1",[t.logical_root()],|r|Ok((r.get(0)?,r.get(1)?)))?;
             if holder.is_some() {return Err(conflict("Host Root is fenced"));}
-            tx.execute("INSERT OR IGNORE INTO joint_fences VALUES('source',?1,?2,?3,0,NULL)",params![t.public_runtime_id,t.root_id,t.tenant_key])?;
-            let changed=tx.execute("UPDATE joint_fences SET epoch=epoch+1,holder=?1 WHERE kind='source' AND id=?2 AND root_id=?3 AND tenant_key=?4 AND holder IS NULL",params![c.intent_id,t.public_runtime_id,t.root_id,t.tenant_key])?;
+            tx.execute("INSERT OR IGNORE INTO joint_fences VALUES('source',?1,?2,?3,0,NULL)",params![t.public_runtime_id,t.logical_root(),t.tenant_key])?;
+            let changed=tx.execute("UPDATE joint_fences SET epoch=epoch+1,holder=?1 WHERE kind='source' AND id=?2 AND root_id=?3 AND tenant_key=?4 AND holder IS NULL",params![c.intent_id,t.public_runtime_id,t.logical_root(),t.tenant_key])?;
             if changed!=1 {return Err(conflict("Host source is fenced"));}
             let epoch=tx.query_row("SELECT epoch FROM joint_fences WHERE kind='source' AND id=?1",[&t.public_runtime_id],|r|r.get(0))?;
-            let admission=JointAdmission { candidate_epoch: None, intent_id:c.intent_id.clone(),binding:t.live_binding.clone(),generation:t.binding_generation,root_epoch,source_epoch:Some(epoch)};
-            let request=JointPrepareRequest { candidate: None, context:c.clone(),binding:t.live_binding.clone(),root_id:t.root_id.clone(),source_id:t.public_runtime_id.clone(),exclusive_root:false,parent_binding:None,reservations:vec![],native:prepared.native.clone(),publication_input:None,turn:None};
+            let admission=JointAdmission { host_root_runtime_generation: None,  candidate_epoch: None, intent_id:c.intent_id.clone(),binding:t.live_binding.clone(),generation:t.binding_generation,root_epoch,source_epoch:Some(epoch)};
+            let request=JointPrepareRequest { candidate_load: None, load_host_policy: None,  candidate: None, context:c.clone(),binding:t.live_binding.clone(),root_id:t.logical_root().to_owned(),source_id:t.public_runtime_id.clone(),exclusive_root:false,parent_binding:None,reservations:vec![],native:prepared.native.clone(),publication_input:None,turn:None};
             tx.execute("INSERT INTO joint_operations VALUES(?1,?2,?3,?4,?5,'prepared',NULL)",params![c.intent_id,encode(&request)?,encode(&admission)?,t.live_binding.binding_id,t.tenant_key])?;
             for n in &prepared.native {tx.execute("INSERT INTO joint_native_steps VALUES(?1,?2,?3,?4,?5,NULL)",params![c.intent_id,n.step,n.operation_id,n.digest,encode(n)?])?;}
             tx.execute("INSERT INTO joint_host_allocations VALUES(?1,?2,?3,'reserved')",params![c.intent_id,t.owner_ref,prepared.request.reserved_bytes()])?;
@@ -696,7 +716,7 @@ impl HostRepository for SqliteSessionRepository {
         self.joint_transaction(move|tx|{
             let mut h=check(tx,&access,false)?;
             if h.state!="suspended_waiting_dependency" {return Err(conflict("Host cleanup is not suspended"));}
-            validate_target(tx,&h.prepared.target,&h.prepared.policy)?;
+            validate_target(tx,&h.prepared.target,&h.prepared.policy,false)?;
             let configured:(String,String)=tx.query_row("SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id=?1",[&h.prepared.target.public_runtime_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
             if configured!=(encode(&h.prepared.target)?,encode(&h.prepared.policy)?) {return Err(conflict("Host configuration changed during dependency wait"));}
 
@@ -706,7 +726,7 @@ impl HostRepository for SqliteSessionRepository {
             let allocation:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_host_allocations WHERE intent_id=?1 AND owner=?2 AND state!='released')",params![access.admission.intent_id,h.prepared.target.owner_ref],|r|r.get(0))?;
             let hold:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_refs WHERE kind='host_hold' AND public_id=?1 AND binding_id=?2)",params![access.admission.intent_id,h.prepared.target.root_binding_id],|r|r.get(0))?;
             if waiting || !allocation || !hold || state!="waiting_dependency" {return Err(conflict("Host dependency, owner or allocation changed"));}
-            let (root_epoch,holder):(u64,Option<String>)=tx.query_row("SELECT epoch,holder FROM joint_fences WHERE kind='root' AND id=?1",[&h.prepared.target.root_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (root_epoch,holder):(u64,Option<String>)=tx.query_row("SELECT epoch,holder FROM joint_fences WHERE kind='root' AND id=?1",[h.prepared.target.logical_root()],|r|Ok((r.get(0)?,r.get(1)?)))?;
             if holder.is_some() {return Err(conflict("Root is fenced"));}
             if tx.execute("UPDATE joint_fences SET epoch=epoch+1,holder=?1 WHERE kind='source' AND id=?2 AND holder IS NULL",params![access.admission.intent_id,h.prepared.target.public_runtime_id])?!=1 {return Err(conflict("source is fenced"));}
             h.access.admission.source_epoch=Some(tx.query_row("SELECT epoch FROM joint_fences WHERE kind='source' AND id=?1",[&h.prepared.target.public_runtime_id],|r|r.get(0))?);h.access.admission.root_epoch=root_epoch;

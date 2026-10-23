@@ -111,7 +111,7 @@ pub(crate) fn load(tx: &Connection, binding_id: &str) -> Result<Option<JointCand
         .optional()?;
     raw.as_deref().map(decode).transpose()
 }
-fn store(tx: &Connection, k: &JointCandidateStateV1) -> Result<()> {
+pub(crate) fn store(tx: &Connection, k: &JointCandidateStateV1) -> Result<()> {
     tx.execute("UPDATE joint_candidates_v1 SET backing_id=?2,backing_branch_id=?3,paired_checkpoint_id=?4,source_proof_checkpoint_id=?5,state=?6,verification_json=?7,blocker_json=?8 WHERE binding_id=?1 AND generation=?9", params![k.binding.binding_id,k.backing_id,k.backing_branch_id,k.paired_checkpoint_id,k.source_proof_checkpoint_id,k.state,encode(k)?,k.blocker,k.generation])?;
     Ok(())
 }
@@ -295,7 +295,11 @@ pub(crate) fn prepare(
     )?;
     Ok(())
 }
-fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -> Result<()> {
+pub(crate) fn check_counts(
+    tx: &Connection,
+    scope: &str,
+    p: &JointCandidateCountPolicyV1,
+) -> Result<()> {
     let configured: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='execution_configurations')",
         [],
@@ -382,7 +386,8 @@ fn check_counts(tx: &Connection, scope: &str, p: &JointCandidateCountPolicyV1) -
             // Root/direct reserves both the public Session and its native Root.
             let root_units:u64=tx.query_row("SELECT coalesce(sum(units),0) FROM joint_reservations WHERE intent_id=?1 AND kind='root' AND state!='released'",[&intent],|r|r.get(0))?;
             let published_child:u64=tx.query_row("SELECT count(*) FROM joint_objects o JOIN joint_sessions s ON s.binding_id=o.binding_id WHERE o.binding_id=?1 AND o.kind='child'",[&binding],|r|r.get(0))?;
-            if root_units < units && published_child < units {
+            let loading: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_operations WHERE id=?1 AND json_extract(request_json,'$.candidate_load') IS NOT NULL AND EXISTS(SELECT 1 FROM joint_candidate_allocations_v1 WHERE intent_id=?1 AND allocation_key='live'))", [&intent], |r| r.get(0))?;
+            if root_units < units && published_child < units && !loading {
                 return Err(conflict("Session reservation native peak is unknown"));
             }
             continue;
@@ -889,7 +894,7 @@ pub(crate) fn unprotected_refs(tx: &Connection, binding: &str) -> Result<u64> {
             |r| r.get(0),
         )?);
     }
-    Ok(tx.query_row("SELECT count(*) FROM joint_refs r WHERE r.binding_id=?1 AND NOT ((r.kind='binding' AND EXISTS(SELECT 1 FROM joint_candidates_v1 k JOIN joint_bindings b ON b.id=k.binding_id WHERE k.binding_id=r.public_id AND k.root_binding_id=r.binding_id AND k.generation=b.generation AND k.state!='compensated')) OR (r.kind='proof_cleanup' AND EXISTS(SELECT 1 FROM joint_cleanup_items_v1 c WHERE c.cleanup_id=r.public_id AND c.root_binding_id=r.binding_id AND c.state!='done')))",[binding],|r|r.get(0))?)
+    Ok(tx.query_row("SELECT count(*) FROM joint_refs r WHERE r.binding_id=?1 AND NOT ((r.kind='binding' AND EXISTS(SELECT 1 FROM joint_candidates_v1 k JOIN joint_bindings b ON b.id=k.binding_id WHERE k.binding_id=r.public_id AND k.root_binding_id=r.binding_id AND k.generation=b.generation AND k.state!='compensated')) OR (r.kind='binding' AND EXISTS(SELECT 1 FROM joint_bindings live JOIN joint_operations o ON o.id=live.creation_intent JOIN joint_candidates_v1 k ON k.binding_id=json_extract(o.request_json,'$.candidate_load.binding.binding_id') WHERE live.id=r.public_id AND k.root_binding_id=r.binding_id AND live.root_id=json_extract(k.verification_json,'$.logical_root_id') AND live.parent_id=k.root_binding_id AND live.state IN ('prepared','active','compensating') AND json_extract(o.request_json,'$.candidate_load.generation')=k.generation)) OR (r.kind IN ('candidate_pending','candidate_live') AND EXISTS(SELECT 1 FROM joint_bindings live JOIN joint_operations o ON o.id=live.creation_intent JOIN joint_candidates_v1 k ON k.binding_id=r.binding_id WHERE live.id=r.public_id AND json_extract(o.request_json,'$.candidate_load.binding.binding_id')=k.binding_id AND json_extract(o.request_json,'$.candidate_load.generation')=k.generation AND live.parent_id=k.root_binding_id AND live.root_id=json_extract(k.verification_json,'$.logical_root_id') AND ((r.kind='candidate_pending' AND live.state IN ('prepared','compensating') AND o.stage NOT IN ('published','compensated','released')) OR (r.kind='candidate_live' AND live.state='active' AND o.stage='published' AND EXISTS(SELECT 1 FROM joint_sessions s WHERE s.binding_id=live.id))))) OR (r.kind='proof_cleanup' AND EXISTS(SELECT 1 FROM joint_cleanup_items_v1 c WHERE c.cleanup_id=r.public_id AND c.root_binding_id=r.binding_id AND c.state!='done')))",[binding],|r|r.get(0))?)
 }
 
 impl SqliteSessionRepository {

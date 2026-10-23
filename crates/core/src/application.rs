@@ -2435,6 +2435,12 @@ impl SessionApplication {
         let _deployment = request.deployment.clone();
         let _requested_capabilities = request.requested_capabilities.clone();
         if let Some(checkpoint) = joint_checkpoint {
+            if !self
+                .registration(&checkpoint.runtime_kind)?
+                .experimental_joint_checkpoint
+            {
+                return Err(crate::unsupported_joint("candidate_load"));
+            }
             if !ctx.owns(checkpoint.tenant_id.as_deref()) {
                 return Err(SessionDomainError::NotFound {
                     runtime_id: request.checkpoint_id,

@@ -582,6 +582,165 @@ impl RootSessionOwner {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct LiveTarget {
+    pub id: String,
+    pub root: String,
+    pub branch: Option<String>,
+    pub source: Option<String>,
+}
+impl LiveTarget {
+    pub fn matches(&self, v: &sdk::ThinkThreadView, fs: &std::path::Path) -> bool {
+        v.thinkthread_id == self.id
+            && v.root_id == self.root
+            && v.fs == fs
+            && v.fs_branch_id == self.branch
+            && if self.branch.is_some() {
+                v.parent_id.as_deref() == Some(&self.root)
+                    && serde_json::to_value(v).ok().is_some_and(|v| {
+                        v["derivation"]["sourceThinkthreadId"].as_str() == self.source.as_deref()
+                    })
+            } else {
+                v.parent_id.is_none()
+            }
+    }
+}
+pub(crate) async fn loaded_target(
+    record: &SessionRecord,
+    repository: Arc<dyn SessionRepository>,
+) -> Result<Option<LiveTarget>, SessionDomainError> {
+    let binding = record
+        .execution_backing
+        .joint()
+        .ok_or_else(|| unavailable("joint binding absent"))?;
+    let live = repository
+        .get_joint_binding(binding.clone())
+        .await?
+        .ok_or_else(|| unavailable("live binding absent"))?;
+    let Some(frozen) = &live.creation.candidate_load else {
+        return Ok(None);
+    };
+    let original = live
+        .creation
+        .publication_input
+        .as_ref()
+        .ok_or_else(|| unavailable("loaded publication absent"))?;
+    let mut expected = original.clone();
+    expected.status = record.status;
+    expected.updated_at_ms = record.updated_at_ms;
+    expected.last_error = record.last_error.clone();
+    if live.stage != "active"
+        || live.creation.context.operation != "load"
+        || expected != *record
+        || repository.get(&record.runtime_id).await?.as_ref() != Some(record)
+        || binding.owner_kind != ROOT_OWNER_KIND
+        || live.creation.binding != *binding
+        || live.creation.root_id != frozen.logical_root_id
+        || live.creation.parent_binding.as_ref() != Some(&frozen.binding)
+    {
+        return Err(unavailable("loaded live identity mismatch"));
+    }
+    let k = repository
+        .get_joint_binding(frozen.binding.clone())
+        .await?
+        .and_then(|b| b.candidate)
+        .ok_or_else(|| unavailable("loaded candidate chain absent"))?;
+    if k.generation != frozen.generation
+        || k.root_binding != frozen.root_binding
+        || k.root_generation != frozen.root_generation
+        || k.lifecycle_parent_id != frozen.lifecycle_parent_id
+        || k.backing_id != frozen.backing_id
+        || k.paired_checkpoint_id != frozen.paired_checkpoint_id
+    {
+        return Err(unavailable("loaded candidate chain changed"));
+    }
+    let root = repository
+        .get_joint_binding(k.root_binding.clone())
+        .await?
+        .ok_or_else(|| unavailable("loaded Root absent"))?;
+    let (target, policy) = repository
+        .host_repository()
+        .ok_or_else(|| unavailable("loaded Host mapping absent"))?
+        .host_target(record.runtime_id.clone())
+        .await?;
+    if root.stage != "active"
+        || root.generation != k.root_generation
+        || root.creation.root_id != k.logical_root_id
+        || !root
+            .objects
+            .iter()
+            .any(|o| o.kind == "root" && o.id == k.lifecycle_parent_id)
+        || live.generation != target.binding_generation
+        || target.live_binding != *binding
+        || target.logical_root_id.as_deref() != Some(&k.logical_root_id)
+        || target.root_binding_generation != Some(k.root_generation)
+        || target.root_binding_id != k.root_binding.binding_id
+        || target.root_id != k.lifecycle_parent_id
+        || target.native_child_id == k.backing_id.as_deref().unwrap_or("")
+        || live.objects.iter().filter(|o| o.kind == "child").count() != 1
+        || live.objects.iter().filter(|o| o.kind == "branch").count() != 1
+        || root.objects.iter().filter(|o| o.kind == "root").count() != 1
+        || live.creation.load_host_policy.as_ref() != Some(&policy)
+        || !live
+            .objects
+            .iter()
+            .any(|o| o.kind == "child" && o.id == target.native_child_id)
+        || !live
+            .objects
+            .iter()
+            .any(|o| o.kind == "branch" && o.id == target.branch_id)
+    {
+        return Err(unavailable("loaded target ownership mismatch"));
+    }
+    Ok(Some(LiveTarget {
+        id: target.native_child_id,
+        root: target.root_id,
+        branch: Some(target.branch_id),
+        source: k.backing_id,
+    }))
+}
+impl RootSessionOwner {
+    pub(crate) async fn bound_target(
+        &self,
+        record: &SessionRecord,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<LiveTarget, SessionDomainError> {
+        if let Some(target) = loaded_target(record, repository.clone()).await? {
+            return Ok(target);
+        }
+        let id = self.bound_root(record, repository).await?;
+        Ok(LiveTarget {
+            id: id.clone(),
+            root: id,
+            branch: None,
+            source: None,
+        })
+    }
+    pub(crate) fn validate_bound_view(
+        &self,
+        target: &LiveTarget,
+        v: &sdk::ThinkThreadView,
+        ready: bool,
+    ) -> Result<(), SessionDomainError> {
+        if target.branch.is_none() {
+            return self.validate_view(&target.id, v, ready);
+        }
+        if !target.matches(v, &self.config.fs_root)
+            || v.needs_recovery
+            || !v.state.eq_ignore_ascii_case("running")
+            || v.fs_branch_state.as_deref() != Some("attached")
+            || (ready
+                && !v
+                    .session_state
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ready")))
+        {
+            return Err(unavailable("loaded live view is not Ready"));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl JointSessionLifecycle for RootSessionOwner {
     fn owner_kind(&self) -> &str {
@@ -694,6 +853,8 @@ impl JointSessionLifecycle for RootSessionOwner {
                 .await
                 .map_err(|_| unavailable("Management preflight close failed"))?;
             let mut request = JointPrepareRequest {
+                candidate_load: None,
+                load_host_policy: None,
                 candidate: None,
                 turn: None,
                 context,
@@ -816,7 +977,7 @@ impl JointSessionLifecycle for RootSessionOwner {
         repository: Arc<dyn SessionRepository>,
     ) -> Result<(), SessionDomainError> {
         if pending.request.context.operation == "turn" {
-            self.resume_message(pending, repository).await?;
+            Box::pin(self.resume_message(pending, repository)).await?;
             return Ok(());
         }
         if pending.stage == "compensating"
@@ -841,7 +1002,8 @@ impl JointSessionLifecycle for RootSessionOwner {
         record: &SessionRecord,
         repository: Arc<dyn SessionRepository>,
     ) -> Result<bool, SessionDomainError> {
-        let id = self.bound_root(record, repository).await?;
+        let target = self.bound_target(record, repository).await?;
+        let id = target.id.clone();
         let client = self.connect().await?;
         let result = client
             .thinkthreads()
@@ -850,7 +1012,7 @@ impl JointSessionLifecycle for RootSessionOwner {
             })
             .await;
         let alive = match result {
-            Ok(view) => self.validate_view(&id, &view, false).is_ok(),
+            Ok(view) => self.validate_bound_view(&target, &view, false).is_ok(),
             Err(sdk::ManagementError::Rejected(body)) if body.code == "ThinkThreadNotFound" => {
                 false
             }
@@ -867,7 +1029,8 @@ impl JointSessionLifecycle for RootSessionOwner {
         record: &SessionRecord,
         repository: Arc<dyn SessionRepository>,
     ) -> Result<(), SessionDomainError> {
-        let id = self.bound_root(record, repository).await?;
+        let target = self.bound_target(record, repository).await?;
+        let id = target.id.clone();
         let client = self.connect().await?;
         let view = client
             .thinkthreads()
@@ -876,7 +1039,7 @@ impl JointSessionLifecycle for RootSessionOwner {
             })
             .await
             .map_err(|_| unavailable("Root is unavailable"))?;
-        self.validate_view(&id, &view, false)?;
+        self.validate_bound_view(&target, &view, false)?;
         client
             .close()
             .await

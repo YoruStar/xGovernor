@@ -302,6 +302,10 @@ impl HostCanonicalRequestV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostTargetV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_binding_generation: Option<u64>,
     pub schema_version: u32,
     pub public_runtime_id: String,
     pub live_binding: JointBinding,
@@ -318,6 +322,12 @@ pub struct HostTargetV1 {
     pub workspace_mapping_digest: String,
     pub source_checkpoint_id: Option<String>,
     pub source_pair_ref: Option<String>,
+}
+impl HostTargetV1 {
+    /// Legacy mappings are accepted only after repository ownership validation.
+    pub fn logical_root(&self) -> &str {
+        self.logical_root_id.as_deref().unwrap_or(&self.root_id)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

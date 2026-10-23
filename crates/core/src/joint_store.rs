@@ -84,6 +84,10 @@ pub type JointBudgetPolicy = BTreeMap<String, JointResourceBudget>;
 #[serde(deny_unknown_fields)]
 pub struct JointPrepareRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_load: Option<crate::JointCandidateStateV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_host_policy: Option<crate::HostCapabilityPolicyV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<crate::JointCandidatePrepareV1>,
     pub context: JointOperationContext,
     pub binding: JointBinding,
@@ -102,6 +106,8 @@ pub struct JointPrepareRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointAdmission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_runtime_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_epoch: Option<u64>,
     pub intent_id: String,

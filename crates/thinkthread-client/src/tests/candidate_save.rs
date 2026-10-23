@@ -35,12 +35,25 @@ fn fixture() -> Fixture {
         include_str!("../../tests/support/paired_save_host.py"),
     )
     .unwrap();
+    for config in f.configurations.values() {
+        std::fs::write(
+            config.config_root.join("config.toml"),
+            "[lsp]\nenabled=false\n[hooker]\ndefault=\"None\"\nenabled=[]\nplugins=[]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            config.config_root.join("fixture-profile.toml"),
+            "[agent]\nkind=\"xiaoo\"\n",
+        )
+        .unwrap();
+    }
     f.owner_timeout_ms = 3000;
     f
 }
 fn permit() -> ExperimentalCandidateSavePermitV1 {
     let policy = policy();
     ExperimentalCandidateSavePermitV1 {
+        allow_load: false,
         approval_ref: "research/save".into(),
         principal: "operator".into(),
         tenant_key: ADMIN_OWNER_REF.into(),
@@ -54,6 +67,7 @@ fn permit() -> ExperimentalCandidateSavePermitV1 {
 }
 fn profile(f: &Fixture) -> ExecutionProfile {
     let mut p = f.profile("A");
+    p.candidate_startup = f.startup("A");
     p.experimental_candidate_save = Some(permit());
     p.research_limits.wall_timeout_ms = 3000;
     p
@@ -389,6 +403,211 @@ async fn native_experimental_candidate_worker() {
             .collect(),
         connect_timeout: Duration::from_secs(10),
     };
+    if mode == "native-profile" || mode == "native-observe" {
+        let client = config.connect().await.unwrap();
+        if mode == "native-profile" {
+            let profile = client
+                .profiles()
+                .show(sdk::ProfileTargetRequest {
+                    name: input["profile"]["tt_profile_ref"].as_str().unwrap().into(),
+                })
+                .await
+                .unwrap();
+            emit("public-profile", serde_json::to_value(&profile).unwrap());
+            std::fs::write(
+                input["profile_toml_path"].as_str().unwrap(),
+                profile.effective_toml,
+            )
+            .unwrap();
+        } else {
+            let target = input["observe_target"].as_str().unwrap();
+            let code = r#"import os,json,stat,base64
+out=[]
+for root,dirs,files in os.walk('.',followlinks=False):
+ for name in sorted(dirs+files):
+  p=os.path.join(root,name);s=os.lstat(p);row={'path':p,'mode':stat.S_IMODE(s.st_mode),'kind':'link' if stat.S_ISLNK(s.st_mode) else 'dir' if stat.S_ISDIR(s.st_mode) else 'file'}
+  if row['kind']=='link':row['target']=os.readlink(p)
+  if row['kind']=='file':row['bytes']=base64.b64encode(open(p,'rb').read()).decode()
+  out.append(row)
+print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
+            let result = client
+                .thinkthreads()
+                .exec(sdk::ThinkThreadExecRequest {
+                    thinkthread_id: target.into(),
+                    argv: vec!["python3".into(), "-c".into(), code.into()],
+                    cwd: ".".into(),
+                    timeout_ms: sdk::DecimalU64(30000),
+                    max_output_bytes: 65536,
+                })
+                .await;
+            emit(
+                "workspace-observation",
+                match result {
+                    Ok(v) => serde_json::to_value(v).unwrap(),
+                    Err(e) => json!({"error":e.to_string()}),
+                },
+            );
+            for path in ["restored.txt", "executable.sh", "linked.txt"] {
+                let read = client
+                    .thinkthreads()
+                    .read(sdk::ThinkThreadReadRequest {
+                        thinkthread_id: target.into(),
+                        path: path.into(),
+                        max_bytes: 65536,
+                    })
+                    .await;
+                emit(
+                    "workspace-read",
+                    match read {
+                        Ok(v) => serde_json::to_value(v).unwrap(),
+                        Err(e) => json!({"path":path,"error":e.to_string()}),
+                    },
+                );
+            }
+        }
+        client.close().await.unwrap();
+        return;
+    }
+    if [
+        "native-perturb",
+        "native-remove-backing",
+        "native-remove-checkpoint",
+    ]
+    .contains(&mode.as_str())
+    {
+        use base64::Engine;
+        let db = rusqlite::Connection::open(input["database"].as_str().unwrap()).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT verification_json FROM joint_candidates_v1 WHERE public_checkpoint_id=?1",
+                [input["load_checkpoint"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let k: JointCandidateStateV1 = serde_json::from_str(&raw).unwrap();
+        drop(db);
+        let target = k.backing_id.clone().unwrap();
+        let client = config.connect().await.unwrap();
+        async fn terminal(client: &sdk::ThinkThreadClient, handle: sdk::OperationHandle) -> Value {
+            for _ in 0..600 {
+                let result = client
+                    .get_operation(sdk::OperationGetRequest {
+                        scope: sdk::OperationScope::ThinkThread,
+                        operation_id: handle.operation_id.clone(),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(result.operation, handle);
+                if result.state == sdk::OperationState::Succeeded {
+                    return result.result.unwrap();
+                }
+                assert!(
+                    matches!(
+                        result.state,
+                        sdk::OperationState::Accepted | sdk::OperationState::Running
+                    ),
+                    "{result:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("public mutation did not settle");
+        }
+        if mode == "native-perturb" {
+            let started = client
+                .thinkthreads()
+                .start_with_operation(
+                    uuid::Uuid::new_v4().to_string(),
+                    sdk::ThinkThreadTargetRequest {
+                        thinkthread_id: target.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            emit("manual-start", terminal(&client, started.operation).await);
+            let written = client
+                .thinkthreads()
+                .write_with_operation(
+                    uuid::Uuid::new_v4().to_string(),
+                    sdk::ThinkThreadWriteRequest {
+                        thinkthread_id: target.clone(),
+                        path: "restored.txt".into(),
+                        max_bytes: 1024,
+                        data_base64: base64::engine::general_purpose::STANDARD
+                            .encode(b"manual write must be discarded"),
+                    },
+                )
+                .await
+                .unwrap();
+            emit("manual-write", serde_json::to_value(written).unwrap());
+        }
+        if mode != "native-remove-checkpoint" {
+            let stopped = client
+                .thinkthreads()
+                .stop_with_operation(
+                    uuid::Uuid::new_v4().to_string(),
+                    sdk::ThinkThreadStopRequest {
+                        thinkthread_ids: vec![target.clone()],
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            emit("manual-stop", terminal(&client, stopped.operation).await);
+            if mode == "native-remove-backing" {
+                let removed = client
+                    .thinkthreads()
+                    .remove_with_operation(
+                        uuid::Uuid::new_v4().to_string(),
+                        sdk::ThinkThreadRemoveRequest {
+                            thinkthread_ids: vec![target],
+                            force: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                emit("manual-remove", terminal(&client, removed.operation).await);
+            }
+        } else {
+            let removed = client
+                .checkpoints()
+                .remove_with_operation(
+                    uuid::Uuid::new_v4().to_string(),
+                    sdk::CheckpointTargetRequest {
+                        runtime_thinkthread_id: k.lifecycle_parent_id,
+                        checkpoint_id: k.paired_checkpoint_id.unwrap(),
+                    },
+                )
+                .await
+                .unwrap();
+            let mut request = removed.request;
+            for _ in 0..600 {
+                if request.state == sdk::CheckpointRequestState::Succeeded {
+                    break;
+                }
+                assert!(matches!(
+                    request.state,
+                    sdk::CheckpointRequestState::Accepted | sdk::CheckpointRequestState::Running
+                ));
+                request = client
+                    .checkpoints()
+                    .get_request(sdk::CheckpointRequestGetRequest {
+                        runtime_thinkthread_id: input["native_root_id"].as_str().unwrap().into(),
+                        request_id: request.request_id.clone(),
+                    })
+                    .await
+                    .unwrap()
+                    .request;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(request.state, sdk::CheckpointRequestState::Succeeded);
+            emit(
+                "manual-remove-checkpoint",
+                serde_json::to_value(request).unwrap(),
+            );
+        }
+        client.close().await.unwrap();
+        return;
+    }
     let mut p: ExecutionProfile = serde_json::from_value(input["profile"].clone()).unwrap();
     p.context_digest = management_config_digest(&config);
     if let Some(permit) = p.experimental_candidate_save.as_mut() {
@@ -435,6 +654,8 @@ async fn native_experimental_candidate_worker() {
     )
     .unwrap();
     let manifest = DeploymentManifest {
+        candidate_startup: serde_json::from_value(input["candidate_startup_manifest"].clone())
+            .unwrap(),
         host_sha256: host_bytes_digest(&std::fs::read(&config.host_executable).unwrap()),
         owner_kind: p.owner_kind.clone(),
         runtime_kind: p.runtime_kind.clone(),
@@ -488,6 +709,93 @@ async fn native_experimental_candidate_worker() {
     .unwrap();
     let ctx = SecurityContext::admin("operator");
     let source_id = input["source_id"].as_str().unwrap();
+    if mode == "loaded-host-write" {
+        let id = input["load_runtime"].as_str().unwrap_or("loaded");
+        let record = router.repository().get(id).await.unwrap().unwrap();
+        let context = JointOperationContext {
+            intent_id: format!("native-host-{id}"),
+            operation: "host_write".into(),
+            tenant_id: None,
+            owner_ref: ADMIN_OWNER_REF.into(),
+            principal: "operator".into(),
+            actor_role: Role::Admin,
+            quota: TenantQuota::default(),
+            runtime_kind: ROOT_RUNTIME_KIND.into(),
+            configuration_revision: p.revision.clone(),
+            source_runtime_id: Some(id.into()),
+            target_runtime_id: None,
+            checkpoint_id: None,
+        };
+        let request = JointHostRequest::Write {
+            path: "live-artifact".into(),
+            content: b"live host recovery".to_vec(),
+            mode: operation_protocol::capability::filesystem::WriteMode::Overwrite,
+            create_parents: false,
+        };
+        let access = router
+            .prepare_host_operation(context, record, request.clone(), router.repository())
+            .await
+            .unwrap();
+        let count = access.backend.write_host(request).await.unwrap();
+        emit("loaded-host-write", json!({"bytes":count}));
+        return;
+    }
+    if mode == "loaded-message" {
+        let id = input["load_runtime"].as_str().unwrap();
+        let record = router.repository().get(id).await.unwrap().unwrap();
+        let context = JointOperationContext {
+            intent_id: format!("native-turn-{id}"),
+            operation: "turn".into(),
+            tenant_id: None,
+            owner_ref: ADMIN_OWNER_REF.into(),
+            principal: "operator".into(),
+            actor_role: Role::Admin,
+            quota: TenantQuota::default(),
+            runtime_kind: ROOT_RUNTIME_KIND.into(),
+            configuration_revision: p.revision.clone(),
+            source_runtime_id: Some(id.into()),
+            target_runtime_id: None,
+            checkpoint_id: None,
+        };
+        let request=serde_json::from_value(json!({"runtime_id":id,"text":input["followup_message"].as_str().unwrap(),"client_request_id":format!("followup-{id}")})).unwrap();
+        let submitted = router
+            .submit_turn(
+                context,
+                record,
+                request,
+                format!("followup-{id}"),
+                router.repository(),
+            )
+            .await
+            .unwrap();
+        let terminal = submitted.terminal.unwrap().await.unwrap();
+        assert!(terminal.failure.is_none(), "{terminal:?}");
+        emit("loaded-message", serde_json::to_value(terminal).unwrap());
+        return;
+    }
+    if mode == "load" || mode == "load-blocked" {
+        let checkpoint = input["load_checkpoint"].as_str().unwrap();
+        let result = application
+            .load_checkpoint(
+                &ctx,
+                load_request(
+                    checkpoint,
+                    input["load_runtime"].as_str().unwrap_or("loaded"),
+                ),
+            )
+            .await;
+        emit(
+            "load-result",
+            match &result {
+                Ok(v) => serde_json::to_value(v).unwrap(),
+                Err(e) => json!({"error":e.to_string()}),
+            },
+        );
+        if mode == "load" {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        return;
+    }
     if mode == "open-save" || mode == "open-blocked" {
         let request: session_protocol::SessionOpenRequest =
             serde_json::from_value(json!({"conversation_id":"native-save","sender_id":"operator"}))
@@ -538,7 +846,7 @@ async fn native_experimental_candidate_worker() {
             target_runtime_id: None,
             checkpoint_id: None,
         };
-        let request=serde_json::from_value(json!({"runtime_id":source_id,"text":"Reply with a short acknowledgement.","client_request_id":"initial"})).unwrap();
+        let request=serde_json::from_value(json!({"runtime_id":source_id,"text":input["initial_message"].as_str().unwrap_or("Reply with a short acknowledgement."),"client_request_id":"initial"})).unwrap();
         let submitted = router
             .submit_turn(
                 context,
@@ -617,6 +925,8 @@ async fn native_experimental_candidate_worker() {
         client.close().await.unwrap();
     } else if mode == "reserve-other-root" {
         let request = JointPrepareRequest {
+            candidate_load: None,
+            load_host_policy: None,
             candidate: None,
             turn: None,
             context: JointOperationContext {
@@ -1077,7 +1387,7 @@ async fn candidate_modes_reject_even_with_valid_experimental_registration() {
     ] {
         for enabled in [false, true] {
             let f = fixture();
-            let mut p = profile(&f);
+            let mut p = load_profile(&f);
             p.admission_mode = mode.clone();
             let router = f.router(p, true).unwrap();
             let config = f.configurations["A"].clone();
@@ -1117,6 +1427,22 @@ async fn candidate_modes_reject_even_with_valid_experimental_registration() {
                 )
                 .await
                 .unwrap();
+            let mut setup = f.ctx("A", "checkpoint", "source");
+            setup.intent_id = "setup-candidate".into();
+            setup.source_runtime_id = Some("source".into());
+            setup.target_runtime_id = None;
+            setup.checkpoint_id = Some("setup-candidate".into());
+            crate::candidate_save::save(
+                &config,
+                setup,
+                router.repository().get("source").await.unwrap().unwrap(),
+                router.repository(),
+                policy(),
+                100,
+                3000,
+            )
+            .await
+            .unwrap();
             let before = owned_snapshot::database(&f.root.path().join("db"));
             let calls = mutations(&f).len();
             let result = app(&f, &router, enabled)
@@ -1132,6 +1458,26 @@ async fn candidate_modes_reject_even_with_valid_experimental_registration() {
                 assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
                 assert_eq!(calls, mutations(&f).len());
             }
+            let before_load = owned_snapshot::database(&f.root.path().join("db"));
+            let calls_load = mutations(&f).len();
+            let loaded = app(&f, &router, enabled)
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request("setup-candidate", "matrix-live"),
+                )
+                .await;
+            assert_eq!(
+                loaded.is_ok(),
+                allowed,
+                "load mode={mode:?} flag={enabled}: {loaded:?}"
+            );
+            if !allowed {
+                assert_eq!(
+                    before_load,
+                    owned_snapshot::database(&f.root.path().join("db"))
+                );
+                assert_eq!(calls_load, mutations(&f).len());
+            }
         }
     }
 }
@@ -1140,7 +1486,7 @@ fn process_input(root: &std::path::Path) -> Value {
     let f = fixture();
     let p = profile(&f);
     let config = &f.configurations["A"];
-    let raw = json!({"host_executable":config.host_executable,"resource_roots":[f.root.path().join("A"),f.root.path().join("B")],"database":f.root.path().join("db"),"locks":f.root.path().join("locks"),"source_id":"source","profile":p,"budget":budget(),"now_ms":100,"journal":root.join("journal.ndjson"),"environment":config.base_environment,"context":{"stateRoot":config.state_root,"runtimeRoot":config.runtime_root,"configRoot":config.config_root,"cacheRoot":config.cache_root,"workingDirectory":config.working_directory,"fsRoot":config.fs_root,"homeDirectory":config.home_directory,"executableSearchPath":config.executable_search_path,"environmentKeys":config.base_environment.keys().collect::<Vec<_>>()},"create":{"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"models":[],"allowSharedFs":false}});
+    let raw = json!({"host_executable":config.host_executable,"resource_roots":[f.root.path().join("A"),f.root.path().join("B")],"database":f.root.path().join("db"),"locks":f.root.path().join("locks"),"source_id":"source","profile":p,"candidate_startup_manifest":f.startup("A"),"budget":budget(),"now_ms":100,"journal":root.join("journal.ndjson"),"environment":config.base_environment,"context":{"stateRoot":config.state_root,"runtimeRoot":config.runtime_root,"configRoot":config.config_root,"cacheRoot":config.cache_root,"workingDirectory":config.working_directory,"fsRoot":config.fs_root,"homeDirectory":config.home_directory,"executableSearchPath":config.executable_search_path,"environmentKeys":config.base_environment.keys().collect::<Vec<_>>()},"create":{"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"models":[],"allowSharedFs":false}});
     let input: Value = serde_json::from_str(
         &serde_json::to_string(&raw)
             .unwrap()
@@ -1152,6 +1498,15 @@ fn process_input(root: &std::path::Path) -> Value {
     for name in ["A", "B"] {
         for dir in ["state", "runtime", "config", "cache", "work", "fs", "home"] {
             std::fs::create_dir_all(root.join(name).join(dir)).unwrap();
+        }
+    }
+    for name in ["A", "B"] {
+        for file in ["config.toml", "fixture-profile.toml"] {
+            std::fs::copy(
+                f.configurations[name].config_root.join(file),
+                root.join(name).join("config").join(file),
+            )
+            .unwrap();
         }
     }
     executable_fixture::write_executable(
@@ -2241,6 +2596,8 @@ async fn candidate_runtime_counts_merge_configuration_variants_and_separate_othe
         counts.limits.insert("backing_child".into(), 1);
         let a = count_profile(&f, counts.clone());
         let mut b = f.profile("B");
+        b.candidate_startup = f.startup("B");
+        b.candidate_startup = f.startup("B");
         let mut p = permit();
         p.profile_revision = "B".into();
         p.policy = counts;
@@ -2530,6 +2887,8 @@ async fn candidate_owner_limits_active_and_reserved_peaks_until_exact_compensati
         }
         let a = count_profile(&f, counts.clone());
         let mut b = f.profile("B");
+        b.candidate_startup = f.startup("B");
+        b.candidate_startup = f.startup("B");
         let mut permit = permit();
         permit.profile_revision = "B".into();
         permit.policy = counts;
@@ -2610,6 +2969,7 @@ async fn candidate_runtime_counts_reject_ambiguous_transport_state_partition() {
         f.configurations["A"].runtime_root.clone();
     let a = profile(&f);
     let mut b = f.profile("B");
+    b.candidate_startup = f.startup("B");
     let mut permit = permit();
     permit.profile_revision = "B".into();
     b.experimental_candidate_save = Some(permit);
@@ -2728,6 +3088,8 @@ async fn candidate_owner_counts_other_root_create_before_its_response() {
         counts.limits.insert("root".into(), 1);
         let a = count_profile(&f, counts.clone());
         let mut b = f.profile("B");
+        b.candidate_startup = f.startup("B");
+        b.candidate_startup = f.startup("B");
         let mut permit = permit();
         permit.profile_revision = "B".into();
         permit.policy = counts;
@@ -2981,3 +3343,233 @@ fn candidate_over_limit_recovery_and_compensation_survive_full_process_restarts(
         eprintln!("over-limit fresh-process recovery: exhaust_budget={exhaust_budget}, original UUID once, query/partial durable, owner/fence retained until verified compensation");
     }
 }
+
+fn load_profile(f: &Fixture) -> ExecutionProfile {
+    let mut p = profile(f);
+    p.experimental_candidate_save.as_mut().unwrap().allow_load = true;
+    p
+}
+fn load_request(checkpoint: &str, id: &str) -> session_protocol::SessionLoadRequest {
+    serde_json::from_value(json!({"checkpoint_id":checkpoint,"runtime_id":id})).unwrap()
+}
+#[tokio::test]
+async fn candidate_load_restores_each_time_and_routes_live_turn_and_save() {
+    let f = fixture();
+    let router = f.router(load_profile(&f), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let application = app(&f, &router, true);
+    let saved = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let original = router
+        .repository()
+        .get_joint_checkpoint(&saved.checkpoint_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let k = router
+        .repository()
+        .get_joint_binding(original.binding.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap();
+    let mut ids = BTreeSet::new();
+    for id in ["live-one", "live-two"] {
+        let loaded = application
+            .load_checkpoint(
+                &SecurityContext::admin("operator"),
+                load_request(&saved.checkpoint_id, id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loaded.runtime_id, id);
+        let record = router.repository().get(id).await.unwrap().unwrap();
+        let target = crate::root_owner::loaded_target(&record, router.repository())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ids.insert(target.id.clone()));
+        assert_ne!(Some(&target.id), k.backing_id.as_ref());
+        router
+            .ensure_attached(&record, router.repository())
+            .await
+            .unwrap();
+        assert!(router
+            .check_alive(&record, router.repository())
+            .await
+            .unwrap());
+        let mut context = f.ctx("A", "turn", id);
+        context.intent_id = format!("turn-{id}");
+        context.source_runtime_id = Some(id.into());
+        context.target_runtime_id = None;
+        let turn = router
+            .submit_turn(
+                context,
+                record,
+                serde_json::from_value(json!({"runtime_id":id,"text":"hello loaded"})).unwrap(),
+                format!("turn-{id}"),
+                router.repository(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            turn.terminal.unwrap().await.unwrap().reply.as_deref(),
+            Some("fixture reply")
+        );
+        let again = application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint(id))
+            .await
+            .unwrap();
+        let again = router
+            .repository()
+            .get_joint_checkpoint(&again.checkpoint_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let derived = router
+            .repository()
+            .get_joint_binding(again.binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .candidate
+            .unwrap();
+        assert_eq!(derived.provenance.source_native_id, target.id);
+        assert_eq!(derived.root_binding, k.root_binding);
+    }
+    let current = router
+        .repository()
+        .get_joint_binding(original.binding)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert_eq!(current.state, "available");
+    assert!(current.owner_intent_id.is_none());
+    assert_eq!(current.backing_id, k.backing_id);
+    assert_eq!(current.paired_checkpoint_id, k.paired_checkpoint_id);
+    let calls = mutations(&f);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c["method"] == "thinkthread.restore")
+            .count(),
+        2
+    );
+    assert!(calls
+        .iter()
+        .filter(|c| c["method"] == "thinkthread.restore")
+        .all(|c| c["journal_checked"] == true));
+    assert!(calls
+        .iter()
+        .filter(|c| c["method"] == "message.send")
+        .all(|c| ids.contains(c["params"]["recipientThinkthreadId"].as_str().unwrap())));
+}
+#[tokio::test]
+async fn candidate_load_missing_backing_is_durably_unavailable_without_mutations() {
+    let f = fixture();
+    let router = f.router(load_profile(&f), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let application = app(&f, &router, true);
+    let saved = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let original = router
+        .repository()
+        .get_joint_checkpoint(&saved.checkpoint_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let k = router
+        .repository()
+        .get_joint_binding(original.binding.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap();
+    let path = &f.configurations["A"].base_environment["XG_TEST_STATE"];
+    let mut state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    state["objects"]
+        .as_object_mut()
+        .unwrap()
+        .remove(k.backing_id.as_deref().unwrap());
+    std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let before = mutations(&f).len();
+    for id in ["missing-one", "missing-two"] {
+        assert!(application
+            .load_checkpoint(
+                &SecurityContext::admin("operator"),
+                load_request(&saved.checkpoint_id, id)
+            )
+            .await
+            .is_err());
+    }
+    assert_eq!(before, mutations(&f).len());
+    let k = router
+        .repository()
+        .get_joint_binding(original.binding)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert_eq!(k.state, "unavailable");
+    assert_eq!(k.blocker.as_deref(), Some("candidate_unavailable"));
+    assert!(k.owner_intent_id.is_none());
+}
+#[tokio::test]
+async fn candidate_startup_inputs_and_load_permission_fail_before_native_mutation() {
+    let f = fixture();
+    let mut p = profile(&f);
+    let router = f.router(p.clone(), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let application = app(&f, &router, true);
+    let saved = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let before = mutations(&f).len();
+    let db_before = owned_snapshot::database(&f.root.path().join("db"));
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&saved.checkpoint_id, "denied")
+        )
+        .await
+        .is_err());
+    assert_eq!(before, mutations(&f).len());
+    assert_eq!(
+        db_before,
+        owned_snapshot::database(&f.root.path().join("db"))
+    );
+    let mut encoded =
+        serde_json::to_value(p.experimental_candidate_save.as_ref().unwrap()).unwrap();
+    assert!(encoded.get("allow_load").is_none());
+    encoded["allow_load"] = json!(true);
+    assert!(
+        serde_json::from_value::<ExperimentalCandidateSavePermitV1>(encoded)
+            .unwrap()
+            .allow_load
+    );
+    std::fs::write(
+        &p.candidate_startup.as_ref().unwrap().native_config,
+        "[lsp]\nenabled=true\n[hooker]\ndefault=\"None\"\nenabled=[]\nplugins=[]\n",
+    )
+    .unwrap();
+    assert!(application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .is_err());
+    assert_eq!(before, mutations(&f).len());
+    p.candidate_startup.as_mut().unwrap().lsp_enabled = true;
+    assert!(f.revision(p).is_err());
+}
+
+#[path = "candidate_load.rs"]
+mod load_tests;

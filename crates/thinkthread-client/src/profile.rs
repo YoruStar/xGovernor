@@ -15,6 +15,12 @@ use xgovernor_core::*;
 
 pub const SDK_COMMIT: &str = "6bef28e824b682cb7a2452855248a600af3c3491";
 pub const RPM_SHA256: &str = "7bdd0ec5f395cafbec4bef869f0468fb41ab8c0c4cedc26c0eefed7e91dcc939";
+fn default_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 fn denied() -> SessionDomainError {
     unsupported_joint("execution_profile")
 }
@@ -187,6 +193,12 @@ pub struct ExperimentPermit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperimentalCandidateSavePermitV1 {
+    #[serde(
+        default,
+        deserialize_with = "default_false",
+        skip_serializing_if = "is_false"
+    )]
+    pub allow_load: bool,
     pub approval_ref: String,
     pub principal: String,
     pub tenant_key: String,
@@ -197,9 +209,72 @@ pub struct ExperimentalCandidateSavePermitV1 {
     pub policy: JointCandidateCountPolicyV1,
     pub policy_digest: String,
 }
+/// Candidate admission binds declared startup constraints to independent deployment inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateStartupV1 {
+    pub schema_version: u32,
+    pub agent: String,
+    pub native_config: std::path::PathBuf,
+    pub native_config_sha256: String,
+    pub tt_profile_toml: std::path::PathBuf,
+    pub tt_profile_sha256: String,
+    pub agent_executable: std::path::PathBuf,
+    pub agent_sha256: String,
+    pub bridge_policy_ref: String,
+    pub lsp_enabled: bool,
+    pub hooker_default: String,
+    pub hooker_enabled: Vec<String>,
+    pub hooker_plugins: Vec<String>,
+}
+impl CandidateStartupV1 {
+    fn validate_inputs(&self) -> Result<(), SessionDomainError> {
+        if self.schema_version != 1
+            || self.agent != "xiaoo"
+            || self.lsp_enabled
+            || self.hooker_default != "None"
+            || !self.hooker_enabled.is_empty()
+            || !self.hooker_plugins.is_empty()
+            || !safe_ref(&self.bridge_policy_ref)
+        {
+            return Err(denied());
+        }
+        for (path, digest) in [
+            (&self.native_config, &self.native_config_sha256),
+            (&self.tt_profile_toml, &self.tt_profile_sha256),
+            (&self.agent_executable, &self.agent_sha256),
+        ] {
+            if !path.is_absolute()
+                || digest.len() != 64
+                || host_bytes_digest(&std::fs::read(path).map_err(|_| denied())?) != *digest
+            {
+                return Err(denied());
+            }
+        }
+        let input = std::fs::read_to_string(&self.native_config).map_err(|_| denied())?;
+        let config: toml::Value = toml::from_str(&input).map_err(|_| denied())?;
+        if config
+            .get("lsp")
+            .is_some_and(|lsp| lsp.get("enabled").and_then(toml::Value::as_bool) != Some(false))
+            || config.get("hooker").is_none_or(|h| {
+                h.get("default").and_then(toml::Value::as_str) != Some("None")
+                    || ["enabled", "plugins"].iter().any(|key| {
+                        h.get(*key)
+                            .and_then(toml::Value::as_array)
+                            .is_none_or(|v| !v.is_empty())
+                    })
+            })
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_startup: Option<CandidateStartupV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental_candidate_save: Option<ExperimentalCandidateSavePermitV1>,
     pub profile_id: String,
@@ -232,6 +307,8 @@ pub struct ExecutionProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_startup: Option<CandidateStartupV1>,
     pub host_sha256: String,
     pub owner_kind: String,
     pub runtime_kind: String,
@@ -256,6 +333,13 @@ impl ExecutionProfile {
         manifest: &DeploymentManifest,
         management: &ManagementConfig,
     ) -> Result<(), SessionDomainError> {
+        if self.candidate_startup.is_some() && self.candidate_startup != manifest.candidate_startup
+        {
+            return Err(denied());
+        }
+        if let Some(startup) = &self.candidate_startup {
+            startup.validate_inputs()?;
+        }
         self.release.validate()?;
         management.validate().map_err(|_| denied())?;
         if host_bytes_digest(&std::fs::read(&management.host_executable).map_err(|_| denied())?)
@@ -403,6 +487,17 @@ impl ProfileRevision {
         profile.validate(manifest, &management)?;
         if profile.owner_kind != ROOT_OWNER_KIND || profile.runtime_kind != ROOT_RUNTIME_KIND {
             return Err(denied());
+        }
+        if let Some(startup) = &profile.candidate_startup {
+            let source_dir = create
+                .config_dir_override
+                .as_ref()
+                .unwrap_or(&management.config_root);
+            if startup.native_config != source_dir.join("config.toml")
+                || !create.agent_args.is_empty()
+            {
+                return Err(denied());
+            }
         }
         let template = serde_json::to_value(&create).map_err(|_| denied())?;
         if template["agent"] != serde_json::json!({"kind":"profile","name":profile.tt_profile_ref})
@@ -564,6 +659,10 @@ impl ProfileRouter {
                 "home_directory":revision.management.home_directory,"executable_search_path":revision.management.executable_search_path,
                 "environment_keys":revision.management.base_environment.keys().collect::<Vec<_>>(),
             });
+            if let Some(startup) = &profile.candidate_startup {
+                references["candidate_startup"] =
+                    serde_json::to_value(startup).map_err(|_| denied())?;
+            }
             if let Some(permit) = &profile.experimental_candidate_save {
                 references["experimental_candidate_save"] =
                     serde_json::to_value(permit).map_err(|_| denied())?;
@@ -638,6 +737,54 @@ impl ProfileRouter {
             self.guard.protects_directory(path)?;
         }
         Ok(selected)
+    }
+    fn candidate_permit<'a>(
+        &self,
+        selected: &'a ProfileRevision,
+        context: &JointOperationContext,
+        repository: &Arc<dyn SessionRepository>,
+        load: bool,
+    ) -> Result<&'a ExperimentalCandidateSavePermitV1, SessionDomainError> {
+        let p = &selected.profile;
+        p.candidate_startup
+            .as_ref()
+            .ok_or_else(denied)?
+            .validate_inputs()?;
+        let permit = p.experimental_candidate_save.as_ref().ok_or_else(denied)?;
+        if !p.enabled
+            || p.admission_mode != AdmissionMode::Experiment
+            || !repository.supports_joint_candidate_transactions()
+            || context.actor_role != Role::Admin
+            || context.tenant_id.is_some()
+            || context.configuration_revision != p.revision
+            || context.runtime_kind != p.runtime_kind
+            || permit.principal != context.principal
+            || permit.tenant_key != context.owner_ref
+            || permit.profile_revision != p.revision
+            || permit.release_ref != RELEASE_REF
+            || permit.expires_at_ms <= self.clock.now_ms()
+            || !safe_ref(&permit.approval_ref)
+            || permit.environment_scope != "workspace_files_and_agent_session"
+            || permit.policy_digest != permit.policy.digest()
+        {
+            return Err(denied());
+        }
+        if p.workload != Workload::Research
+            || p.policy != RolePolicy::default()
+            || p.research_limits.token_fuse_enabled
+            || !(1..=300_000).contains(&p.research_limits.wall_timeout_ms)
+            || p.research_limits.expansion_bound == 0
+            || !p
+                .required_capabilities
+                .is_subset(&p.declaration.operation_subset)
+        {
+            return Err(denied());
+        }
+        permit.policy.validate()?;
+        if load && (!permit.allow_load || permit.policy.max_primary_attempts < 6) {
+            return Err(denied());
+        }
+        Ok(permit)
     }
     fn check_repository(
         &self,
@@ -805,37 +952,7 @@ impl JointSessionLifecycle for ProfileRouter {
         self.check_repository(&repository)?;
         let selected = self.record(&session)?;
         let p = &selected.profile;
-        let permit = p.experimental_candidate_save.as_ref().ok_or_else(denied)?;
-        if !p.enabled
-            || p.admission_mode != AdmissionMode::Experiment
-            || !repository.supports_joint_candidate_transactions()
-            || context.actor_role != Role::Admin
-            || context.tenant_id.is_some()
-            || context.configuration_revision != p.revision
-            || context.runtime_kind != p.runtime_kind
-            || permit.principal != context.principal
-            || permit.tenant_key != context.owner_ref
-            || permit.profile_revision != p.revision
-            || permit.release_ref != RELEASE_REF
-            || permit.expires_at_ms <= self.clock.now_ms()
-            || !safe_ref(&permit.approval_ref)
-            || permit.environment_scope != "workspace_files_and_agent_session"
-            || permit.policy_digest != permit.policy.digest()
-        {
-            return Err(denied());
-        }
-        if p.workload != Workload::Research
-            || p.policy != RolePolicy::default()
-            || p.research_limits.token_fuse_enabled
-            || !(1..=300_000).contains(&p.research_limits.wall_timeout_ms)
-            || p.research_limits.expansion_bound == 0
-            || !p
-                .required_capabilities
-                .is_subset(&p.declaration.operation_subset)
-        {
-            return Err(denied());
-        }
-        permit.policy.validate()?;
+        let permit = self.candidate_permit(selected, &context, &repository, false)?;
         crate::candidate_save::save(
             &selected.management,
             context,
@@ -843,6 +960,120 @@ impl JointSessionLifecycle for ProfileRouter {
             repository,
             permit.policy.clone(),
             self.clock.now_ms(),
+            p.research_limits.wall_timeout_ms,
+        )
+        .await
+    }
+    async fn load(
+        &self,
+        context: JointOperationContext,
+        checkpoint: JointCheckpointRecord,
+        request: session_protocol::SessionLoadRequest,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        self.check_repository(&repository)?;
+        let selected = self.revision(&checkpoint.binding.configuration_revision)?;
+        self.candidate_permit(selected, &context, &repository, true)?;
+        if request.llm.is_some()
+            || request.deployment != Default::default()
+            || !request.requested_capabilities.runtime.is_empty()
+            || !request.requested_capabilities.sandbox.is_empty()
+            || request.lease != Default::default()
+            || context.checkpoint_id.as_deref() != Some(&checkpoint.checkpoint_id)
+            || context.owner_ref != checkpoint.owner_ref
+            || context.tenant_id != checkpoint.tenant_id
+        {
+            return Err(denied());
+        }
+        let k = repository
+            .get_joint_binding(checkpoint.binding.clone())
+            .await?
+            .and_then(|b| b.candidate)
+            .ok_or_else(denied)?;
+        if k.public_checkpoint_id != checkpoint.checkpoint_id {
+            return Err(denied());
+        }
+        let id = context.target_runtime_id.as_deref().ok_or_else(denied)?;
+        let p = &selected.profile;
+        let mut record = k.provenance.source_snapshot.clone();
+        record.runtime_id = id.into();
+        record.conversation_id = request.conversation_id.unwrap_or(record.conversation_id);
+        record.sender_id = request.sender_id.unwrap_or(record.sender_id);
+        record.status = SessionStatus::Idle;
+        record.created_at_ms = self.clock.now_ms();
+        record.updated_at_ms = record.created_at_ms;
+        record.last_error = None;
+        record.lease = None;
+        record.lineage = None;
+        record.created_by = context.principal.clone();
+        record.workspace.root = format!(
+            "{}/.live/{}",
+            selected.management.fs_root.to_string_lossy(),
+            id
+        );
+        record.capabilities.runtime.clear();
+        record.capabilities.sandbox.clear();
+        let subset = &p.declaration.operation_subset;
+        for (profile, capability) in [
+            (Capability::HostRead, SandboxCapability::FileRead),
+            (Capability::HostWrite, SandboxCapability::FileWrite),
+            (Capability::HostExec, SandboxCapability::Exec),
+        ] {
+            if subset.contains(&profile) {
+                p.admit(
+                    &context.principal,
+                    &context.owner_ref,
+                    self.clock.now_ms(),
+                    false,
+                    &profile,
+                )?;
+                record.capabilities.sandbox.insert(capability);
+            }
+        }
+        let policy = HostCapabilityPolicyV1 {
+            schema_version: 1,
+            configuration_revision: p.revision.clone(),
+            deployment_id: p.deployment_id.clone(),
+            backend_release_ref: p.release.release_version.clone(),
+            sdk_fingerprint: EXPECTED_CONTRACT_FINGERPRINT.into(),
+            frozen_host_config_digest: management_config_digest(&selected.management),
+            evidence_refs: p.declaration.evidence_refs.values().cloned().collect(),
+            paths: HostPathPolicyV1 {
+                workspace_backend_root: record.workspace.root.clone(),
+                fs_relative_workspace: ".".into(),
+                home_relative: None,
+                mapping_version: 1,
+            },
+            exec: record
+                .capabilities
+                .sandbox
+                .contains(&SandboxCapability::Exec),
+            read: record
+                .capabilities
+                .sandbox
+                .contains(&SandboxCapability::FileRead),
+            overwrite: record
+                .capabilities
+                .sandbox
+                .contains(&SandboxCapability::FileWrite),
+            max_timeout_ms: p.research_limits.wall_timeout_ms,
+            max_output_bytes: 65536,
+            max_argv_items: 256,
+            max_argv_bytes: 32768,
+            max_file_bytes: 1048576,
+            max_inflight: 16,
+            max_reserved_bytes: 16777216,
+            mkdir_timeout_ms: 30000,
+            exited_settlement_declared: true,
+            timeout_settlement_declared: false,
+        };
+        crate::candidate_load::load(
+            &selected.management,
+            context,
+            k,
+            record,
+            policy,
+            repository,
             p.research_limits.wall_timeout_ms,
         )
         .await
@@ -911,6 +1142,23 @@ impl JointSessionLifecycle for ProfileRouter {
                 }
             }
         }
+        if crate::root_owner::loaded_target(&session, repository.clone())
+            .await?
+            .is_some()
+        {
+            selected
+                .owner
+                .ensure_attached(&session, repository.clone())
+                .await?;
+            return CandidateHostOwner::new(
+                selected.management.clone(),
+                selected.profile.owner_kind.clone(),
+                selected.profile.revision.clone(),
+                std::time::Duration::from_millis(selected.profile.research_limits.wall_timeout_ms),
+            )?
+            .prepare_host_operation(context, session, request, repository)
+            .await;
+        }
         selected
             .owner
             .prepare_host_operation(context, session, request, repository)
@@ -945,17 +1193,49 @@ impl JointSessionLifecycle for ProfileRouter {
     ) -> Result<(), SessionDomainError> {
         self.check_repository(&repository)?;
         let selected = self.revision(&pending.admission.binding.configuration_revision)?;
+        if pending.request.candidate_load.is_some() {
+            selected
+                .profile
+                .candidate_startup
+                .as_ref()
+                .ok_or_else(denied)?
+                .validate_inputs()?;
+            return Box::pin(crate::candidate_load::reconcile(
+                &selected.management,
+                pending,
+                repository,
+                selected.profile.research_limits.wall_timeout_ms,
+            ))
+            .await;
+        }
         if pending.request.candidate.is_some() {
-            return crate::candidate_save::reconcile(
+            selected
+                .profile
+                .candidate_startup
+                .as_ref()
+                .ok_or_else(denied)?
+                .validate_inputs()?;
+            return Box::pin(crate::candidate_save::reconcile(
                 &selected.management,
                 pending,
                 repository,
                 self.clock.now_ms(),
                 selected.profile.research_limits.wall_timeout_ms,
-            )
+            ))
             .await;
+        }
+        if pending.request.context.operation.starts_with("host_") {
+            return CandidateHostOwner::new(
+                selected.management.clone(),
+                selected.profile.owner_kind.clone(),
+                selected.profile.revision.clone(),
+                std::time::Duration::from_millis(selected.profile.research_limits.wall_timeout_ms),
+            )?
+            .recover_host(pending.admission.intent_id, repository)
+            .await
+            .map(|_| ());
         }
         selected.owner.reconcile(pending, repository).await
     }
-    // Load and public close retain the lifecycle's strict refusal.
+    // Public close remains disabled until its resource lifecycle is assembled.
 }

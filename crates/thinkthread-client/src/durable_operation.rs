@@ -126,6 +126,18 @@ impl<'a> DurableManagementOperation<'a> {
                     .get_joint_binding(admission.binding.clone())
                     .await?
                     .ok_or(DurableOperationError::Identity("Message binding missing"))?;
+                let loaded = if binding.creation.candidate_load.is_some() {
+                    let record = self
+                        .repository
+                        .get(&pending.request.source_id)
+                        .await?
+                        .ok_or(DurableOperationError::Identity("loaded Session absent"))?;
+                    crate::root_owner::loaded_target(&record, self.repository.clone())
+                        .await?
+                        .is_some_and(|target| target.id == req.recipient_thinkthread_id)
+                } else {
+                    false
+                };
                 if pending.request.context.operation != "turn"
                     || native.effect != NativeEffect::Mutate
                     || native.compensation
@@ -133,10 +145,12 @@ impl<'a> DurableManagementOperation<'a> {
                     || serde_json::to_value(&req)
                         .map_err(|_| DurableOperationError::Identity("Message encoding"))?
                         != native.params
-                    || !binding
-                        .objects
-                        .iter()
-                        .any(|o| o.kind == "root" && o.id == req.recipient_thinkthread_id)
+                    || !(loaded
+                        || (binding.creation.candidate_load.is_none()
+                            && binding
+                                .objects
+                                .iter()
+                                .any(|o| o.kind == "root" && o.id == req.recipient_thinkthread_id)))
                 {
                     return Err(DurableOperationError::Identity(
                         "Message target is not owned",
