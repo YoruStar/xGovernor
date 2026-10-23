@@ -645,6 +645,105 @@ async fn previous_release_fields_and_evidence_are_rejected_without_side_effects(
 }
 
 #[tokio::test]
+async fn release_evidence_rejects_stale_or_unprefixed_references_in_both_adapters() {
+    let f = Fixture::new();
+    let _old = f.stored_with_pending().await;
+    let database = || {
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let tables = db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut statement = db
+                    .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                    .unwrap();
+                let columns = statement.column_count();
+                let rows = statement
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|i| row.get_ref(i).map(|v| format!("{v:?}")))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                (table, rows)
+            })
+            .collect::<Vec<_>>()
+    };
+    let capabilities = f.profile("B").declaration.operation_subset;
+    for capability in std::iter::once(None).chain(capabilities.into_iter().map(Some)) {
+        for reference in [
+            "alpha12/compatibility",
+            "compatibility",
+            "alpha13/invalid ref",
+        ] {
+            for side in ["profile", "manifest", "both"] {
+                let mut p = f.profile("B");
+                let mut manifest = f.manifest("B");
+                let replace =
+                    |release: &mut ReleaseBinding, declaration: &mut CapabilityDeclaration| {
+                        if let Some(capability) = &capability {
+                            declaration
+                                .evidence_refs
+                                .insert(capability.clone(), reference.into());
+                        } else {
+                            release.compatibility_evidence_ref = reference.into();
+                        }
+                    };
+                if side != "manifest" {
+                    replace(&mut p.release, &mut p.declaration);
+                }
+                if side != "profile" {
+                    replace(&mut manifest.release, &mut manifest.declaration);
+                }
+                for host in [false, true] {
+                    let before = f.snapshot();
+                    let trace = f.trace();
+                    let database_before = database();
+                    let result = if host {
+                        ProfileRevision::host(
+                            p.clone(),
+                            &manifest,
+                            f.configurations["B"].clone(),
+                            2000,
+                        )
+                    } else {
+                        revision_with_manifest(&f, p.clone(), &manifest)
+                    };
+                    assert!(matches!(
+                        result,
+                        Err(SessionDomainError::UnsupportedCapability { .. })
+                    ));
+                    assert_eq!(f.snapshot(), before);
+                    assert_eq!(f.trace(), trace);
+                    assert_eq!(database(), database_before);
+                    eprintln!("rejected evidence={capability:?} reference={reference} side={side} host={host}: database, workspace and trace unchanged");
+                }
+            }
+        }
+    }
+    let before = f.snapshot();
+    let trace = f.trace();
+    assert!(revision_with_manifest(&f, f.profile("B"), &f.manifest("B")).is_ok());
+    assert!(ProfileRevision::host(
+        f.profile("B"),
+        &f.manifest("B"),
+        f.configurations["B"].clone(),
+        2000,
+    )
+    .is_ok());
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(f.trace(), trace);
+}
+
+#[tokio::test]
 async fn persisted_previous_release_configuration_cannot_be_rebound_or_recovered() {
     let f = Fixture::new();
     let old = f.stored_with_pending().await;

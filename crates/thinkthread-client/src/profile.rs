@@ -25,6 +25,9 @@ fn safe_ref(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._:@+-".contains(&b))
 }
+fn release_evidence_ref(value: &str) -> bool {
+    safe_ref(value) && value.starts_with(RELEASE_EVIDENCE_PREFIX)
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseBinding {
@@ -48,7 +51,7 @@ impl ReleaseBinding {
             || self.builtin_extension_version_ref != "builtin-xiaoo/v7"
             || !safe_ref(&self.endside_version_ref)
             || !safe_ref(&self.session_format_ref)
-            || !safe_ref(&self.compatibility_evidence_ref)
+            || !release_evidence_ref(&self.compatibility_evidence_ref)
         {
             return Err(denied());
         }
@@ -310,7 +313,7 @@ impl ExecutionProfile {
             || declaration
                 .evidence_refs
                 .values()
-                .any(|v| !safe_ref(v) || !v.starts_with(RELEASE_EVIDENCE_PREFIX))
+                .any(|v| !release_evidence_ref(v))
         {
             return Err(denied());
         }
