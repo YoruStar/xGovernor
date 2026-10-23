@@ -1211,3 +1211,27 @@ async fn terminal_observations_are_idempotent_after_retaining_partial_identities
 
 #[path = "candidate_store_tests.rs"]
 mod candidate;
+
+#[tokio::test]
+async fn unused_joint_reservation_kinds_reject_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let repo = SqliteSessionRepository::open(&path)
+        .unwrap()
+        .with_joint_budget_policy(budgets(3, 0))
+        .unwrap();
+    for kind in ["disk", "replica", "repair"] {
+        let mut req = request("rejected", "open", "", "target", "", "root", None);
+        req.reservations.push(JointResourceReservation {
+            kind: kind.into(),
+            units: 1,
+            limit: 0,
+        });
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            matches!(repo.prepare_joint_operation(req).await, Err(SessionDomainError::InvalidRequest { message }) if message.contains("invalid joint reservation"))
+        );
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after, "{kind}");
+    }
+}

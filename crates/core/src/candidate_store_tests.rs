@@ -1006,7 +1006,7 @@ async fn candidate_source_fence_excludes_independent_host_steps_and_turns() {
         schema_version: 1,
         configuration_revision: live.binding.configuration_revision.clone(),
         deployment_id: "fixture".into(),
-        backend_release_ref: "alpha12/0.1.0-26".into(),
+        backend_release_ref: "alpha13/0.1.0-27".into(),
         sdk_fingerprint: "typed-fixture".into(),
         frozen_host_config_digest: "d".repeat(64),
         evidence_refs: vec!["fixture".into()],

@@ -38,17 +38,8 @@ impl DeploymentBudgetConfiguration {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/._:@+-".contains(&b))
             || self.resources.iter().any(|(kind, b)| {
-                ![
-                    "session",
-                    "root",
-                    "replica",
-                    "checkpoint",
-                    "repair",
-                    "disk",
-                    "operation",
-                    "record_bytes",
-                ]
-                .contains(&kind.as_str())
+                !["session", "root", "checkpoint", "operation", "record_bytes"]
+                    .contains(&kind.as_str())
                     || b.recovery_reserve > b.total
             })
         {
@@ -1398,9 +1389,9 @@ mod tests {
 
 #[cfg(test)]
 mod capacity_tests {
-    use super::tests::{complete_budget, new_allocation, Fixture};
+    use super::tests::{budget, complete_budget, new_allocation, Fixture};
     use super::*;
-    use crate::SessionRepository;
+    use crate::{JointResourceBudget, SessionRepository};
 
     #[tokio::test]
     async fn ordinary_operation_slots_preserve_recovery_capacity_and_rollback_competition() {
@@ -1602,6 +1593,54 @@ mod capacity_tests {
         .unwrap();
         assert_eq!(zero.resources["session"].total, 0);
         assert_eq!(zero.resources["session"].recovery_reserve, 0);
+    }
+    #[test]
+    fn unused_joint_budget_kinds_reject_before_configuration_side_effects() {
+        let f = Fixture::new();
+        let before = business_snapshot(&f.database);
+        for kind in ["disk", "replica", "repair"] {
+            for mixed in [false, true] {
+                let mut resources = if mixed {
+                    budget(4)
+                } else {
+                    JointBudgetPolicy::new()
+                };
+                resources.insert(
+                    kind.into(),
+                    JointResourceBudget {
+                        total: 1,
+                        recovery_reserve: 0,
+                    },
+                );
+                let configuration = DeploymentBudgetConfiguration {
+                    policy_ref: "budget/v1".into(),
+                    resources: resources.clone(),
+                };
+                assert!(DeploymentBudgetConfiguration::parse(
+                    &serde_json::to_string(&configuration).unwrap()
+                )
+                .is_err());
+                assert!(SqliteSessionRepository::open(&f.database)
+                    .unwrap()
+                    .with_joint_budget_policy(resources)
+                    .is_err());
+                let absent = f.root.path().join("absent");
+                assert!(DeploymentGuard::acquire_with_configuration(
+                    &absent.join("db"),
+                    "deployment",
+                    &absent.join("locks"),
+                    &[absent.join("resources")],
+                    &configuration
+                )
+                .is_err());
+                assert!(!absent.exists());
+                assert_eq!(business_snapshot(&f.database), before);
+            }
+        }
+        let guard = f.guard();
+        assert!(guard.repository(budget(4)).is_ok());
+        assert!(guard.repository(budget(3)).is_err());
+        assert_eq!(business_snapshot(&f.database), before);
     }
     #[tokio::test]
     async fn policy_reference_and_hash_are_persisted_and_required_for_every_connection() {

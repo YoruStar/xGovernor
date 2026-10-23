@@ -137,7 +137,7 @@ and `OperationInProgress` retain the blocker even with that delivery value.
 Other accepted rejections query the original operation UUID and verify its handle,
 digest and target. A terminal failed write also requires a public read confirming
 that the requested bytes were not published. Read rejections are recognized only
-for `backend_release_ref=alpha12/0.1.0-26` (Management SDK `95876aa`), with
+for `backend_release_ref=alpha13/0.1.0-27` (Management SDK `6bef28e`), with
 `FileOperationFailed`, `delivery=not_sent`, no `details`, and one of these exact
 messages observed for target-level failures in that fixed release:
 

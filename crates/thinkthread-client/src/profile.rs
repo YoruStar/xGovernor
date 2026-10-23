@@ -13,8 +13,8 @@ use std::{
 };
 use xgovernor_core::*;
 
-pub const SDK_COMMIT: &str = "95876aafd4e6cb04593e536b8117f63683434a09";
-pub const RPM_SHA256: &str = "0fb551a810bade016106405872c6164b7bc9c38d653e0c8c33c5e0ca52370d89";
+pub const SDK_COMMIT: &str = "6bef28e824b682cb7a2452855248a600af3c3491";
+pub const RPM_SHA256: &str = "7bdd0ec5f395cafbec4bef869f0468fb41ab8c0c4cedc26c0eefed7e91dcc939";
 fn denied() -> SessionDomainError {
     unsupported_joint("execution_profile")
 }

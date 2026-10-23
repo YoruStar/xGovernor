@@ -230,8 +230,7 @@ fn validate_request(request: &JointPrepareRequest) -> Result<()> {
     }
     let mut kinds = BTreeSet::new();
     for reservation in &request.reservations {
-        if !["session", "root", "replica", "checkpoint", "repair", "disk"]
-            .contains(&reservation.kind.as_str())
+        if !["session", "root", "checkpoint"].contains(&reservation.kind.as_str())
             || reservation.units == 0
             || !kinds.insert(reservation.kind.clone())
         {

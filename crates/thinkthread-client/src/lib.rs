@@ -28,13 +28,13 @@ use std::time::Duration;
 use sdk::{ClientOptions, ManagementError, ThinkThreadClient};
 pub use thinkthread_management as sdk;
 
-/// The Management v2 contract paired with the pinned alpha12 SDK.
+/// The Management v2 contract paired with the pinned alpha13 SDK.
 pub const EXPECTED_CONTRACT_FINGERPRINT: &str =
     "108b79fe36a3c321e292fdee278edcc5162f1e03eb443a5613f835b4f3b54737";
 
-pub(crate) const RELEASE_VERSION: &str = "alpha12/0.1.0-26";
-pub(crate) const RELEASE_REF: &str = "alpha12";
-pub(crate) const RELEASE_EVIDENCE_PREFIX: &str = "alpha12/";
+pub(crate) const RELEASE_VERSION: &str = "alpha13/0.1.0-27";
+pub(crate) const RELEASE_REF: &str = "alpha13";
+pub(crate) const RELEASE_EVIDENCE_PREFIX: &str = "alpha13/";
 
 /// Explicit deployment context; no roots or environment are inherited by default.
 #[derive(Clone)]

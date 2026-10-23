@@ -175,7 +175,7 @@ impl Fixture {
             schema_version: 1,
             configuration_revision: "fixed".into(),
             deployment_id: "fixture".into(),
-            backend_release_ref: "alpha12/0.1.0-26".into(),
+            backend_release_ref: "alpha13/0.1.0-27".into(),
             sdk_fingerprint: sdk::MANAGEMENT_CONTRACT_FINGERPRINT.into(),
             frozen_host_config_digest: management_config_digest(&config),
             evidence_refs: vec!["typed-transport-fixture".into()],
@@ -2423,54 +2423,60 @@ async fn native_current_view_host_bridge() {
 
 #[tokio::test]
 async fn accepted_mutation_rejections_query_only_original_identity_and_require_postconditions() {
-    for method in ["write", "exec"] {
-        for case in [
-            "failed-old",
-            "failed-new",
-            "failed-directory",
-            "failed-missing-file",
-            "failed-read-error",
-            "failed-branch-metadata",
-            "failed-same-suffix",
-            "failed-old-wording",
-            "failed-read-details-child",
-            "failed-read-details-path",
-            "failed-directory-recovery",
-            "failed-directory-branch-recovery",
-            "failed-missing-branch-recovery",
-            "failed-directory-get-error",
-            "failed-directory-wrong-branch",
-            "failed-directory-missing-branch-state",
-            "needs_recovery",
-            "in_progress",
-            "accepted",
-            "not-found",
-            "bad-digest",
-            "bad-handle",
-            "bad-target",
-            "missing-error",
-            "missing-completed",
-        ] {
-            let f = Fixture::new().await;
-            let bytes = vec![0, 255, 7];
-            let state = match case {
-                "in_progress" => "running",
-                "needs_recovery" | "accepted" | "not-found" => case,
-                _ => "failed",
-            };
-            let mut patch = json!({"scenario":"accepted-error","error_code":"FileOperationFailed","delivery":"accepted","query_state":state,"files":{"work/artifact":STANDARD.encode(if matches!(case,"failed-new"|"failed-branch-metadata"|"failed-same-suffix") {bytes.clone()}else{vec![2]})}});
-            if case.starts_with("failed-directory") || case == "failed-old-wording" {
-                patch["postcondition_read_error"] = json!("FileOperationFailed");
-                patch["postcondition_read_message"] = json!(
+    for message_override in [
+        None,
+        Some("unrelated diagnostic"),
+        Some("filesystem branch: fs snapshot: No such file or directory (os error 2)"),
+    ] {
+        for method in ["write", "exec"] {
+            for case in [
+                "failed-old",
+                "failed-new",
+                "failed-directory",
+                "failed-missing-file",
+                "failed-read-error",
+                "failed-branch-metadata",
+                "failed-same-suffix",
+                "failed-old-wording",
+                "failed-read-details-child",
+                "failed-read-details-path",
+                "failed-directory-recovery",
+                "failed-directory-branch-recovery",
+                "failed-missing-branch-recovery",
+                "failed-directory-get-error",
+                "failed-directory-wrong-branch",
+                "failed-directory-missing-branch-state",
+                "needs_recovery",
+                "in_progress",
+                "accepted",
+                "not-found",
+                "bad-digest",
+                "bad-handle",
+                "bad-target",
+                "missing-error",
+                "missing-completed",
+            ] {
+                let f = Fixture::new().await;
+                let bytes = vec![0, 255, 7];
+                let state = match case {
+                    "in_progress" => "running",
+                    "needs_recovery" | "accepted" | "not-found" => case,
+                    _ => "failed",
+                };
+                let mut patch = json!({"scenario":"accepted-error","error_code":"FileOperationFailed","delivery":"accepted","query_state":state,"files":{"work/artifact":STANDARD.encode(if matches!(case,"failed-new"|"failed-branch-metadata"|"failed-same-suffix") {bytes.clone()}else{vec![2]})}});
+                if case.starts_with("failed-directory") || case == "failed-old-wording" {
+                    patch["postcondition_read_error"] = json!("FileOperationFailed");
+                    patch["postcondition_read_message"] = json!(
                     "filesystem branch: invalid execution policy: only regular file reads are supported"
                 );
-            }
-            if case.starts_with("failed-missing") || case.starts_with("failed-read-details") {
-                patch["postcondition_read_error"] = json!("FileOperationFailed");
-                patch["postcondition_read_message"] =
-                    json!("filesystem branch: fs snapshot: No such file or directory (os error 2)");
-            }
-            for (name, message) in [
+                }
+                if case.starts_with("failed-missing") || case.starts_with("failed-read-details") {
+                    patch["postcondition_read_error"] = json!("FileOperationFailed");
+                    patch["postcondition_read_message"] = json!(
+                        "filesystem branch: fs snapshot: No such file or directory (os error 2)"
+                    );
+                }
+                for (name, message) in [
                 ("failed-branch-metadata", "filesystem branch: opening branch metadata: No such file or directory (os error 2)"),
                 ("failed-same-suffix", "filesystem branch: unrelated dependency: No such file or directory (os error 2)"),
                 ("failed-old-wording", "filesystem branch: invalid execution policy: target is not a regular file"),
@@ -2480,133 +2486,124 @@ async fn accepted_mutation_rejections_query_only_original_identity_and_require_p
                     patch["postcondition_read_message"] = json!(message);
                 }
             }
-            match case {
-                "failed-read-details-child" => {
-                    patch["postcondition_read_details"] = json!({"thinkthreadId":"other-child"})
+                match case {
+                    "failed-read-details-child" => {
+                        patch["postcondition_read_details"] = json!({"thinkthreadId":"other-child"})
+                    }
+                    "failed-read-details-path" => {
+                        patch["postcondition_read_details"] = json!({"path":"other-file"})
+                    }
+                    "failed-directory-recovery" => {
+                        patch["postcondition_needs_recovery"] = json!(true)
+                    }
+                    "failed-directory-branch-recovery" | "failed-missing-branch-recovery" => {
+                        patch["postcondition_branch_state"] = json!("needs_recovery")
+                    }
+                    "failed-directory-get-error" => {
+                        patch["postcondition_get_rejected"] = json!(true)
+                    }
+                    "failed-directory-wrong-branch" => {
+                        patch["postcondition_wrong_branch"] = json!(true)
+                    }
+                    "failed-directory-missing-branch-state" => {
+                        patch["postcondition_branch_state"] = Value::Null
+                    }
+                    _ => {}
                 }
-                "failed-read-details-path" => {
-                    patch["postcondition_read_details"] = json!({"path":"other-file"})
+                if case == "failed-read-error" {
+                    patch["postcondition_read_error"] = json!("ThinkThreadNotFound");
                 }
-                "failed-directory-recovery" => patch["postcondition_needs_recovery"] = json!(true),
-                "failed-directory-branch-recovery" | "failed-missing-branch-recovery" => {
-                    patch["postcondition_branch_state"] = json!("needs_recovery")
+                for (name, field) in [
+                    ("bad-digest", "query_bad_digest"),
+                    ("bad-handle", "query_bad_handle"),
+                    ("bad-target", "query_error_target"),
+                    ("missing-error", "query_missing_error"),
+                    ("missing-completed", "query_missing_completed"),
+                ] {
+                    if case == name {
+                        patch[field] = json!(true);
+                    }
                 }
-                "failed-directory-get-error" => patch["postcondition_get_rejected"] = json!(true),
-                "failed-directory-wrong-branch" => {
-                    patch["postcondition_wrong_branch"] = json!(true)
+                if patch.get("postcondition_read_error").is_some() {
+                    if let Some(message) = message_override {
+                        patch["postcondition_read_message"] = json!(message);
+                    }
                 }
-                "failed-directory-missing-branch-state" => {
-                    patch["postcondition_branch_state"] = Value::Null
+                f.state(patch);
+                let request = if method == "write" {
+                    write(bytes)
+                } else {
+                    execute(exec())
+                };
+                let a = f.access("accepted", request.clone()).await.unwrap();
+                if method == "write" {
+                    assert!(a.backend.write_host(request).await.is_err());
+                } else {
+                    assert!(a.backend.exec().exec(exec()).await.is_err());
                 }
-                _ => {}
-            }
-            if case == "failed-read-error" {
-                patch["postcondition_read_error"] = json!("ThinkThreadNotFound");
-            }
-            for (name, field) in [
-                ("bad-digest", "query_bad_digest"),
-                ("bad-handle", "query_bad_handle"),
-                ("bad-target", "query_error_target"),
-                ("missing-error", "query_missing_error"),
-                ("missing-completed", "query_missing_completed"),
-            ] {
-                if case == name {
-                    patch[field] = json!(true);
-                }
-            }
-            f.state(patch);
-            let request = if method == "write" {
-                write(bytes)
-            } else {
-                execute(exec())
-            };
-            let a = f.access("accepted", request.clone()).await.unwrap();
-            if method == "write" {
-                assert!(a.backend.write_host(request).await.is_err());
-            } else {
-                assert!(a.backend.exec().exec(exec()).await.is_err());
-            }
-            let h = f.intent("accepted").await;
-            let settled = method == "write"
-                && matches!(
-                    case,
-                    "failed-old" | "failed-directory" | "failed-missing-file"
+                let h = f.intent("accepted").await;
+                let settled = method == "write" && case == "failed-old";
+                assert_eq!(
+                    h.state,
+                    if settled { "failed" } else { "unknown" },
+                    "{method}/{case}"
                 );
-            assert_eq!(
-                h.state,
-                if settled { "failed" } else { "unknown" },
-                "{method}/{case}"
-            );
-            assert_eq!(h.result.is_some(), settled, "{method}/{case}");
-            assert_eq!(f.count(&format!("thinkthread.{method}")), 1);
-            assert_eq!(f.count("operation.get"), 1);
-            let query = f
-                .trace()
-                .into_iter()
-                .find(|v| v["method"] == "operation.get")
-                .unwrap();
-            assert_eq!(
-                query["params"]["operationId"],
-                h.prepared.native[0].operation_id
-            );
-            assert!(!h.recovery_evidence.is_empty());
-            if case != "not-found" {
-                assert!(
-                    h.recovery_evidence.iter().any(|e| e["state"] == state),
-                    "{method}/{case}: no parsed original query view"
+                assert_eq!(h.result.is_some(), settled, "{method}/{case}");
+                assert_eq!(f.count(&format!("thinkthread.{method}")), 1);
+                assert_eq!(f.count("operation.get"), 1);
+                let query = f
+                    .trace()
+                    .into_iter()
+                    .find(|v| v["method"] == "operation.get")
+                    .unwrap();
+                assert_eq!(
+                    query["params"]["operationId"],
+                    h.prepared.native[0].operation_id
                 );
-            }
-            let (dirty,holder):(u32,Option<String>)=f.conn().query_row("SELECT w.dirty,f.holder FROM joint_host_workspace w JOIN joint_fences f ON f.id='live' AND f.kind='source'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-            assert_eq!(dirty, if settled { 0 } else { 1 });
-            assert_eq!(holder.is_some(), !settled);
-            let allocation: String = f
-                .conn()
-                .query_row(
-                    "SELECT state FROM joint_host_allocations WHERE intent_id='accepted'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(allocation, if settled { "released" } else { "reserved" });
-            let hold:u32=f.conn().query_row("SELECT count(*) FROM joint_refs WHERE kind='host_hold' AND public_id='accepted'",[],|r|r.get(0)).unwrap();
-            assert_eq!(hold, u32::from(!settled));
-            if settled {
-                if case != "failed-old" {
-                    let post = h
-                        .recovery_evidence
-                        .iter()
-                        .find(|e| e["kind"] == "failed_write_postcondition")
-                        .unwrap();
-                    assert_eq!(
-                        post["observation"]["branch"]["view"]["fsBranchState"],
-                        "attached"
-                    );
-                    assert_eq!(
-                        post["observation"]["branch"]["view"]["needsRecovery"],
-                        false
+                assert!(!h.recovery_evidence.is_empty());
+                if case != "not-found" {
+                    assert!(
+                        h.recovery_evidence.iter().any(|e| e["state"] == state),
+                        "{method}/{case}: no parsed original query view"
                     );
                 }
-                assert_eq!(h.cleanup_state, "done");
-                assert!(h.blocker_id.is_none());
-                let before = f.snapshot();
-                assert!(f
-                    .owner()
-                    .recover_host("accepted".into(), repository(&f.root.path().join("db")))
-                    .await
-                    .is_err());
-                assert_eq!(before, f.snapshot());
-                assert!(f.access("next", write(vec![1])).await.is_ok());
-            } else {
-                assert!(h.blocker_id.is_some());
-                let before = f.snapshot();
-                assert!(f
-                    .repo
-                    .finish_host(a.access.clone(), json!({"error":"unsafe"}))
-                    .await
-                    .is_err());
-                assert!(f.repo.finish_host_cleanup(a.access).await.is_err());
-                assert!(f.access("next", write(vec![1])).await.is_err());
-                assert_eq!(before, f.snapshot());
+                let (dirty,holder):(u32,Option<String>)=f.conn().query_row("SELECT w.dirty,f.holder FROM joint_host_workspace w JOIN joint_fences f ON f.id='live' AND f.kind='source'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+                assert_eq!(dirty, if settled { 0 } else { 1 });
+                assert_eq!(holder.is_some(), !settled);
+                let allocation: String = f
+                    .conn()
+                    .query_row(
+                        "SELECT state FROM joint_host_allocations WHERE intent_id='accepted'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(allocation, if settled { "released" } else { "reserved" });
+                let hold:u32=f.conn().query_row("SELECT count(*) FROM joint_refs WHERE kind='host_hold' AND public_id='accepted'",[],|r|r.get(0)).unwrap();
+                assert_eq!(hold, u32::from(!settled));
+                if settled {
+                    assert_eq!(h.cleanup_state, "done");
+                    assert!(h.blocker_id.is_none());
+                    let before = f.snapshot();
+                    assert!(f
+                        .owner()
+                        .recover_host("accepted".into(), repository(&f.root.path().join("db")))
+                        .await
+                        .is_err());
+                    assert_eq!(before, f.snapshot());
+                    assert!(f.access("next", write(vec![1])).await.is_ok());
+                } else {
+                    assert!(h.blocker_id.is_some());
+                    let before = f.snapshot();
+                    assert!(f
+                        .repo
+                        .finish_host(a.access.clone(), json!({"error":"unsafe"}))
+                        .await
+                        .is_err());
+                    assert!(f.repo.finish_host_cleanup(a.access).await.is_err());
+                    assert!(f.access("next", write(vec![1])).await.is_err());
+                    assert_eq!(before, f.snapshot());
+                }
             }
         }
     }
@@ -2753,11 +2750,11 @@ mod execution_profiles {
             "ordinary_cancel"
         ]);
         let p:ExecutionProfile=serde_json::from_value(json!({
-            "profile_id":"host-research","revision":"fixed","owner_kind":"candidate-fixture","runtime_kind":"fixture","backing_schema":"joint_v1","deployment_id":"fixture","context_ref":"context/fixed","context_digest":management_config_digest(&f.config),"tt_profile_ref":"builtin-profile/fixed","model_refs":["model/fixed"],"secret_version_refs":{},"release_ref":"alpha12",
-            "release":{"public_sdk_commit":SDK_COMMIT,"release_version":"alpha12/0.1.0-26","architecture":"aarch64-unknown-linux-gnu","rpm_sha256":RPM_SHA256,"management_fingerprint":sdk::MANAGEMENT_CONTRACT_FINGERPRINT,"builtin_extension_version_ref":"builtin-xiaoo/v7","endside_version_ref":"deployment/endside","session_format_ref":"deployment/session-format","compatibility_evidence_ref":"alpha12/compatible"},
-            "declaration":{"declaration_id":"alpha12/public-mappings","schema_version":1,"release_ref":"alpha12","public_contract_refs":["management/v2"],"operation_subset":operations,"usage_mode":"unknown","policy_subset":"empty","cancel_mode":"ordinary_checkpoint_required","observation_mode":"terminal_only","evidence_refs":{"message":"alpha12/message","host_read":"alpha12/host-read","host_write":"alpha12/host-write","host_exec":"alpha12/host-exec","ordinary_cancel":"alpha12/cancel"}},
+            "profile_id":"host-research","revision":"fixed","owner_kind":"candidate-fixture","runtime_kind":"fixture","backing_schema":"joint_v1","deployment_id":"fixture","context_ref":"context/fixed","context_digest":management_config_digest(&f.config),"tt_profile_ref":"builtin-profile/fixed","model_refs":["model/fixed"],"secret_version_refs":{},"release_ref":"alpha13",
+            "release":{"public_sdk_commit":SDK_COMMIT,"release_version":"alpha13/0.1.0-27","architecture":"aarch64-unknown-linux-gnu","rpm_sha256":RPM_SHA256,"management_fingerprint":sdk::MANAGEMENT_CONTRACT_FINGERPRINT,"builtin_extension_version_ref":"builtin-xiaoo/v7","endside_version_ref":"deployment/endside","session_format_ref":"deployment/session-format","compatibility_evidence_ref":"alpha13/compatible"},
+            "declaration":{"declaration_id":"alpha13/public-mappings","schema_version":1,"release_ref":"alpha13","public_contract_refs":["management/v2"],"operation_subset":operations,"usage_mode":"unknown","policy_subset":"empty","cancel_mode":"ordinary_checkpoint_required","observation_mode":"terminal_only","evidence_refs":{"message":"alpha13/message","host_read":"alpha13/host-read","host_write":"alpha13/host-write","host_exec":"alpha13/host-exec","ordinary_cancel":"alpha13/cancel"}},
             "workload":"research","role":"research","policy":{},"required_capabilities":["host_read"],"research_limits":{"token_fuse_enabled":false,"wall_timeout_ms":1000,"expansion_bound":10},"enabled":true,"admission_mode":"experiment",
-            "experiment_allowlist":[{"approval_ref":"research/approval","principal":"fixture","tenant_key":"tenant/a","profile_revision":"fixed","release_ref":"alpha12","workload":"research","capability_subset":operations,"expires_at_ms":1000}]
+            "experiment_allowlist":[{"approval_ref":"research/approval","principal":"fixture","tenant_key":"tenant/a","profile_revision":"fixed","release_ref":"alpha13","workload":"research","capability_subset":operations,"expires_at_ms":1000}]
         })).unwrap();
         let manifest = DeploymentManifest {
             host_sha256: host_bytes_digest(&std::fs::read(&f.config.host_executable).unwrap()),
@@ -3080,7 +3077,7 @@ async fn cancelled_workspace_cannot_publish_artifact_evidence_after_host_complet
 #[tokio::test]
 async fn previous_release_host_records_reject_prepare_and_recovery_unchanged() {
     for (field, value) in [
-        ("backend_release_ref", "alpha11/0.1.0-25"),
+        ("backend_release_ref", "alpha12/0.1.0-26"),
         ("backend_release_ref", "unverified/release"),
         (
             "sdk_fingerprint",
@@ -3178,7 +3175,6 @@ async fn previous_release_host_records_reject_prepare_and_recovery_unchanged() {
 
 #[tokio::test]
 async fn optional_completion_does_not_change_host_results_or_artifact_records() {
-    let f = Fixture::new().await;
     let mut expected = None;
     let mut expected_failure_view = None;
     for (index, completion) in [
@@ -3188,6 +3184,7 @@ async fn optional_completion_does_not_change_host_results_or_artifact_records() 
         json!({"outcome":"start_failed","failureCode":"fixture","failureCategory":"execution","finishedAtMs":"3"}),
         json!({"outcome":"runner_failed","finishedAtMs":"4"}),
     ].into_iter().enumerate() {
+        let f = Fixture::new().await;
         std::fs::write(f.root.path().join("state.json"), b"{}").unwrap();
         f.state(json!({"completion":completion}));
         let request = write(vec![0, 255, 3]);
@@ -3210,9 +3207,9 @@ async fn optional_completion_does_not_change_host_results_or_artifact_records() 
         let access = f.access(&format!("failed-{index}"), request.clone()).await.unwrap();
         assert!(access.backend.write_host(request).await.is_err());
         let failed = f.intent(&format!("failed-{index}")).await;
-        assert_eq!(failed.state, "failed");
-        assert!(failed.blocker_id.is_none());
-        let view = failed.recovery_evidence.iter().find(|e|e["kind"]=="failed_write_postcondition").unwrap()["observation"]["branch"]["view"].clone();
+        assert_eq!(failed.state, "unknown");
+        assert!(failed.blocker_id.is_some());
+        let view = failed.recovery_evidence.iter().find(|e|e["kind"]=="failed_write_postcondition").unwrap()["observation"].clone();
         if let Some(ref expected) = expected_failure_view { assert_eq!(&view, expected); }
         else { expected_failure_view = Some(view); }
         let persisted = serde_json::to_string(&owned_snapshot::database(&f.root.path().join("db"))).unwrap();

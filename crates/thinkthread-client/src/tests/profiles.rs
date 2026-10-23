@@ -146,16 +146,16 @@ impl Fixture {
             Capability::OrdinaryCancel,
         ]);
         let release = ReleaseBinding {
-            public_sdk_commit: "95876aafd4e6cb04593e536b8117f63683434a09".into(),
-            release_version: "alpha12/0.1.0-26".into(),
+            public_sdk_commit: "6bef28e824b682cb7a2452855248a600af3c3491".into(),
+            release_version: "alpha13/0.1.0-27".into(),
             architecture: "aarch64-unknown-linux-gnu".into(),
-            rpm_sha256: "0fb551a810bade016106405872c6164b7bc9c38d653e0c8c33c5e0ca52370d89".into(),
+            rpm_sha256: "7bdd0ec5f395cafbec4bef869f0468fb41ab8c0c4cedc26c0eefed7e91dcc939".into(),
             management_fingerprint:
                 "108b79fe36a3c321e292fdee278edcc5162f1e03eb443a5613f835b4f3b54737".into(),
             builtin_extension_version_ref: "builtin-xiaoo/v7".into(),
             endside_version_ref: "deployment/endside-sha256".into(),
             session_format_ref: "deployment/session-format".into(),
-            compatibility_evidence_ref: "alpha12/compatibility".into(),
+            compatibility_evidence_ref: "alpha13/compatibility".into(),
         };
         ExecutionProfile {
             experimental_candidate_save: None,
@@ -173,12 +173,12 @@ impl Fixture {
                 "MODEL_API_KEY".into(),
                 "model-secret/v1".into(),
             )]),
-            release_ref: "alpha12".into(),
+            release_ref: "alpha13".into(),
             release,
             declaration: CapabilityDeclaration {
-                declaration_id: "alpha12/public-mappings".into(),
+                declaration_id: "alpha13/public-mappings".into(),
                 schema_version: 1,
-                release_ref: "alpha12".into(),
+                release_ref: "alpha13".into(),
                 public_contract_refs: BTreeSet::from(["management/v2".into()]),
                 operation_subset: operations.clone(),
                 usage_mode: UsageMode::Unknown,
@@ -187,7 +187,7 @@ impl Fixture {
                 observation_mode: ObservationMode::TerminalOnly,
                 evidence_refs: operations
                     .iter()
-                    .map(|c| (c.clone(), "alpha12/matching-evidence".into()))
+                    .map(|c| (c.clone(), "alpha13/matching-evidence".into()))
                     .collect(),
             },
             workload: Workload::Research,
@@ -206,7 +206,7 @@ impl Fixture {
                 principal: "operator".into(),
                 tenant_key: ADMIN_OWNER_REF.into(),
                 profile_revision: name.into(),
-                release_ref: "alpha12".into(),
+                release_ref: "alpha13".into(),
                 workload: Workload::Research,
                 capability_subset: operations,
                 expires_at_ms: 1000,
@@ -380,32 +380,24 @@ impl Fixture {
             )
             .unwrap();
         let previous_refs = original_refs
-            .replace("alpha12", "alpha11")
-            .replace("0.1.0-26", "0.1.0-25")
-            .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
+            .replace("alpha13", "alpha12")
+            .replace("0.1.0-27", "0.1.0-26")
+            .replace(SDK_COMMIT, "95876aafd4e6cb04593e536b8117f63683434a09")
             .replace(
                 RPM_SHA256,
-                "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
-            )
-            .replace(
-                xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
-                "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+                "0fb551a810bade016106405872c6164b7bc9c38d653e0c8c33c5e0ca52370d89",
             );
         let mut previous_profile = serde_json::to_value(self.profile("A")).unwrap();
         previous_profile["enabled"] = json!(false);
         let previous_profile: Value = serde_json::from_str(
             &previous_profile
                 .to_string()
-                .replace("alpha12", "alpha11")
-                .replace("0.1.0-26", "0.1.0-25")
-                .replace(SDK_COMMIT, "881ff5d49395bfe53904c2da2f8d6403db1b42fd")
+                .replace("alpha13", "alpha12")
+                .replace("0.1.0-27", "0.1.0-26")
+                .replace(SDK_COMMIT, "95876aafd4e6cb04593e536b8117f63683434a09")
                 .replace(
                     RPM_SHA256,
-                    "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
-                )
-                .replace(
-                    xgovernor_thinkthread_client::EXPECTED_CONTRACT_FINGERPRINT,
-                    "8e65d3658ebc674bf3f263b93c813e630e991bf870bc2118535ab0f2313d9fb6",
+                    "0fb551a810bade016106405872c6164b7bc9c38d653e0c8c33c5e0ca52370d89",
                 ),
         )
         .unwrap();
@@ -608,12 +600,12 @@ async fn previous_release_fields_and_evidence_are_rejected_without_side_effects(
     for (field, value) in [
         (
             "public_sdk_commit",
-            "881ff5d49395bfe53904c2da2f8d6403db1b42fd",
+            "95876aafd4e6cb04593e536b8117f63683434a09",
         ),
-        ("release_version", "alpha11/0.1.0-25"),
+        ("release_version", "alpha12/0.1.0-26"),
         (
             "rpm_sha256",
-            "5e9347d0ba04a6ee1781cf0e05e4fc396e1401d4e11904ca050993779b549d59",
+            "0fb551a810bade016106405872c6164b7bc9c38d653e0c8c33c5e0ca52370d89",
         ),
         (
             "management_fingerprint",
@@ -631,14 +623,14 @@ async fn previous_release_fields_and_evidence_are_rejected_without_side_effects(
     for field in ["release_ref", "declaration", "permit", "evidence"] {
         let mut profile = f.profile("B");
         match field {
-            "release_ref" => profile.release_ref = "alpha11".into(),
-            "declaration" => profile.declaration.release_ref = "alpha11".into(),
-            "permit" => profile.experiment_allowlist[0].release_ref = "alpha11".into(),
+            "release_ref" => profile.release_ref = "alpha12".into(),
+            "declaration" => profile.declaration.release_ref = "alpha12".into(),
+            "permit" => profile.experiment_allowlist[0].release_ref = "alpha12".into(),
             "evidence" => {
                 profile
                     .declaration
                     .evidence_refs
-                    .insert(Capability::Message, "alpha11/message".into());
+                    .insert(Capability::Message, "alpha12/message".into());
             }
             _ => unreachable!(),
         }
@@ -2205,7 +2197,7 @@ async fn matching_manifests_cannot_promote_unsupported_capabilities_or_old_evide
         p.declaration.operation_subset.insert(capability.clone());
         p.declaration
             .evidence_refs
-            .insert(capability.clone(), "alpha12/unsupported".into());
+            .insert(capability.clone(), "alpha13/unsupported".into());
         let mut manifest = f.manifest("B");
         manifest.declaration = p.declaration.clone();
         let before = f.snapshot();

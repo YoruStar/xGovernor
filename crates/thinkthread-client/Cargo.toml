@@ -14,7 +14,7 @@ session-protocol = { path = "../protocol/session" }
 xgovernor-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
-thinkthread-management = { git = "https://gitcode.com/aideveloper/capsule_public.git", rev = "95876aafd4e6cb04593e536b8117f63683434a09", version = "=2.3.0" }
+thinkthread-management = { git = "https://gitcode.com/aideveloper/capsule_public.git", rev = "6bef28e824b682cb7a2452855248a600af3c3491", version = "=2.3.0" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 

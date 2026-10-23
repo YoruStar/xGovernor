@@ -6,7 +6,7 @@ async fn attach(config: ManagementConfig, root: &str, child: &sdk::ThinkThreadVi
     let mut f = Fixture::seed(false).await;
     f.config = config;
     f.policy.paths.fs_relative_workspace = ".".into();
-    f.policy.backend_release_ref = "alpha12/0.1.0-26".into();
+    f.policy.backend_release_ref = "alpha13/0.1.0-27".into();
     f.policy.evidence_refs = vec!["native-public-sdk".into()];
     f.policy.frozen_host_config_digest = management_config_digest(&f.config);
     f.policy.max_file_bytes = 131072;

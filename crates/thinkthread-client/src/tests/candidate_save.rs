@@ -45,7 +45,7 @@ fn permit() -> ExperimentalCandidateSavePermitV1 {
         principal: "operator".into(),
         tenant_key: ADMIN_OWNER_REF.into(),
         profile_revision: "A".into(),
-        release_ref: "alpha12".into(),
+        release_ref: "alpha13".into(),
         expires_at_ms: 1000,
         environment_scope: "workspace_files_and_agent_session".into(),
         policy_digest: policy.digest(),

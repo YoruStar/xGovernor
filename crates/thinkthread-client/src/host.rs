@@ -671,45 +671,13 @@ impl CandidateHostBackend {
                         )
                     }
                     Err(error) => {
-                        let recognized = matches!(&error, sdk::ManagementError::Rejected(body)
-                            if self.prepared.policy.backend_release_ref == RELEASE_VERSION
-                                && body.code == "FileOperationFailed"
-                                && body.delivery == sdk::Delivery::NotSent
-                                && body.details.is_none()
-                                && matches!(body.message.as_str(),
-                                    "filesystem branch: invalid execution policy: only regular file reads are supported"
-                                    | "filesystem branch: fs snapshot: No such file or directory (os error 2)"));
-                        let (healthy, branch) = if recognized {
-                            match client
-                                .thinkthreads()
-                                .get(sdk::ThinkThreadTargetRequest {
-                                    thinkthread_id: self.prepared.target.native_child_id.clone(),
-                                })
-                                .await
-                            {
-                                Ok(view) => {
-                                    let healthy = self.verify_view(&view).is_ok()
-                                        && view.fs_branch_state.as_deref() == Some("attached");
-                                    let mut evidence = json!({"view":view});
-                                    // Preserve the current-view evidence schema across SDK additions.
-                                    evidence["view"]
-                                        .as_object_mut()
-                                        .unwrap()
-                                        .remove("completion");
-                                    (healthy, evidence)
-                                }
-                                Err(error) => (false, json!({"error":error.to_string()})),
-                            }
-                        } else {
-                            (false, Value::Null)
-                        };
                         let raw = match &error {
                             sdk::ManagementError::Rejected(body) => {
-                                json!({"error":body,"branch":branch})
+                                json!({"error":body})
                             }
                             _ => json!({"error":error.to_string()}),
                         };
-                        (recognized && healthy, raw)
+                        (false, raw)
                     }
                 }
             }

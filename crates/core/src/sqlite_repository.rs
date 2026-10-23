@@ -103,10 +103,7 @@ impl SqliteSessionRepository {
             ![
                 "session",
                 "root",
-                "replica",
                 "checkpoint",
-                "repair",
-                "disk",
                 "operation",
                 "record_bytes",
             ]

@@ -2464,7 +2464,7 @@ dependencies = [
 [[package]]
 name = "thinkthread-management"
 version = "2.3.0"
-source = "git+https://gitcode.com/aideveloper/capsule_public.git?rev=95876aafd4e6cb04593e536b8117f63683434a09#95876aafd4e6cb04593e536b8117f63683434a09"
+source = "git+https://gitcode.com/aideveloper/capsule_public.git?rev=6bef28e824b682cb7a2452855248a600af3c3491#6bef28e824b682cb7a2452855248a600af3c3491"
 dependencies = [
  "base64",
  "serde",
