@@ -1151,6 +1151,52 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
             .unwrap()
             .id
             .clone();
+        if let Some(operations) = input["cleanup_observe_operations"].as_array() {
+            for operation in operations {
+                let view = client
+                    .get_operation(sdk::OperationGetRequest {
+                        scope: sdk::OperationScope::ThinkThread,
+                        operation_id: operation.as_str().unwrap().into(),
+                    })
+                    .await;
+                emit(
+                    "cleanup-original-operation",
+                    match view {
+                        Ok(v) => serde_json::to_value(v).unwrap(),
+                        Err(e) => json!({"error":e.to_string()}),
+                    },
+                );
+            }
+        }
+        let view = client
+            .thinkthreads()
+            .get(sdk::ThinkThreadTargetRequest {
+                thinkthread_id: root_id.clone(),
+            })
+            .await;
+        emit(
+            "cleanup-root-before",
+            match view {
+                Ok(v) => serde_json::to_value(v).unwrap(),
+                Err(e) => json!({"error":e.to_string()}),
+            },
+        );
+        for message in binding.objects.iter().filter(|o| o.kind == "message") {
+            let view = client
+                .messages()
+                .get(sdk::MessageTargetRequest {
+                    recipient_thinkthread_id: root_id.clone(),
+                    message_id: message.id.clone(),
+                })
+                .await;
+            emit(
+                "cleanup-message-before",
+                match view {
+                    Ok(v) => serde_json::to_value(v).unwrap(),
+                    Err(e) => json!({"error":e.to_string()}),
+                },
+            );
+        }
         let mut cursor = None;
         loop {
             let page = client
@@ -1290,7 +1336,7 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         let uuid = uuid::Uuid::new_v4().to_string();
         emit(
             "cleanup-intent",
-            json!({"method":"thinkthread.stop","operation":uuid,"target":root_id}),
+            json!({"method":"thinkthread.stop","operation":uuid,"target":root_id,"force":input["force_cleanup"].as_bool().unwrap_or(false)}),
         );
         let stopped = client
             .thinkthreads()
@@ -1298,7 +1344,7 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
                 uuid,
                 sdk::ThinkThreadStopRequest {
                     thinkthread_ids: vec![root_id.clone()],
-                    force: false,
+                    force: input["force_cleanup"].as_bool().unwrap_or(false),
                 },
             )
             .await
