@@ -138,10 +138,34 @@ impl ResponsesProvider {
             404 => Err(LlmError::ModelNotFound {
                 model: self.caps.model_name.clone(),
             }),
-            429 => Err(LlmError::RateLimited {
-                retry_after_ms: 0,
-                message: "rate limited".into(),
-            }),
+            429 | 529 => {
+                let retry_after_ms = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(crate::retry::retry_after_ms);
+                // Inspect only structured quota markers. Never expose the body.
+                let body = response.text().await.map_err(|error| {
+                    if error.is_timeout() {
+                        LlmError::Timeout
+                    } else {
+                        LlmError::HttpError("connection failed".into())
+                    }
+                })?;
+                if crate::retry::insufficient_quota(&body) {
+                    Err(LlmError::ApiError("model quota exhausted".into()))
+                } else {
+                    Err(LlmError::RateLimited {
+                        retry_after_ms: retry_after_ms.unwrap_or(0),
+                        message: if retry_after_ms == Some(0) {
+                            crate::retry::ZERO_RETRY_AFTER_MESSAGE
+                        } else {
+                            "rate limited"
+                        }
+                        .into(),
+                    })
+                }
+            }
             _ => Err(LlmError::ApiError("model service error".into())),
         }
     }

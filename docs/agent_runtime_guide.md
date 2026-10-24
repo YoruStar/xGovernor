@@ -57,3 +57,18 @@ runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。r
 4. 实现 capability、事件、interaction、cancel 和 worker crash 映射；
 5. 在 server 注册 runtime，并为其配置 normalizer 与 provider manager；
 6. 添加 protocol round-trip、worker NDJSON、state schema、terminal event exactly-once 测试。
+
+## xiaoO 模型限流
+
+`runtime-xiaoo` 在同一 turn 内重发被 HTTP 429/529 拒绝的模型请求，保留工具循环上下文。部署进程可设置以下环境变量；worker 启动时校验，不接受逐 turn 覆盖：
+
+| 变量 | 默认值 | 范围 |
+| --- | --- | --- |
+| `XGOVERNOR_XIAOO_RATE_LIMIT_MAX_RETRIES` | 10 | 0..=50 |
+| `XGOVERNOR_XIAOO_RATE_LIMIT_MAX_WAIT_MS` | 900000 | 0..=3600000 毫秒 |
+
+任一预算为 0 时不重试。预算按 turn 共享，包括工具循环及上下文压缩的模型调用。Responses 支持 `Retry-After` 秒数和 HTTP 日期；Responses 的显式零值或过期日期按零秒加抖动等待。SDK 路径沿用 SDK 的毫秒建议值（529 为 5000 毫秒，零值和 HTTP 日期回退到退避）。无建议时从 2 秒起翻倍，加入最多 20% 抖动，并封顶 60 秒；有建议时加 0..1 秒抖动。下一次完整等待超出累计预算时立即失败。
+
+取消会中断请求或等待。限流重试用尽后，终态失败的 `retryable` 为 `true`，`details.retry_after_ms` 给出建议等待；额度耗尽（`error.code` 或 `error.type` 为 `insufficient_quota`）、认证等其他错误不重试。被拒请求不计 usage。
+
+每次完成等待后，turn 发送 `xiaoo` Extension：`kind=model_rate_limit_retry`，字段为 `attempt`、`wait_ms`、`total_wait_ms` 和 `reason=rate_limited`。诊断不包含服务 URL、密钥或响应正文。

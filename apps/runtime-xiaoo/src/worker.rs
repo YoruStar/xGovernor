@@ -33,6 +33,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
         std::env::var("XGOVERNOR_XIAOO_WORKER_CONFIG").map_err(|e| e.to_string())?
     };
     let config: WorkerConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let retry_config = crate::retry::RetryConfig::from_env()?;
     let backend = Arc::new(HttpOperationBackend::new(&config));
     let mut role_settings = config.role_settings.clone();
     let mut llm = config.llm.clone();
@@ -67,6 +68,13 @@ pub async fn run_worker_from_env() -> Result<(), String> {
         };
         match request {
             WorkerRequest::SubmitTurn(request) => {
+                let cancel = CancellationToken::new();
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                let retry = Arc::new(crate::retry::TurnRetry::new(
+                    retry_config.clone(),
+                    cancel.clone(),
+                    event_tx.clone(),
+                ));
                 // Construct the proposed configuration before accepting it. Failed
                 // switches leave history and the last accepted model untouched.
                 let proposed = async {
@@ -88,6 +96,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
                         Arc::clone(&responses_state),
                         Arc::new(backend.for_turn(request.turn_id.clone())),
                         &roles,
+                        retry.clone(),
                     )
                     .await?;
                     Ok::<_, xgovernor_core::SessionDomainError>((
@@ -109,8 +118,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
                 };
                 role_settings = roles;
                 llm = next_llm;
-                state.cancel = CancellationToken::new();
-                let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+                state.cancel = cancel.clone();
                 let pending = Arc::new(Mutex::new(HashMap::new()));
                 let interaction = Arc::new(WorkerInteractionHandle {
                     events: event_tx.clone(),
@@ -137,7 +145,25 @@ pub async fn run_worker_from_env() -> Result<(), String> {
                                 usage: Default::default(),
                             },
                             Ok(RuntimeOutput::Suspended(_)) => failed("xiaoo_suspended", "xiaoO suspended without a pending interaction"),
-                            Err(error) => failed("xiaoo_runtime_error", &error.to_string()),
+                            Err(_) if cancel.is_cancelled() => RuntimeEvent::Completed {
+                                outcome: session_protocol::SessionTurnOutcome::Cancelled,
+                                usage: Default::default(),
+                            },
+                            Err(error) => {
+                                if let Some(retry_after_ms) = retry.failure() {
+                                    RuntimeEvent::Failed {
+                                        error: RuntimeFailure {
+                                            code: "xiaoo_runtime_error".into(),
+                                            message: "model rate limited".into(),
+                                            retryable: true,
+                                            details: serde_json::json!({"retry_after_ms": retry_after_ms}),
+                                        },
+                                        usage: Default::default(),
+                                    }
+                                } else {
+                                    failed("xiaoo_runtime_error", &error.to_string())
+                                }
+                            },
                         },
                         Some(Ok(request)) = request_rx.recv() => match request {
                             WorkerRequest::AnswerInteraction(request) => {

@@ -14,6 +14,8 @@ tokio-util.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
+rand.workspace = true
+httpdate = "1.0"
 session-protocol = { path = "../../crates/protocol/session" }
 provider-protocol = { path = "../../crates/protocol/provider" }
 operation-protocol = { path = "../../crates/protocol/operation" }

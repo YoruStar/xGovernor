@@ -27,6 +27,7 @@ use xiaoo_core::{EmptySkillRegistry, LoopStateSnapshot};
 mod model;
 mod policy;
 mod responses;
+mod retry;
 use policy::{DiscoveryPolicy, ToolPolicy};
 pub mod worker;
 pub mod xiaoo_backend;
@@ -529,8 +530,9 @@ pub(crate) async fn build_runtime(
     responses_state: Arc<std::sync::Mutex<responses::ResponsesState>>,
     backend: Arc<dyn xiaoo_api::backend::OperationBackend>,
     role_settings: &RoleSettings,
+    retry: Arc<retry::TurnRetry>,
 ) -> Result<(Runtime, Arc<UsageMeter>), SessionDomainError> {
-    let provider = model::provider(llm, responses_state)?;
+    let provider = model::provider_for_turn(llm, responses_state, retry)?;
     let capabilities = llm.effective_capabilities();
     let context = capabilities.context_window.unwrap() as usize;
     let budget = TokenBudgetConfig {

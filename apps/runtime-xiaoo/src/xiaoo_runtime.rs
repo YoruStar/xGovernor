@@ -154,6 +154,9 @@ impl AgentRuntime for XiaooRuntime {
     }
 
     async fn probe_llm(&self, request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
+        crate::retry::RetryConfig::from_env()
+            .map_err(crate::policy::invalid)
+            .map_err(to_runtime_error)?;
         self.validate_llm_config(request.llm.as_ref())?;
         let llm = if let Some(state) = &request.state {
             state_from_opaque(state)
@@ -265,6 +268,7 @@ impl XiaooRuntime {
         request: RuntimeStartRequest,
         context: RuntimeExecutionContext,
     ) -> Result<(), SessionDomainError> {
+        crate::retry::RetryConfig::from_env().map_err(crate::policy::invalid)?;
         if self
             .instances
             .read()

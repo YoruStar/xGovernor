@@ -212,6 +212,22 @@ pub(crate) fn provider(
     llm: &PersistedLlm,
     state: Arc<Mutex<ResponsesState>>,
 ) -> Result<Arc<dyn LlmProvider>, SessionDomainError> {
+    configured_provider(llm, state, None)
+}
+
+pub(crate) fn provider_for_turn(
+    llm: &PersistedLlm,
+    state: Arc<Mutex<ResponsesState>>,
+    retry: Arc<crate::retry::TurnRetry>,
+) -> Result<Arc<dyn LlmProvider>, SessionDomainError> {
+    configured_provider(llm, state, Some(retry))
+}
+
+fn configured_provider(
+    llm: &PersistedLlm,
+    state: Arc<Mutex<ResponsesState>>,
+    retry: Option<Arc<crate::retry::TurnRetry>>,
+) -> Result<Arc<dyn LlmProvider>, SessionDomainError> {
     let mut resolved = llm.resolve()?;
     // An explicit protocol uses its canonical endpoint instead of the SDK's
     // legacy URL guessing. Legacy configurations retain their fallback rules.
@@ -235,6 +251,8 @@ pub(crate) fn provider(
         capabilities,
         declared,
         anthropic: resolved.protocol == ProtocolFamily::Anthropic,
+        retry,
+        responses: llm.api == Some(LlmApi::OpenaiResponses),
     }))
 }
 
@@ -243,6 +261,8 @@ struct ConfiguredProvider {
     capabilities: ProviderCapabilities,
     declared: LlmCapabilities,
     anthropic: bool,
+    responses: bool,
+    retry: Option<Arc<crate::retry::TurnRetry>>,
 }
 impl ConfiguredProvider {
     fn request(&self, request: &LlmRequest) -> Result<LlmRequest, LlmError> {
@@ -267,27 +287,68 @@ impl ConfiguredProvider {
         Ok(request)
     }
 }
+impl ConfiguredProvider {
+    async fn invoke(
+        &self,
+        request: &LlmRequest,
+        callback: Option<&(dyn Fn(StreamChunk) + Send + Sync)>,
+    ) -> Result<LlmResponse, LlmError> {
+        let request = self.request(request)?;
+        if let Some(retry) = &self.retry {
+            retry.clear_failure();
+        }
+        loop {
+            let call = async {
+                match callback {
+                    Some(callback) => self.inner.complete_stream(&request, callback).await,
+                    None => self.inner.complete(&request).await,
+                }
+            }
+            .with_subscriber(tracing::subscriber::NoSubscriber::default());
+            let result = if let Some(retry) = &self.retry {
+                tokio::select! {
+                    biased;
+                    _ = retry.cancel.cancelled() => return Err(LlmError::Cancelled),
+                    result = call => result,
+                }
+            } else {
+                call.await
+            };
+            match result.and_then(validate_response) {
+                Err(LlmError::RateLimited {
+                    retry_after_ms,
+                    message,
+                }) if !crate::retry::insufficient_quota(&message) => {
+                    if let Some(retry) = &self.retry {
+                        retry
+                            .wait(
+                                retry_after_ms,
+                                self.responses && message == crate::retry::ZERO_RETRY_AFTER_MESSAGE,
+                            )
+                            .await?;
+                        continue;
+                    }
+                    return Err(sanitize(LlmError::RateLimited {
+                        retry_after_ms,
+                        message,
+                    }));
+                }
+                result => return result.map_err(sanitize),
+            }
+        }
+    }
+}
 #[async_trait]
 impl LlmProvider for ConfiguredProvider {
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.inner
-            .complete(&self.request(request)?)
-            .with_subscriber(tracing::subscriber::NoSubscriber::default())
-            .await
-            .and_then(validate_response)
-            .map_err(sanitize)
+        self.invoke(request, None).await
     }
     async fn complete_stream(
         &self,
         request: &LlmRequest,
         callback: &(dyn Fn(StreamChunk) + Send + Sync),
     ) -> Result<LlmResponse, LlmError> {
-        self.inner
-            .complete_stream(&self.request(request)?, callback)
-            .with_subscriber(tracing::subscriber::NoSubscriber::default())
-            .await
-            .and_then(validate_response)
-            .map_err(sanitize)
+        self.invoke(request, Some(callback)).await
     }
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.capabilities
