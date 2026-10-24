@@ -407,6 +407,43 @@ async fn run_native_candidate_worker() {
             .collect(),
         connect_timeout: Duration::from_secs(10),
     };
+    if mode == "native-reachability" {
+        let client = config.connect().await.unwrap();
+        let target = input["diagnostic_recipient"].as_str().unwrap();
+        let code = r#"import http.client,json,sys,time
+from urllib.parse import urlsplit
+for label,url in json.loads(sys.argv[1]):
+ started=time.time();p=urlsplit(url)
+ try:
+  cls=http.client.HTTPSConnection if p.scheme=='https' else http.client.HTTPConnection
+  c=cls(p.hostname,p.port,timeout=10);c.request('GET',p.path or '/');r=c.getresponse()
+  print(json.dumps({'label':label,'connected':True,'http_status':r.status,'elapsed_seconds':time.time()-started}));c.close()
+ except Exception as e:print(json.dumps({'label':label,'connected':False,'error_type':type(e).__name__,'elapsed_seconds':time.time()-started}))"#;
+        let view = client
+            .thinkthreads()
+            .exec(sdk::ThinkThreadExecRequest {
+                thinkthread_id: target.into(),
+                argv: vec![
+                    "python3".into(),
+                    "-c".into(),
+                    code.into(),
+                    input["reachability_urls"].to_string(),
+                ],
+                cwd: ".".into(),
+                timeout_ms: sdk::DecimalU64(30000),
+                max_output_bytes: 8192,
+            })
+            .await;
+        emit(
+            "model-address-reachability",
+            match view {
+                Ok(v) => serde_json::to_value(v).unwrap(),
+                Err(e) => json!({"error":e.to_string()}),
+            },
+        );
+        client.close().await.unwrap();
+        return;
+    }
     if mode == "native-message-diagnostic" {
         let client = config.connect().await.unwrap();
         let recipient = input["diagnostic_recipient"].as_str().unwrap();

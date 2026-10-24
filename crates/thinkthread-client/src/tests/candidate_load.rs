@@ -2205,3 +2205,137 @@ async fn candidate_pair_cannot_borrow_another_candidates_owned_backing_or_checkp
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn loaded_turn_and_cancel_entries_reject_mismatched_persistent_targets() {
+    let (f, router, application, cp, _) = setup_async().await;
+    for id in ["entry-a", "entry-b"] {
+        application
+            .load_checkpoint(&SecurityContext::admin("operator"), load_request(&cp, id))
+            .await
+            .unwrap();
+    }
+    let repo = router.repository();
+    let a = repo.get("entry-a").await.unwrap().unwrap();
+    let b = repo.get("entry-b").await.unwrap().unwrap();
+    let mut wrong = a.clone();
+    wrong.execution_backing = b.execution_backing.clone();
+    let owner=RootSessionOwner::new(f.configurations["A"].clone(),serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":f.configurations["A"].fs_root,"models":[],"allowSharedFs":false})).unwrap(),"A".into(),0,0,3000).unwrap();
+    let turn_context = || {
+        let mut c = f.ctx("A", "turn", "entry-a");
+        c.source_runtime_id = Some("entry-a".into());
+        c.target_runtime_id = None;
+        c
+    };
+    let cancel_context = || {
+        let mut c = turn_context();
+        c.operation = "cancel".into();
+        c.intent_id = "mismatched-cancel".into();
+        c
+    };
+    let request = || {
+        serde_json::from_value(json!({"runtime_id":"entry-a","text":"entry identity","client_request_id":"entry-turn"})).unwrap()
+    };
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let count = mutations(&f).len();
+    assert!(router
+        .submit_turn(
+            turn_context(),
+            wrong.clone(),
+            request(),
+            "entry-turn".into(),
+            repo.clone()
+        )
+        .await
+        .is_err());
+    assert!(owner
+        .submit_turn(
+            turn_context(),
+            wrong.clone(),
+            request(),
+            "entry-turn".into(),
+            repo.clone()
+        )
+        .await
+        .is_err());
+    assert!(owner
+        .admit_message(
+            turn_context(),
+            wrong.clone(),
+            request(),
+            "entry-turn".into(),
+            repo.clone()
+        )
+        .await
+        .is_err());
+    assert!(router
+        .cancel_turn(
+            cancel_context(),
+            wrong.clone(),
+            Some("entry-turn".into()),
+            repo.clone()
+        )
+        .await
+        .is_err());
+    assert!(owner
+        .cancel_turn(
+            cancel_context(),
+            wrong.clone(),
+            Some("entry-turn".into()),
+            repo.clone()
+        )
+        .await
+        .is_err());
+    assert!(owner
+        .request_cancel(
+            cancel_context(),
+            wrong,
+            Some("entry-turn".into()),
+            repo.clone()
+        )
+        .await
+        .is_err());
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(count, mutations(&f).len());
+    let turn = owner
+        .admit_message(
+            turn_context(),
+            a,
+            request(),
+            "entry-turn".into(),
+            repo.clone(),
+        )
+        .await
+        .unwrap();
+    let mut pending = repo
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.admission == turn.admission)
+        .unwrap();
+    pending.native[0].0.params["recipientThinkthreadId"] = json!("foreign-child");
+    pending.request.native[0].params["recipientThinkthreadId"] = json!("foreign-child");
+    let frozen = owned_snapshot::database(&f.root.path().join("db"));
+    let count = mutations(&f).len();
+    assert!(owner
+        .resume_message(pending.clone(), repo.clone())
+        .await
+        .is_err());
+    assert!(router
+        .reconcile(pending.clone(), repo.clone())
+        .await
+        .is_err());
+    assert!(owner
+        .reconcile(pending.clone(), repo.clone())
+        .await
+        .is_err());
+    let client = f.configurations["A"].connect().await.unwrap();
+    assert!(owner
+        .resume_cancel(&client, &pending, "foreign-message", repo.clone())
+        .await
+        .is_err());
+    client.close().await.unwrap();
+    assert_eq!(frozen, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(count, mutations(&f).len());
+}
