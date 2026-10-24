@@ -407,6 +407,65 @@ async fn run_native_candidate_worker() {
             .collect(),
         connect_timeout: Duration::from_secs(10),
     };
+    if mode == "native-message-diagnostic" {
+        let client = config.connect().await.unwrap();
+        let recipient = input["diagnostic_recipient"].as_str().unwrap();
+        let message_id = input["diagnostic_message_id"].as_str().unwrap();
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(input["diagnostic_observe_ms"].as_u64().unwrap());
+        assert!(limit <= Duration::from_secs(900));
+        loop {
+            let message = client
+                .messages()
+                .wait(sdk::MessageWaitRequest {
+                    recipient_thinkthread_id: recipient.into(),
+                    message_id: message_id.into(),
+                    timeout_ms: 5000u64.into(),
+                })
+                .await;
+            let terminal = message.as_ref().is_ok_and(|m| {
+                matches!(
+                    m.state,
+                    sdk::MessageState::Completed
+                        | sdk::MessageState::Failed
+                        | sdk::MessageState::Cancelled
+                )
+            });
+            if let Ok(m) = &message {
+                assert_eq!(m.message_id, message_id);
+                assert_eq!(m.recipient_thinkthread_id, recipient);
+                assert_eq!(m.text, input["initial_message"].as_str().unwrap());
+            }
+            emit(
+                "message-diagnostic",
+                json!({
+                    "observed_at_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+                    "elapsed_ms":started.elapsed().as_millis(),
+                    "terminal":terminal,
+                    "view":match message {Ok(v)=>serde_json::to_value(v).unwrap(),Err(e)=>json!({"error":e.to_string()})}
+                }),
+            );
+            let root = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: recipient.into(),
+                })
+                .await;
+            emit(
+                "diagnostic-root",
+                match root {
+                    Ok(v) => serde_json::to_value(v).unwrap(),
+                    Err(e) => json!({"error":e.to_string()}),
+                },
+            );
+            if terminal || started.elapsed() >= limit {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        client.close().await.unwrap();
+        return;
+    }
     if mode == "native-profile" || mode == "native-observe" {
         let client = config.connect().await.unwrap();
         if mode == "native-profile" {
@@ -842,7 +901,7 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         }
         return;
     }
-    if mode == "open-save" || mode == "open-blocked" {
+    if mode == "open-save" || mode == "open-blocked" || mode == "open-diagnostic" {
         let request: session_protocol::SessionOpenRequest =
             serde_json::from_value(json!({"conversation_id":"native-save","sender_id":"operator"}))
                 .unwrap();
@@ -903,7 +962,18 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
             )
             .await
             .unwrap();
-        let terminal = submitted.terminal.unwrap().await.unwrap();
+        let observed = submitted.terminal.unwrap().await;
+        if mode == "open-diagnostic" {
+            emit(
+                "initial-message-diagnostic",
+                match observed {
+                    Ok(t) => json!({"observed":true,"failure":t.failure,"reply":t.reply}),
+                    Err(e) => json!({"error":e.to_string()}),
+                },
+            );
+            return;
+        }
+        let terminal = observed.unwrap();
         assert!(terminal.failure.is_none());
         emit("initial-message", json!({"completed":true}));
         let saved = application.checkpoint(&ctx, checkpoint(source_id)).await;
