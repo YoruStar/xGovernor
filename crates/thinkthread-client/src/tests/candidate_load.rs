@@ -685,13 +685,18 @@ async fn loaded_live_routes_refuse_foreign_binding_branch_parent_and_recipient()
         ("rootId", json!("foreign")),
         ("fsBranchId", json!("foreign")),
         ("fs", json!("/foreign")),
+        ("needsRecovery", json!(true)),
+        ("fsBranchState", json!("needs_recovery")),
+        ("state", json!("Stopped")),
         (
             "derivation",
             json!({"kind":"fork","sourceThinkthreadId":"foreign"}),
         ),
     ] {
         control(&f, json!({"view_field":field,"view_value":value}));
-        assert!(!router.check_alive(&a, repo.clone()).await.unwrap());
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        assert!(router.check_alive(&a, repo.clone()).await.is_err());
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
         assert!(router
             .prepare_host_operation(
                 f.ctx("A", "read", "a"),
@@ -701,6 +706,16 @@ async fn loaded_live_routes_refuse_foreign_binding_branch_parent_and_recipient()
             )
             .await
             .is_err());
+    }
+    for fault in [
+        json!({"reject_method":"thinkthread.get"}),
+        json!({"drop_method":"thinkthread.get"}),
+        json!({"view_field":"needsRecovery","view_value":"invalid-bool"}),
+    ] {
+        control(&f, fault);
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        assert!(router.check_alive(&a, repo.clone()).await.is_err());
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
     }
     control(&f, json!({}));
     for recipient in [&k.lifecycle_parent_id, k.backing_id.as_ref().unwrap()] {
@@ -2369,4 +2384,252 @@ async fn loaded_turn_and_cancel_entries_reject_mismatched_persistent_targets() {
     client.close().await.unwrap();
     assert_eq!(frozen, owned_snapshot::database(&f.root.path().join("db")));
     assert_eq!(count, mutations(&f).len());
+}
+
+#[tokio::test]
+async fn missing_host_root_generation_refuses_every_retained_host_record() {
+    for retained in [
+        "target",
+        "workspace",
+        "intent",
+        "allocation",
+        "cleanup",
+        "dependency",
+        "control",
+        "hold",
+    ] {
+        let (f, router, application, cp, k) = setup_async().await;
+        application
+            .load_checkpoint(
+                &SecurityContext::admin("operator"),
+                load_request(&cp, "host-remnant"),
+            )
+            .await
+            .unwrap();
+        let repo = router.repository();
+        let record = repo.get("host-remnant").await.unwrap().unwrap();
+        let (target, policy) = repo
+            .host_repository()
+            .unwrap()
+            .host_target("host-remnant".into())
+            .await
+            .unwrap();
+        let mut context = f.ctx("A", "host_write", "host-remnant");
+        context.source_runtime_id = Some("host-remnant".into());
+        context.target_runtime_id = None;
+        context.intent_id = "retained-host".into();
+        let request = JointHostRequest::Write {
+            path: "x".into(),
+            content: b"retained".to_vec(),
+            mode: operation_protocol::capability::filesystem::WriteMode::Overwrite,
+            create_parents: false,
+        };
+        let _access = router
+            .prepare_host_operation(context, record, request, repo.clone())
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO joint_host_cleanup VALUES('retained-host',NULL,'pending',0)",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT OR IGNORE INTO joint_host_dependencies VALUES('retained-host','retained-host',0)",[]).unwrap();
+        for (kind, table) in [
+            ("target", "joint_host_targets"),
+            ("workspace", "joint_host_workspace"),
+            ("intent", "joint_host_intents"),
+            ("allocation", "joint_host_allocations"),
+            ("cleanup", "joint_host_cleanup"),
+            ("dependency", "joint_host_dependencies"),
+        ] {
+            if retained != kind {
+                db.execute(&format!("DELETE FROM {table}"), []).unwrap();
+            }
+        }
+        if retained != "hold" {
+            db.execute("DELETE FROM joint_refs WHERE kind='host_hold'", [])
+                .unwrap();
+        }
+        if retained != "control" {
+            db.execute("UPDATE joint_operations SET request_json=json_set(request_json,'$.context.operation','retained_record') WHERE id='retained-host'",[]).unwrap();
+        }
+        db.execute(
+            "DELETE FROM joint_host_roots WHERE binding_id=?1",
+            [&k.root_binding.binding_id],
+        )
+        .unwrap();
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let sent = mutations(&f).len();
+        assert!(
+            repo.host_repository()
+                .unwrap()
+                .register_host_target(target.clone(), policy.clone())
+                .await
+                .is_err(),
+            "{retained}"
+        );
+        assert_eq!(
+            before,
+            owned_snapshot::database(&f.root.path().join("db")),
+            "{retained}"
+        );
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "new-after-remnant")
+                )
+                .await
+                .is_err(),
+            "{retained}"
+        );
+        assert_eq!(
+            before,
+            owned_snapshot::database(&f.root.path().join("db")),
+            "{retained}"
+        );
+        assert_eq!(sent, mutations(&f).len(), "{retained}");
+    }
+}
+
+#[tokio::test]
+async fn published_load_replay_requires_complete_immutable_host_mapping() {
+    let (f, router, application, cp, _k) = setup_async().await;
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "mapped-live"),
+        )
+        .await
+        .unwrap();
+    let repo = router.repository();
+    let record = repo.get("mapped-live").await.unwrap().unwrap();
+    let binding = repo
+        .get_joint_binding(record.execution_backing.joint().unwrap().clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let admission = repo
+        .prepare_joint_operation(binding.creation.clone())
+        .await
+        .unwrap();
+    let pending = repo
+        .get_joint_operation(admission.clone())
+        .await
+        .unwrap()
+        .operation;
+    let original = binding.creation.publication_input.clone().unwrap();
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    // Session lifecycle state and workspace write epochs may advance after publication.
+    let mut advanced = record.clone();
+    advanced.status = SessionStatus::Running;
+    advanced.updated_at_ms += 1;
+    db.execute(
+        "UPDATE joint_sessions SET status='running',body=?1 WHERE runtime_id='mapped-live'",
+        [serde_json::to_string(&advanced).unwrap()],
+    )
+    .unwrap();
+    db.execute("UPDATE joint_host_workspace SET epoch=epoch+1,dirty=1,active_intent='later-writer',last_settled='previous-writer' WHERE binding_id=?1",[&admission.binding.binding_id]).unwrap();
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let sent = mutations(&f).len();
+    let replayed = application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "mapped-live"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.runtime_id, record.runtime_id);
+    crate::candidate_load::reconcile(&f.configurations["A"], pending.clone(), repo.clone(), 3000)
+        .await
+        .unwrap();
+    repo.publish_joint_session(admission.clone(), original.clone())
+        .await
+        .unwrap();
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    for fault in [
+        "DELETE FROM joint_host_targets WHERE runtime_id='mapped-live'",
+        "UPDATE joint_host_targets SET target_json=json_set(target_json,'$.native_child_id','foreign') WHERE runtime_id='mapped-live'",
+        "UPDATE joint_host_targets SET policy_json=json_set(policy_json,'$.max_file_bytes',1) WHERE runtime_id='mapped-live'",
+        "DELETE FROM joint_host_workspace WHERE binding_id='loaded-binding-mapped-live'",
+        "UPDATE joint_host_workspace SET generation=generation+1 WHERE binding_id='loaded-binding-mapped-live'",
+        "DELETE FROM joint_host_roots",
+    ] {
+        let target: (String,String) = db.query_row("SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id='mapped-live'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let workspace: (u64,u64,u32,Option<String>,Option<String>) = db.query_row("SELECT generation,epoch,dirty,active_intent,last_settled FROM joint_host_workspace WHERE binding_id='loaded-binding-mapped-live'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        let roots: Vec<(String, u64)> = db
+            .prepare("SELECT binding_id,generation FROM joint_host_roots")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        db.execute(fault, []).unwrap();
+        let broken = owned_snapshot::database(&f.root.path().join("db"));
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "mapped-live")
+                )
+                .await
+                .is_err(),
+            "{fault}"
+        );
+        assert!(
+            crate::candidate_load::reconcile(
+                &f.configurations["A"],
+                pending.clone(),
+                repo.clone(),
+                3000
+            )
+            .await
+            .is_err(),
+            "{fault}"
+        );
+        assert!(
+            repo.publish_joint_session(admission.clone(), original.clone())
+                .await
+                .is_err(),
+            "{fault}"
+        );
+        assert_eq!(
+            broken,
+            owned_snapshot::database(&f.root.path().join("db")),
+            "{fault}"
+        );
+        assert_eq!(sent, mutations(&f).len(), "{fault}");
+        db.execute(
+            "INSERT OR REPLACE INTO joint_host_targets VALUES('mapped-live',?1,?2)",
+            rusqlite::params![target.0, target.1],
+        )
+        .unwrap();
+        db.execute("INSERT OR REPLACE INTO joint_host_workspace VALUES('loaded-binding-mapped-live',?1,?2,?3,?4,?5)",rusqlite::params![workspace.0,workspace.1,workspace.2,workspace.3,workspace.4]).unwrap();
+        for (binding, generation) in roots {
+            db.execute(
+                "INSERT OR REPLACE INTO joint_host_roots VALUES(?1,?2)",
+                rusqlite::params![binding, generation],
+            )
+            .unwrap();
+        }
+    }
+    let mut incomplete = pending;
+    incomplete
+        .request
+        .candidate_load
+        .as_mut()
+        .unwrap()
+        .backing_id = None;
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    assert!(crate::candidate_load::reconcile(
+        &f.configurations["A"],
+        incomplete,
+        repo.clone(),
+        3000
+    )
+    .await
+    .is_err());
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(sent, mutations(&f).len());
 }

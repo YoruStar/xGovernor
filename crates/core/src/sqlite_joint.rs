@@ -844,6 +844,9 @@ impl SqliteSessionRepository {
                 if old.as_deref() != Some(&encode(&publication)?) {
                     return Err(conflict("joint publication replay changed"));
                 }
+                if request.candidate_load.is_some() {
+                    crate::sqlite_candidate_load::validate_published_host(tx, &admission, &request, &record)?;
+                }
                 return Ok(record);
             }
             check_fences(tx, &request, &admission)?;

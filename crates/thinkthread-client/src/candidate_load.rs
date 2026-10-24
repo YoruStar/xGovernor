@@ -45,6 +45,9 @@ pub(crate) async fn load(
         {
             return Err(failure());
         }
+        let admission = repo.prepare_joint_operation(state.creation.clone()).await?;
+        repo.publish_joint_session(admission, original.clone())
+            .await?;
         return Ok(old);
     }
     if let Some(pending) = repo
@@ -126,10 +129,10 @@ pub(crate) async fn reconcile(
         .await
         .map(|_| ())
 }
-fn context(k: &JointCandidateStateV1) -> JointCandidatePrepareV1 {
+fn context(k: &JointCandidateStateV1) -> Result<JointCandidatePrepareV1, SessionDomainError> {
     let mut c = k.provenance.clone();
-    c.source_native_id = k.backing_id.clone().unwrap();
-    c
+    c.source_native_id = k.backing_id.clone().ok_or_else(failure)?;
+    Ok(c)
 }
 async fn preflight(
     client: &sdk::ThinkThreadClient,
@@ -229,12 +232,12 @@ async fn run(
 ) -> Result<SessionRecord, SessionDomainError> {
     let a = pending.admission.clone();
     let k = pending.request.candidate_load.clone().ok_or_else(failure)?;
-    let c = context(&k);
+    let c = context(&k)?;
     let client = config.connect().await.map_err(|_| failure())?;
     let work = async {
         let current = repo.get_joint_operation(a.clone()).await?;
         if let Some(JointPublication::Session { record }) = current.publication {
-            return Ok(record);
+            return repo.publish_joint_session(a.clone(), record).await;
         }
         if current.operation.stage == "compensating" {
             Box::pin(compensate(&client, &repo, &a, &k, config)).await?;
@@ -393,7 +396,7 @@ async fn compensate(
     k: &JointCandidateStateV1,
     config: &ManagementConfig,
 ) -> Result<(), SessionDomainError> {
-    let c = context(k);
+    let c = context(k)?;
     let pending = repo.get_joint_operation(a.clone()).await?.operation;
     for (n, o) in &pending.native {
         if n.compensation

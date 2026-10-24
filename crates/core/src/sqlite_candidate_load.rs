@@ -173,14 +173,9 @@ pub(crate) fn prepare(
     k.owner_intent_id = Some(a.intent_id.clone());
     k.state = "loading".into();
     a.candidate_epoch = Some(epoch);
-    tx.execute(
-        "INSERT OR IGNORE INTO joint_host_roots VALUES(?1,1)",
-        [&k.root_binding.binding_id],
-    )?;
-    a.host_root_runtime_generation = Some(tx.query_row(
-        "SELECT generation FROM joint_host_roots WHERE binding_id=?1",
-        [&k.root_binding.binding_id],
-        |r| r.get(0),
+    a.host_root_runtime_generation = Some(crate::sqlite_host::ensure_root_generation(
+        tx,
+        &k.root_binding.binding_id,
     )?);
     let pending = format!("pending/{}", a.intent_id);
     for (key, kind, source, target) in [
@@ -684,6 +679,68 @@ fn completed(
         .ok_or_else(|| conflict("load primary evidence missing"))?;
     Ok((n, o))
 }
+fn host_target(
+    a: &JointAdmission,
+    r: &JointPrepareRequest,
+    record: &SessionRecord,
+    k: &JointCandidateStateV1,
+    live: &str,
+    branch: &str,
+) -> Result<HostTargetV1> {
+    let policy = r
+        .load_host_policy
+        .as_ref()
+        .ok_or_else(|| conflict("load Host policy absent"))?;
+    let target = HostTargetV1 {
+        logical_root_id: Some(k.logical_root_id.clone()),
+        root_binding_generation: Some(k.root_generation),
+        schema_version: 1,
+        public_runtime_id: record.runtime_id.clone(),
+        live_binding: a.binding.clone(),
+        tenant_key: tenant_key(record.tenant_id.as_deref()),
+        owner_ref: r.context.owner_ref.clone(),
+        deployment_id: policy.deployment_id.clone(),
+        root_binding_id: k.root_binding.binding_id.clone(),
+        root_id: k.lifecycle_parent_id.clone(),
+        native_child_id: live.to_owned(),
+        branch_id: branch.to_owned(),
+        binding_generation: a.generation,
+        root_runtime_generation: a
+            .host_root_runtime_generation
+            .ok_or_else(|| conflict("load Host Root epoch missing"))?,
+        workspace_mapping_digest: host_digest(&policy.paths),
+        source_checkpoint_id: None,
+        source_pair_ref: None,
+    };
+    Ok(target)
+}
+
+pub(crate) fn validate_published_host(
+    tx: &Transaction<'_>,
+    a: &JointAdmission,
+    r: &JointPrepareRequest,
+    record: &SessionRecord,
+) -> Result<()> {
+    let k = frozen(r)?;
+    let (_, fork) = completed(tx, a, "live_fork")?;
+    let live = fork.result["thinkthreadId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| conflict("published load Child absent"))?;
+    let branch = fork.result["fsBranchId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| conflict("published load branch absent"))?;
+    let target = host_target(a, r, record, k, live, branch)?;
+    crate::sqlite_host::validate_registered_target_tx(
+        tx,
+        &target,
+        r.load_host_policy
+            .as_ref()
+            .ok_or_else(|| conflict("load Host policy absent"))?,
+    )
+}
+
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     a: &JointAdmission,
@@ -861,29 +918,14 @@ pub(crate) fn publish(
         "UPDATE joint_bindings SET state='active' WHERE id=?1 AND generation=?2",
         params![a.binding.binding_id, a.generation],
     )?;
-    let policy = r.load_host_policy.as_ref().unwrap();
-    let target = HostTargetV1 {
-        logical_root_id: Some(k.logical_root_id.clone()),
-        root_binding_generation: Some(k.root_generation),
-        schema_version: 1,
-        public_runtime_id: record.runtime_id.clone(),
-        live_binding: a.binding.clone(),
-        tenant_key: tenant_key(record.tenant_id.as_deref()),
-        owner_ref: r.context.owner_ref.clone(),
-        deployment_id: policy.deployment_id.clone(),
-        root_binding_id: k.root_binding.binding_id.clone(),
-        root_id: k.lifecycle_parent_id.clone(),
-        native_child_id: live,
-        branch_id: branch,
-        binding_generation: a.generation,
-        root_runtime_generation: a
-            .host_root_runtime_generation
-            .ok_or_else(|| conflict("load Host Root epoch missing"))?,
-        workspace_mapping_digest: host_digest(&policy.paths),
-        source_checkpoint_id: None,
-        source_pair_ref: None,
-    };
-    crate::sqlite_host::register_host_target_tx(tx, &target, policy)?;
+    let target = host_target(a, r, record, &k, &live, &branch)?;
+    crate::sqlite_host::register_host_target_tx(
+        tx,
+        &target,
+        r.load_host_policy
+            .as_ref()
+            .ok_or_else(|| conflict("load Host policy absent"))?,
+    )?;
     k.state = "available".into();
     k.owner_intent_id = None;
     crate::sqlite_candidate::store(tx, &k)

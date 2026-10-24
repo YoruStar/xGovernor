@@ -366,15 +366,86 @@ fn verify_request(p: &HostPreparedV1) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn ensure_root_generation(tx: &Transaction<'_>, root_binding: &str) -> Result<u64> {
+    if let Some(generation) = tx
+        .query_row(
+            "SELECT generation FROM joint_host_roots WHERE binding_id=?1",
+            [root_binding],
+            |r| r.get::<_, u64>(0),
+        )
+        .optional()?
+    {
+        if generation == 0 {
+            return Err(conflict("Host Root generation invalid"));
+        }
+        return Ok(generation);
+    }
+    let root: String = tx.query_row(
+        "SELECT root_id FROM joint_bindings WHERE id=?1",
+        [root_binding],
+        |r| r.get(0),
+    )?;
+    let remnants: bool = tx.query_row(
+        "WITH members AS (SELECT id FROM joint_bindings WHERE root_id=?1),
+         operations AS (SELECT id FROM joint_operations WHERE binding_id IN (SELECT id FROM members))
+         SELECT EXISTS(
+           SELECT 1 FROM joint_host_targets t LEFT JOIN joint_sessions s ON s.runtime_id=t.runtime_id
+             WHERE s.binding_id IN (SELECT id FROM members) OR json_extract(t.target_json,'$.root_binding_id')=?2
+           UNION ALL SELECT 1 FROM joint_host_workspace WHERE binding_id IN (SELECT id FROM members)
+           UNION ALL SELECT 1 FROM joint_host_intents WHERE intent_id IN (SELECT id FROM operations) OR json_extract(body,'$.prepared.target.root_binding_id')=?2
+           UNION ALL SELECT 1 FROM joint_host_allocations WHERE intent_id IN (SELECT id FROM operations)
+           UNION ALL SELECT 1 FROM joint_host_cleanup WHERE parent_id IN (SELECT id FROM operations) OR child_id IN (SELECT id FROM operations)
+           UNION ALL SELECT 1 FROM joint_host_dependencies WHERE parent_id IN (SELECT id FROM operations) OR dependency IN (SELECT id FROM operations)
+           UNION ALL SELECT 1 FROM joint_operations WHERE id IN (SELECT id FROM operations) AND json_extract(request_json,'$.context.operation') LIKE 'host_%'
+           UNION ALL SELECT 1 FROM joint_refs WHERE binding_id IN (SELECT id FROM members) AND kind='host_hold'
+         )", params![root, root_binding], |r| r.get(0),
+    )?;
+    if remnants {
+        return Err(conflict(
+            "Host Root generation missing with retained Host state",
+        ));
+    }
+    tx.execute("INSERT INTO joint_host_roots VALUES(?1,1)", [root_binding])?;
+    Ok(1)
+}
+
+pub(crate) fn validate_registered_target_tx(
+    tx: &Transaction<'_>,
+    target: &HostTargetV1,
+    policy: &HostCapabilityPolicyV1,
+) -> Result<()> {
+    validate_target(tx, target, policy, true)?;
+    let actual: Option<(String, String)> = tx
+        .query_row(
+            "SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id=?1",
+            [&target.public_runtime_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if actual != Some((encode(target)?, encode(policy)?)) {
+        return Err(conflict("published load Host mapping missing or changed"));
+    }
+    let generation: Option<u64> = tx
+        .query_row(
+            "SELECT generation FROM joint_host_workspace WHERE binding_id=?1",
+            [&target.live_binding.binding_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if generation != Some(target.binding_generation) {
+        return Err(conflict(
+            "published load Host workspace generation missing or changed",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn register_host_target_tx(
     tx: &Transaction<'_>,
     target: &HostTargetV1,
     policy: &HostCapabilityPolicyV1,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO joint_host_roots VALUES(?1,1)",
-        [&target.root_binding_id],
-    )?;
+    ensure_root_generation(tx, &target.root_binding_id)?;
     validate_target(tx, target, policy, false)?;
     let old: Option<(String, String)> = tx
         .query_row(

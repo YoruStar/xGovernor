@@ -1016,6 +1016,10 @@ impl JointSessionLifecycle for RootSessionOwner {
             })
             .await;
         let alive = match result {
+            Ok(view) if target.branch.is_some() => {
+                self.validate_bound_view(&target, &view, false)?;
+                true
+            }
             Ok(view) => self.validate_bound_view(&target, &view, false).is_ok(),
             Err(sdk::ManagementError::Rejected(body)) if body.code == "ThinkThreadNotFound" => {
                 false
