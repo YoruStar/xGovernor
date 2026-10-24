@@ -2099,3 +2099,109 @@ async fn load_owner_compare_and_swap_serializes_two_independent_connections() {
     );
     assert_eq!(db.query_row("SELECT count(*) FROM joint_native_steps WHERE intent_id IN ('race-racing-a','race-racing-b')",[],|r|r.get::<_,u32>(0)).unwrap(),1);
 }
+
+#[tokio::test]
+async fn load_policy_overrides_are_rejected_before_admission_or_transport() {
+    let (f, _router, application, cp, _) = setup_async().await;
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let count = mutations(&f).len();
+    for field in ["llm", "deployment", "capabilities", "lease"] {
+        let mut request = load_request(&cp, &format!("override-{field}"));
+        match field {
+            "llm" => {
+                request.llm = Some(session_protocol::LlmOverrideRequest {
+                    model: Some("another-model".into()),
+                    ..Default::default()
+                })
+            }
+            "deployment" => request.deployment.profile = Some("another-profile".into()),
+            "capabilities" => {
+                request
+                    .requested_capabilities
+                    .sandbox
+                    .insert(session_protocol::SessionSandboxCapability::FileWrite);
+            }
+            "lease" => request.lease.client_id = Some("another-client".into()),
+            _ => unreachable!(),
+        }
+        assert!(
+            application
+                .load_checkpoint(&SecurityContext::admin("operator"), request)
+                .await
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(
+            before,
+            owned_snapshot::database(&f.root.path().join("db")),
+            "{field}"
+        );
+        assert_eq!(count, mutations(&f).len());
+    }
+}
+
+#[tokio::test]
+async fn candidate_pair_cannot_borrow_another_candidates_owned_backing_or_checkpoint() {
+    let (f, router, application, cp, k) = setup_async().await;
+    let second = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let other_cp = router
+        .repository()
+        .get_joint_checkpoint(&second.checkpoint_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = router
+        .repository()
+        .get_joint_binding(other_cp.binding)
+        .await
+        .unwrap()
+        .unwrap()
+        .candidate
+        .unwrap();
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let original = serde_json::to_string(&k).unwrap();
+    for field in ["backing_pair", "checkpoint"] {
+        let mut bad = k.clone();
+        if field == "backing_pair" {
+            bad.backing_id = other.backing_id.clone();
+            bad.backing_branch_id = other.backing_branch_id.clone();
+            bad.paired_checkpoint_id = other.paired_checkpoint_id.clone();
+            bad.backing_capture = other.backing_capture.clone();
+        } else {
+            bad.paired_checkpoint_id = other.paired_checkpoint_id.clone();
+            bad.backing_capture.as_mut().unwrap().checkpoint_id =
+                other.paired_checkpoint_id.clone().unwrap();
+        }
+        db.execute(
+            "UPDATE joint_candidates_v1 SET verification_json=?1 WHERE binding_id=?2",
+            rusqlite::params![serde_json::to_string(&bad).unwrap(), k.binding.binding_id],
+        )
+        .unwrap();
+        let before = owned_snapshot::database(&f.root.path().join("db"));
+        let count = mutations(&f).len();
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "wrong-pair")
+                )
+                .await
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(
+            before,
+            owned_snapshot::database(&f.root.path().join("db")),
+            "{field}"
+        );
+        assert_eq!(count, mutations(&f).len());
+        db.execute(
+            "UPDATE joint_candidates_v1 SET verification_json=?1 WHERE binding_id=?2",
+            rusqlite::params![original, k.binding.binding_id],
+        )
+        .unwrap();
+    }
+}
