@@ -1142,9 +1142,10 @@ impl JointSessionLifecycle for ProfileRouter {
                 }
             }
         }
-        if crate::root_owner::loaded_target(&session, repository.clone())
-            .await?
-            .is_some()
+        if selected.can_open
+            && crate::root_owner::loaded_target(&session, repository.clone())
+                .await?
+                .is_some()
         {
             selected
                 .owner

@@ -613,6 +613,10 @@ pub(crate) async fn loaded_target(
         .execution_backing
         .joint()
         .ok_or_else(|| unavailable("joint binding absent"))?;
+    // Host-only owners validate their separately registered target mappings.
+    if binding.owner_kind != ROOT_OWNER_KIND {
+        return Ok(None);
+    }
     let live = repository
         .get_joint_binding(binding.clone())
         .await?

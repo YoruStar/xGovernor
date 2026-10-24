@@ -2768,7 +2768,7 @@ mod execution_profiles {
             "ordinary_cancel"
         ]);
         let p:ExecutionProfile=serde_json::from_value(json!({
-            "profile_id":"host-research","revision":"fixed","owner_kind":"candidate-fixture","runtime_kind":"fixture","backing_schema":"joint_v1","deployment_id":"fixture","context_ref":"context/fixed","context_digest":management_config_digest(&f.config),"tt_profile_ref":"builtin-profile/fixed","model_refs":["model/fixed"],"secret_version_refs":{},"release_ref":"alpha13",
+            "profile_id":"host-research","revision":"fixed","owner_kind":f.target.live_binding.owner_kind,"runtime_kind":"fixture","backing_schema":"joint_v1","deployment_id":"fixture","context_ref":"context/fixed","context_digest":management_config_digest(&f.config),"tt_profile_ref":"builtin-profile/fixed","model_refs":["model/fixed"],"secret_version_refs":{},"release_ref":"alpha13",
             "release":{"public_sdk_commit":SDK_COMMIT,"release_version":"alpha13/0.1.0-27","architecture":"aarch64-unknown-linux-gnu","rpm_sha256":RPM_SHA256,"management_fingerprint":sdk::MANAGEMENT_CONTRACT_FINGERPRINT,"builtin_extension_version_ref":"builtin-xiaoo/v7","endside_version_ref":"deployment/endside","session_format_ref":"deployment/session-format","compatibility_evidence_ref":"alpha13/compatible"},
             "declaration":{"declaration_id":"alpha13/public-mappings","schema_version":1,"release_ref":"alpha13","public_contract_refs":["management/v2"],"operation_subset":operations,"usage_mode":"unknown","policy_subset":"empty","cancel_mode":"ordinary_checkpoint_required","observation_mode":"terminal_only","evidence_refs":{"message":"alpha13/message","host_read":"alpha13/host-read","host_write":"alpha13/host-write","host_exec":"alpha13/host-exec","ordinary_cancel":"alpha13/cancel"}},
             "workload":"research","role":"research","policy":{},"required_capabilities":["host_read"],"research_limits":{"token_fuse_enabled":false,"wall_timeout_ms":1000,"expansion_bound":10},"enabled":true,"admission_mode":"experiment",
@@ -2825,6 +2825,38 @@ mod execution_profiles {
                     .any(|w| w == encoded.as_bytes()));
             }
         }
+    }
+    #[tokio::test]
+    async fn host_only_profile_keeps_its_mapping_without_a_root_open_journal() {
+        let mut f = Fixture::new().await;
+        let kind = crate::root_owner::ROOT_OWNER_KIND;
+        f.target.live_binding.owner_kind = kind.into();
+        f.record.execution_backing = SessionExecutionBacking::JointV1 {
+            binding: f.target.live_binding.clone(),
+        };
+        let db = f.conn();
+        db.execute("UPDATE joint_bindings SET owner_kind=?1", [kind])
+            .unwrap();
+        db.execute("UPDATE joint_roots SET owner_kind=?1", [kind])
+            .unwrap();
+        db.execute(
+            "UPDATE joint_sessions SET body=?1 WHERE runtime_id='live'",
+            [serde_json::to_string(&f.record).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE joint_host_targets SET target_json=?1 WHERE runtime_id='live'",
+            [serde_json::to_string(&f.target).unwrap()],
+        )
+        .unwrap();
+        let p = profile(&f, 8);
+        let request = write(vec![1, 2]);
+        let access = access(&f, &p, "host-only-write", request.clone())
+            .await
+            .unwrap();
+        assert_eq!(access.backend.write_host(request).await.unwrap(), 2);
+        assert_eq!(f.count("thinkthread.create"), 0);
+        assert_eq!(f.count("message.send"), 0);
     }
     #[tokio::test]
     async fn profile_preserves_host_parameters_capabilities_and_strict_limits() {
