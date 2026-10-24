@@ -2297,6 +2297,37 @@ async fn loaded_turn_and_cancel_entries_reject_mismatched_persistent_targets() {
         .is_err());
     assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
     assert_eq!(count, mutations(&f).len());
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    let mut forged = a.clone();
+    forged.execution_backing = b.execution_backing.clone();
+    db.execute(
+        "UPDATE joint_sessions SET body=?1 WHERE runtime_id='entry-a'",
+        [serde_json::to_string(&forged).unwrap()],
+    )
+    .unwrap();
+    let public_before = owned_snapshot::database(&f.root.path().join("db"));
+    assert!(application
+        .submit_turn(&SecurityContext::admin("operator"), request())
+        .await
+        .is_err());
+    assert!(application
+        .cancel(
+            &SecurityContext::admin("operator"),
+            "entry-a",
+            Some("entry-turn")
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        public_before,
+        owned_snapshot::database(&f.root.path().join("db"))
+    );
+    assert_eq!(count, mutations(&f).len());
+    db.execute(
+        "UPDATE joint_sessions SET body=?1 WHERE runtime_id='entry-a'",
+        [serde_json::to_string(&a).unwrap()],
+    )
+    .unwrap();
     let turn = owner
         .admit_message(
             turn_context(),
