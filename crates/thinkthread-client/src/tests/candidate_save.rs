@@ -360,6 +360,10 @@ async fn experimental_candidate_domain_in_progress_holds_owner_and_source_fence(
 #[tokio::test]
 #[ignore = "requires an explicitly provisioned native deployment"]
 async fn native_experimental_candidate_worker() {
+    Box::pin(run_native_candidate_worker()).await;
+}
+
+async fn run_native_candidate_worker() {
     use std::io::Write;
     use xgovernor_thinkthread_client::{sdk, ManagementConfig};
     let input: Value = serde_json::from_slice(

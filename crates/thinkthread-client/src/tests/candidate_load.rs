@@ -1893,3 +1893,68 @@ fn loaded_child_cancel_response_loss_reopens_original_control_and_recipient() {
         0
     );
 }
+
+#[tokio::test]
+async fn loaded_child_absence_does_not_route_to_its_running_root() {
+    let (f, router, application, cp, k) = setup_async().await;
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "missing-live"),
+        )
+        .await
+        .unwrap();
+    let repo = router.repository();
+    let session = repo.get("missing-live").await.unwrap().unwrap();
+    let (target, _) = repo
+        .host_repository()
+        .unwrap()
+        .host_target("missing-live".into())
+        .await
+        .unwrap();
+    let path = &f.configurations["A"].base_environment["XG_TEST_STATE"];
+    let mut state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(state["objects"][&k.lifecycle_parent_id]["state"], "Running");
+    state["objects"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&target.native_child_id)
+        .unwrap();
+    std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let before = mutations(&f).len();
+    assert!(!router.check_alive(&session, repo.clone()).await.unwrap());
+    assert!(router
+        .prepare_host_operation(
+            f.ctx("A", "read", "missing-live"),
+            session.clone(),
+            JointHostRequest::Read { path: "x".into() },
+            repo.clone()
+        )
+        .await
+        .is_err());
+    let submitted = router
+        .submit_turn(
+            f.ctx("A", "turn", "missing-live"),
+            session.clone(),
+            serde_json::from_value(
+                json!({"runtime_id":"missing-live","text":"do not route to Root"}),
+            )
+            .unwrap(),
+            "missing-turn".into(),
+            repo.clone(),
+        )
+        .await;
+    if let Ok(submitted) = submitted {
+        assert!(submitted.terminal.unwrap().await.is_err());
+    }
+    assert!(router
+        .prepare_host_operation(
+            f.ctx("A", "read", "missing-live"),
+            session,
+            JointHostRequest::Read { path: "x".into() },
+            repo.clone()
+        )
+        .await
+        .is_err());
+    assert_eq!(before, mutations(&f).len());
+}

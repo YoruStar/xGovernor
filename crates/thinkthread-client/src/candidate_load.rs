@@ -69,7 +69,7 @@ pub(crate) async fn load(
         {
             return Err(failure());
         }
-        return run(config, pending, repo, timeout_ms).await;
+        return Box::pin(run(config, pending, repo, timeout_ms)).await;
     }
     let client = config.connect().await.map_err(|_| failure())?;
     let backing = k.backing_id.clone().ok_or_else(failure)?;
@@ -114,7 +114,7 @@ pub(crate) async fn load(
     };
     let a = repo.prepare_joint_operation(request).await?;
     let pending = repo.get_joint_operation(a).await?.operation;
-    run(config, pending, repo, timeout_ms).await
+    Box::pin(run(config, pending, repo, timeout_ms)).await
 }
 pub(crate) async fn reconcile(
     config: &ManagementConfig,
@@ -122,7 +122,9 @@ pub(crate) async fn reconcile(
     repo: Arc<dyn SessionRepository>,
     timeout_ms: u64,
 ) -> Result<(), SessionDomainError> {
-    run(config, pending, repo, timeout_ms).await.map(|_| ())
+    Box::pin(run(config, pending, repo, timeout_ms))
+        .await
+        .map(|_| ())
 }
 fn context(k: &JointCandidateStateV1) -> JointCandidatePrepareV1 {
     let mut c = k.provenance.clone();
@@ -235,7 +237,7 @@ async fn run(
             return Ok(record);
         }
         if current.operation.stage == "compensating" {
-            compensate(&client, &repo, &a, &k, config).await?;
+            Box::pin(compensate(&client, &repo, &a, &k, config)).await?;
             return Err(failure());
         }
         if current.operation.stage == "compensated" {
@@ -352,7 +354,7 @@ async fn run(
                     })
             {
                 repo.begin_joint_compensation(a.clone()).await?;
-                compensate(&client, &repo, &a, &k, config).await?;
+                Box::pin(compensate(&client, &repo, &a, &k, config)).await?;
                 return Err(failure());
             }
             if outcome.state != NativeOperationState::Completed {
@@ -360,7 +362,7 @@ async fn run(
                     .contains(&outcome.state)
                 {
                     repo.begin_joint_compensation(a.clone()).await?;
-                    compensate(&client, &repo, &a, &k, config).await?;
+                    Box::pin(compensate(&client, &repo, &a, &k, config)).await?;
                 }
                 return Err(failure());
             }
@@ -375,7 +377,7 @@ async fn run(
         publication_boundary().await;
         Ok(published)
     };
-    let result = tokio::time::timeout(Duration::from_millis(timeout_ms), work)
+    let result = tokio::time::timeout(Duration::from_millis(timeout_ms), Box::pin(work))
         .await
         .unwrap_or_else(|_| Err(failure()));
     if result.is_err() {

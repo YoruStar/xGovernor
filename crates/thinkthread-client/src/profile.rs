@@ -1067,7 +1067,7 @@ impl JointSessionLifecycle for ProfileRouter {
             exited_settlement_declared: true,
             timeout_settlement_declared: false,
         };
-        crate::candidate_load::load(
+        Box::pin(crate::candidate_load::load(
             &selected.management,
             context,
             k,
@@ -1075,7 +1075,7 @@ impl JointSessionLifecycle for ProfileRouter {
             policy,
             repository,
             p.research_limits.wall_timeout_ms,
-        )
+        ))
         .await
     }
     async fn cancel_turn(

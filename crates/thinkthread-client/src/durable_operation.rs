@@ -132,9 +132,12 @@ impl<'a> DurableManagementOperation<'a> {
                         .get(&pending.request.source_id)
                         .await?
                         .ok_or(DurableOperationError::Identity("loaded Session absent"))?;
-                    crate::root_owner::loaded_target(&record, self.repository.clone())
-                        .await?
-                        .is_some_and(|target| target.id == req.recipient_thinkthread_id)
+                    Box::pin(crate::root_owner::loaded_target(
+                        &record,
+                        self.repository.clone(),
+                    ))
+                    .await?
+                    .is_some_and(|target| target.id == req.recipient_thinkthread_id)
                 } else {
                     false
                 };
@@ -220,7 +223,8 @@ impl<'a> DurableManagementOperation<'a> {
         admission: JointAdmission,
         step: &str,
     ) -> Result<JointNativeOutcome, DurableOperationError> {
-        let (_, native, outcome) = self.original(&admission, step).await?;
+        // Durable candidate snapshots make identity resolution a large future.
+        let (_, native, outcome) = Box::pin(self.original(&admission, step)).await?;
         if let Some(outcome) = outcome {
             return match outcome.state {
                 NativeOperationState::Completed
@@ -308,7 +312,7 @@ impl<'a> DurableManagementOperation<'a> {
         admission: JointAdmission,
         step: &str,
     ) -> Result<JointNativeOutcome, DurableOperationError> {
-        let (_, native, outcome) = self.original(&admission, step).await?;
+        let (_, native, outcome) = Box::pin(self.original(&admission, step)).await?;
         if let Some(outcome) = outcome {
             if matches!(
                 outcome.state,
