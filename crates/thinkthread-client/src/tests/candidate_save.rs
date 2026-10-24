@@ -1392,6 +1392,21 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         let children:Vec<String>=db.prepare("SELECT o.native_id FROM joint_objects o JOIN joint_bindings b ON b.id=o.binding_id WHERE o.kind='child' AND o.absent=0 AND b.root_id=?1").unwrap().query_map([&binding.creation.root_id],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
         drop(db);
         for child in children {
+            let current = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: child.clone(),
+                })
+                .await;
+            if matches!(&current,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
+            {
+                emit(
+                    "cleanup-child-already-absent",
+                    json!({"thinkthreadId":child,"public_not_found":true}),
+                );
+                continue;
+            }
+            current.unwrap();
             let uuid = uuid::Uuid::new_v4().to_string();
             emit(
                 "cleanup-intent",
@@ -1403,7 +1418,7 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
                     uuid,
                     sdk::ThinkThreadStopRequest {
                         thinkthread_ids: vec![child.clone()],
-                        force: false,
+                        force: input["force_cleanup"].as_bool().unwrap_or(false),
                     },
                 )
                 .await
