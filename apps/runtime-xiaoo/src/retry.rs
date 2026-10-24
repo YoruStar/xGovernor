@@ -39,7 +39,6 @@ impl RetryConfig {
 
 #[derive(Default)]
 struct Progress {
-    retries: u32,
     waited_ms: u64,
     exhausted: Option<u64>,
 }
@@ -75,15 +74,16 @@ impl TurnRetry {
 
     pub(crate) async fn wait(
         &self,
+        previous_retries: u32,
         suggested_ms: u64,
         explicit_zero: bool,
     ) -> Result<(), LlmError> {
         let hint = (suggested_ms > 0 || explicit_zero).then_some(suggested_ms);
         let (wait_ms, attempt) = {
             let mut progress = self.progress.lock().expect("retry progress lock");
-            let wait_ms = delay_ms(hint, progress.retries, rand::thread_rng().gen());
+            let wait_ms = delay_ms(hint, previous_retries, rand::thread_rng().gen());
             if self.config.max_wait_ms == 0
-                || progress.retries >= self.config.max_retries
+                || previous_retries >= self.config.max_retries
                 || wait_ms > self.config.max_wait_ms.saturating_sub(progress.waited_ms)
             {
                 progress.exhausted = Some(hint.unwrap_or(wait_ms));
@@ -92,7 +92,7 @@ impl TurnRetry {
                     message: "model rate limited".into(),
                 });
             }
-            (wait_ms, progress.retries + 1)
+            (wait_ms, previous_retries + 1)
         };
         tokio::select! {
             biased;
@@ -103,7 +103,6 @@ impl TurnRetry {
             return Err(LlmError::Cancelled);
         }
         let mut progress = self.progress.lock().expect("retry progress lock");
-        progress.retries = attempt;
         progress.waited_ms += wait_ms;
         let _ = self.events.send(RuntimeEvent::Extension {
             namespace: "xiaoo".into(),

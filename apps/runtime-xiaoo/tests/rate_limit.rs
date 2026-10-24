@@ -301,6 +301,9 @@ fn identical(endpoint: &Endpoint, left: usize, right: usize) {
     assert_eq!(r[left]["body"], r[right]["body"]);
 }
 fn diagnostics(events: &[RuntimeEvent], expected: usize, endpoint: &Endpoint) {
+    diagnostics_attempts(events, &(1..=expected as u64).collect::<Vec<_>>(), endpoint);
+}
+fn diagnostics_attempts(events: &[RuntimeEvent], attempts: &[u64], endpoint: &Endpoint) -> u64 {
     let entries: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -312,19 +315,20 @@ fn diagnostics(events: &[RuntimeEvent], expected: usize, endpoint: &Endpoint) {
             _ => None,
         })
         .collect();
-    assert_eq!(entries.len(), expected);
+    assert_eq!(entries.len(), attempts.len());
     let mut total = 0;
-    for (i, payload) in entries.into_iter().enumerate() {
-        assert_eq!(payload["attempt"], i + 1);
+    for (payload, attempt) in entries.into_iter().zip(attempts) {
+        assert_eq!(payload["attempt"], *attempt);
         total += payload["wait_ms"].as_u64().unwrap();
         assert_eq!(payload["total_wait_ms"], total);
         assert_eq!(payload["reason"], "rate_limited");
     }
     let sum: u64 = intervals(endpoint).iter().sum();
     assert!(
-        sum.abs_diff(total) <= expected as u64 * 500 + 500,
+        sum.abs_diff(total) <= attempts.len() as u64 * 500 + 500,
         "diagnostic {total}, observed {sum}"
     );
+    total
 }
 async fn case(api: &str, label: &str, replies: Vec<Reply>) -> (Endpoint, Vec<RuntimeEvent>) {
     let endpoint = Endpoint::new(replies).await;
@@ -337,6 +341,105 @@ async fn case(api: &str, label: &str, replies: Vec<Reply>) -> (Endpoint, Vec<Run
 }
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[tokio::test]
+async fn retry_counts_and_backoff_restart_for_each_model_request() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    config(Some("2"), None);
+    for non_stream in [false, true] {
+        if non_stream {
+            std::env::set_var("XIAOO_NON_STREAMING", "1");
+        } else {
+            std::env::remove_var("XIAOO_NON_STREAMING");
+        }
+        for api in ["openai-responses", "openai-completions"] {
+            let (endpoint, events) = case(
+                api,
+                &format!("request-retry-reset-{non_stream}"),
+                vec![
+                    Reply::limited(429, None),
+                    Reply::limited(429, None),
+                    Reply::success(api, true, non_stream, 2, 1),
+                    Reply::limited(429, None),
+                    Reply::limited(429, None),
+                    Reply::success(api, false, non_stream, 100, 50),
+                ],
+            )
+            .await;
+            count(&endpoint, 6);
+            complete(&events, 102, 51);
+            interval(&endpoint, &[2000, 4000, 0, 2000, 4000], false);
+            for (left, right) in [(0, 1), (1, 2), (3, 4), (4, 5)] {
+                identical(&endpoint, left, right);
+            }
+            assert!(endpoint.requests.lock().unwrap()[3]["body"]
+                .as_str()
+                .unwrap()
+                .contains("tool-result-marker"));
+            let total = diagnostics_attempts(&events, &[1, 2, 1, 2], &endpoint);
+            assert!((12000..=14400).contains(&total));
+        }
+    }
+    std::env::remove_var("XIAOO_NON_STREAMING");
+    config(None, None);
+}
+
+#[tokio::test]
+async fn retry_wait_budget_spans_successful_model_requests() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    config(Some("2"), Some("5000"));
+    for api in ["openai-responses", "openai-completions"] {
+        let (endpoint, events) = case(
+            api,
+            "turn-wait-budget",
+            vec![
+                Reply::limited(429, None),
+                Reply::success(api, true, false, 2, 1),
+                Reply::limited(429, None),
+                Reply::limited(429, None),
+                Reply::success(api, false, false, 100, 50),
+            ],
+        )
+        .await;
+        count(&endpoint, 4);
+        let error = failure(&events, true);
+        assert!((4000..=4800).contains(&error.details["retry_after_ms"].as_u64().unwrap()));
+        interval(&endpoint, &[2000, 0, 2000], false);
+        identical(&endpoint, 0, 1);
+        identical(&endpoint, 2, 3);
+        let total = diagnostics_attempts(&events, &[1, 1], &endpoint);
+        assert!((4000..=4800).contains(&total));
+        assert!(total < 5000);
+    }
+    config(None, None);
+}
+
+#[tokio::test]
+async fn each_model_request_still_has_a_retry_limit() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    config(Some("1"), None);
+    for api in ["openai-responses", "openai-completions"] {
+        let (endpoint, events) = case(
+            api,
+            "request-retry-limit",
+            vec![
+                Reply::limited(429, Some("1")),
+                Reply::success(api, true, false, 2, 1),
+                Reply::limited(429, Some("1")),
+                Reply::limited(429, Some("1")),
+                Reply::success(api, false, false, 100, 50),
+            ],
+        )
+        .await;
+        count(&endpoint, 4);
+        assert_eq!(failure(&events, true).details["retry_after_ms"], 1000);
+        interval(&endpoint, &[1000, 0, 1000], true);
+        identical(&endpoint, 0, 1);
+        identical(&endpoint, 2, 3);
+        diagnostics_attempts(&events, &[1, 1], &endpoint);
+    }
+    config(None, None);
+}
 
 #[tokio::test]
 async fn model_error_contract() {

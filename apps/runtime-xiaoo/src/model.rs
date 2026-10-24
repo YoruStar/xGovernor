@@ -297,6 +297,7 @@ impl ConfiguredProvider {
         if let Some(retry) = &self.retry {
             retry.clear_failure();
         }
+        let mut retries = 0;
         loop {
             let call = async {
                 match callback {
@@ -322,10 +323,12 @@ impl ConfiguredProvider {
                     if let Some(retry) = &self.retry {
                         retry
                             .wait(
+                                retries,
                                 retry_after_ms,
                                 self.responses && message == crate::retry::ZERO_RETRY_AFTER_MESSAGE,
                             )
                             .await?;
+                        retries += 1;
                         continue;
                     }
                     return Err(sanitize(LlmError::RateLimited {

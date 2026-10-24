@@ -67,8 +67,8 @@ runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。r
 | `XGOVERNOR_XIAOO_RATE_LIMIT_MAX_RETRIES` | 10 | 0..=50 |
 | `XGOVERNOR_XIAOO_RATE_LIMIT_MAX_WAIT_MS` | 900000 | 0..=3600000 毫秒 |
 
-任一预算为 0 时不重试。预算按 turn 共享，包括工具循环及上下文压缩的模型调用。Responses 支持 `Retry-After` 秒数和 HTTP 日期；Responses 的显式零值或过期日期按零秒加抖动等待。SDK 路径沿用 SDK 的毫秒建议值（529 为 5000 毫秒，零值和 HTTP 日期回退到退避）。无建议时从 2 秒起翻倍，加入最多 20% 抖动，并封顶 60 秒；有建议时加 0..1 秒抖动。下一次完整等待超出累计预算时立即失败。
+任一预算为 0 时不重试。次数上限与退避指数按单个模型请求计算，请求成功后清零；下一请求的首次退避从 2 秒档开始。累计等待预算按整个 turn 共享，包括工具循环及上下文压缩的模型调用。Responses 支持 `Retry-After` 秒数和 HTTP 日期；Responses 的显式零值或过期日期按零秒加抖动等待。SDK 路径沿用 SDK 的毫秒建议值（529 为 5000 毫秒，零值和 HTTP 日期回退到退避）。无建议时从 2 秒起翻倍，加入最多 20% 抖动，并封顶 60 秒；有建议时加 0..1 秒抖动。下一次完整等待超出累计预算时立即失败。
 
 取消会中断请求或等待。限流重试用尽后，终态失败的 `retryable` 为 `true`，`details.retry_after_ms` 给出建议等待；额度耗尽（`error.code` 或 `error.type` 为 `insufficient_quota`）、认证等其他错误不重试。被拒请求不计 usage。
 
-每次完成等待后，turn 发送 `xiaoo` Extension：`kind=model_rate_limit_retry`，字段为 `attempt`、`wait_ms`、`total_wait_ms` 和 `reason=rate_limited`。诊断不包含服务 URL、密钥或响应正文。
+每次完成等待后，turn 发送 `xiaoo` Extension：`kind=model_rate_limit_retry`，字段为 `attempt`（本请求的重试次数）、`wait_ms`（本次等待毫秒）、`total_wait_ms`（整个 turn 的累计等待毫秒）和 `reason=rate_limited`。诊断不包含服务 URL、密钥或响应正文。
