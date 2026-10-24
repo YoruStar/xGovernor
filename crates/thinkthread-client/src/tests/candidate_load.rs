@@ -1958,3 +1958,144 @@ async fn loaded_child_absence_does_not_route_to_its_running_root() {
         .is_err());
     assert_eq!(before, mutations(&f).len());
 }
+
+#[tokio::test]
+async fn load_restore_success_with_running_fresh_view_keeps_original_blocker() {
+    let (f, router, application, cp, k) = setup_async().await;
+    control(&f, json!({"restore_fresh_running":true}));
+    let before = mutations(&f).len();
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "wrong-fresh")
+        )
+        .await
+        .is_err());
+    assert_eq!(mutations(&f).len(), before + 1);
+    let held = candidate(&router, &k).await;
+    assert!(held.owner_intent_id.is_some() && held.blocker.is_some());
+    let pending = router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.request.context.intent_id == "load:wrong-fresh")
+        .unwrap();
+    assert_eq!(pending.native.len(), 1);
+    assert!(pending.native[0]
+        .1
+        .as_ref()
+        .unwrap()
+        .observations
+        .iter()
+        .any(|o| o.domain_state == "succeeded"
+            && o.fresh_view
+                .as_ref()
+                .and_then(|v| v["state"].as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("running"))));
+    control(&f, json!({}));
+    let _ = router.reconcile(pending, router.repository()).await;
+    assert_eq!(mutations(&f).len(), before + 1);
+    assert_eq!(
+        candidate(&router, &k).await.owner_intent_id,
+        held.owner_intent_id
+    );
+    assert!(router
+        .repository()
+        .get("wrong-fresh")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn load_owner_compare_and_swap_serializes_two_independent_connections() {
+    let (f, router, application, cp, k) = setup_async().await;
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "template-live"),
+        )
+        .await
+        .unwrap();
+    let live = router
+        .repository()
+        .get("template-live")
+        .await
+        .unwrap()
+        .unwrap();
+    let template = router
+        .repository()
+        .get_joint_binding(live.execution_backing.joint().unwrap().clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .creation;
+    let current = candidate(&router, &k).await;
+    let before = mutations(&f).len();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut threads = Vec::new();
+    for id in ["racing-a", "racing-b"] {
+        let mut request = template.clone();
+        request.context.intent_id = format!("race-{id}");
+        request.context.target_runtime_id = Some(id.into());
+        request.binding.binding_id = format!("loaded-binding-{id}");
+        request.candidate_load = Some(current.clone());
+        let record = request.publication_input.as_mut().unwrap();
+        record.runtime_id = id.into();
+        record.execution_backing = SessionExecutionBacking::JointV1 {
+            binding: request.binding.clone(),
+        };
+        record.runtime.state = json!({"binding_id":request.binding.binding_id});
+        record.workspace.root = format!("{}/.live/{id}", f.configurations["A"].fs_root.display());
+        request
+            .load_host_policy
+            .as_mut()
+            .unwrap()
+            .paths
+            .workspace_backend_root = record.workspace.root.clone();
+        let native = &mut request.native[0];
+        native.operation_id = uuid::Uuid::new_v4().to_string();
+        native.journal.as_mut().unwrap().domain_request_id = format!("req-{}", native.operation_id);
+        let repo = f
+            .guard
+            .repository(budget())
+            .unwrap()
+            .with_joint_candidate_transactions(policy())
+            .unwrap()
+            .with_joint_transactions();
+        let barrier = barrier.clone();
+        threads.push(std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            barrier.wait();
+            runtime.block_on(repo.prepare_joint_operation(request))
+        }));
+    }
+    let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    let winner = results.iter().find_map(|r| r.as_ref().ok()).unwrap();
+    assert_eq!(
+        candidate(&router, &k).await.owner_intent_id.as_deref(),
+        Some(winner.intent_id.as_str())
+    );
+    assert_eq!(before, mutations(&f).len());
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM joint_operations WHERE id IN ('race-racing-a','race-racing-b')",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM joint_native_steps WHERE intent_id IN ('race-racing-a','race-racing-b')",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+}

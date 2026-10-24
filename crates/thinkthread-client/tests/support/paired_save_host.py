@@ -108,6 +108,7 @@ while True:
                 else:
                     if control.get("view_field"):result[control["view_field"]]=control["view_value"]
                     if control.get("stop_fresh_running") and result["state"]=="Stopped":result["state"]="Running"
+                    if control.get("restore_fresh_running") and result.get("lastRestoreRequestId"):result["state"]="Running"
             else: error=dict(code="ThinkThreadNotFound",message="missing",retryable=False,delivery="not_sent")
         elif method=="thinkthread.fork":
             identity="child-"+operation; branch="branch-"+operation
