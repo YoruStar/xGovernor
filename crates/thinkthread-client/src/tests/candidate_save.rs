@@ -1364,7 +1364,7 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
                     uuid,
                     sdk::ThinkThreadRemoveRequest {
                         thinkthread_ids: vec![child.clone()],
-                        force: false,
+                        force: input["force_cleanup"].as_bool().unwrap_or(false),
                     },
                 )
                 .await
