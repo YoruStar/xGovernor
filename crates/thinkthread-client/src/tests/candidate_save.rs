@@ -1308,6 +1308,77 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
                 },
             );
         }
+        let db = rusqlite::Connection::open(database_path).unwrap();
+        let children:Vec<String>=db.prepare("SELECT o.native_id FROM joint_objects o JOIN joint_bindings b ON b.id=o.binding_id WHERE o.kind='child' AND o.absent=0 AND b.root_id=?1").unwrap().query_map([&binding.creation.root_id],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+        drop(db);
+        for child in children {
+            let current = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: child.clone(),
+                })
+                .await;
+            if matches!(&current,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
+            {
+                emit(
+                    "cleanup-child-already-absent",
+                    json!({"thinkthreadId":child,"public_not_found":true}),
+                );
+                continue;
+            }
+            current.unwrap();
+            let uuid = uuid::Uuid::new_v4().to_string();
+            emit(
+                "cleanup-intent",
+                json!({"method":"thinkthread.stop","operation":uuid,"target":child}),
+            );
+            let stopped = client
+                .thinkthreads()
+                .stop_with_operation(
+                    uuid,
+                    sdk::ThinkThreadStopRequest {
+                        thinkthread_ids: vec![child.clone()],
+                        force: input["force_cleanup"].as_bool().unwrap_or(false),
+                    },
+                )
+                .await
+                .unwrap();
+            let terminal = native_terminal(&client, &stopped.operation, "thinkthread.stop").await;
+            emit("cleanup-child-stop", terminal);
+            let view = client
+                .thinkthreads()
+                .get(sdk::ThinkThreadTargetRequest {
+                    thinkthread_id: child.clone(),
+                })
+                .await
+                .unwrap();
+            assert!(view.state.eq_ignore_ascii_case("stopped"));
+            let uuid = uuid::Uuid::new_v4().to_string();
+            emit(
+                "cleanup-intent",
+                json!({"method":"thinkthread.remove","operation":uuid,"target":child}),
+            );
+            let removed = client
+                .thinkthreads()
+                .remove_with_operation(
+                    uuid,
+                    sdk::ThinkThreadRemoveRequest {
+                        thinkthread_ids: vec![child.clone()],
+                        force: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(removed
+                .targets
+                .iter()
+                .all(|t| t.thinkthread_id == child && t.status == "removed"));
+            let terminal = native_terminal(&client, &removed.operation, "thinkthread.remove").await;
+            emit("cleanup-child-remove", terminal);
+            assert!(
+                matches!(client.thinkthreads().get(sdk::ThinkThreadTargetRequest{thinkthread_id:child}).await,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
+            );
+        }
         let mut cursor = None;
         loop {
             let page = client
@@ -1388,77 +1459,6 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
             "cleanup-checkpoint-list",
             serde_json::to_value(page).unwrap(),
         );
-        let db = rusqlite::Connection::open(database_path).unwrap();
-        let children:Vec<String>=db.prepare("SELECT o.native_id FROM joint_objects o JOIN joint_bindings b ON b.id=o.binding_id WHERE o.kind='child' AND o.absent=0 AND b.root_id=?1").unwrap().query_map([&binding.creation.root_id],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
-        drop(db);
-        for child in children {
-            let current = client
-                .thinkthreads()
-                .get(sdk::ThinkThreadTargetRequest {
-                    thinkthread_id: child.clone(),
-                })
-                .await;
-            if matches!(&current,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
-            {
-                emit(
-                    "cleanup-child-already-absent",
-                    json!({"thinkthreadId":child,"public_not_found":true}),
-                );
-                continue;
-            }
-            current.unwrap();
-            let uuid = uuid::Uuid::new_v4().to_string();
-            emit(
-                "cleanup-intent",
-                json!({"method":"thinkthread.stop","operation":uuid,"target":child}),
-            );
-            let stopped = client
-                .thinkthreads()
-                .stop_with_operation(
-                    uuid,
-                    sdk::ThinkThreadStopRequest {
-                        thinkthread_ids: vec![child.clone()],
-                        force: input["force_cleanup"].as_bool().unwrap_or(false),
-                    },
-                )
-                .await
-                .unwrap();
-            let terminal = native_terminal(&client, &stopped.operation, "thinkthread.stop").await;
-            emit("cleanup-child-stop", terminal);
-            let view = client
-                .thinkthreads()
-                .get(sdk::ThinkThreadTargetRequest {
-                    thinkthread_id: child.clone(),
-                })
-                .await
-                .unwrap();
-            assert!(view.state.eq_ignore_ascii_case("stopped"));
-            let uuid = uuid::Uuid::new_v4().to_string();
-            emit(
-                "cleanup-intent",
-                json!({"method":"thinkthread.remove","operation":uuid,"target":child}),
-            );
-            let removed = client
-                .thinkthreads()
-                .remove_with_operation(
-                    uuid,
-                    sdk::ThinkThreadRemoveRequest {
-                        thinkthread_ids: vec![child.clone()],
-                        force: false,
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(removed
-                .targets
-                .iter()
-                .all(|t| t.thinkthread_id == child && t.status == "removed"));
-            let terminal = native_terminal(&client, &removed.operation, "thinkthread.remove").await;
-            emit("cleanup-child-remove", terminal);
-            assert!(
-                matches!(client.thinkthreads().get(sdk::ThinkThreadTargetRequest{thinkthread_id:child}).await,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound")
-            );
-        }
         let uuid = uuid::Uuid::new_v4().to_string();
         emit(
             "cleanup-intent",
