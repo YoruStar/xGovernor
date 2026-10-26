@@ -499,6 +499,9 @@ pub(crate) fn before_claim(
     n: &JointNativeIntent,
 ) -> Result<()> {
     n.validate_candidate_identity()?;
+    if !n.compensation {
+        check_startup_decision(tx, a)?;
+    }
     check_owner(tx, a)?;
     let k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate state missing"))?;
     if k.blocker.is_some() {
@@ -802,7 +805,17 @@ fn release_object(
     Ok(())
 }
 
+/// A locally rejected startup can only be reconciled and compensated.
+pub(crate) fn check_startup_decision(tx: &Connection, a: &JointAdmission) -> Result<()> {
+    let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_native_steps n,json_each(json_extract(n.outcome_json,'$.observations')) o WHERE n.intent_id=?1 AND json_extract(o.value,'$.origin')='startup_input' AND json_extract(o.value,'$.result.startupInput.publish')=0)", [&a.intent_id], |r|r.get(0))?;
+    if rejected {
+        return Err(conflict("startup input rejected publication"));
+    }
+    Ok(())
+}
+
 pub(crate) fn publish(tx: &Transaction<'_>, a: &JointAdmission) -> Result<()> {
+    check_startup_decision(tx, a)?;
     check_owner(tx, a)?;
     let mut k = load(tx, &a.binding.binding_id)?.ok_or_else(|| conflict("candidate missing"))?;
     let source = k

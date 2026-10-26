@@ -1162,6 +1162,8 @@ async fn load_permit_fields_refuse_preexisting_candidate_before_prepare() {
         context.checkpoint_id = Some("existing-candidate".into());
         crate::candidate_save::save(
             &f.configurations["A"],
+            &f.startup("A").unwrap(),
+            "fixture",
             context,
             seed.get("source").await.unwrap().unwrap(),
             seed,
@@ -2596,9 +2598,16 @@ async fn published_load_replay_requires_complete_immutable_host_mapping() {
         .await
         .unwrap();
     assert_eq!(replayed.runtime_id, record.runtime_id);
-    crate::candidate_load::reconcile(&f.configurations["A"], pending.clone(), repo.clone(), 3000)
-        .await
-        .unwrap();
+    crate::candidate_load::reconcile(
+        &f.configurations["A"],
+        &f.startup("A").unwrap(),
+        "fixture",
+        pending.clone(),
+        repo.clone(),
+        3000,
+    )
+    .await
+    .unwrap();
     repo.publish_joint_session(admission.clone(), original.clone())
         .await
         .unwrap();
@@ -2635,6 +2644,8 @@ async fn published_load_replay_requires_complete_immutable_host_mapping() {
         assert!(
             crate::candidate_load::reconcile(
                 &f.configurations["A"],
+                &f.startup("A").unwrap(),
+                "fixture",
                 pending.clone(),
                 repo.clone(),
                 3000
@@ -2679,6 +2690,8 @@ async fn published_load_replay_requires_complete_immutable_host_mapping() {
     let before = owned_snapshot::database(&f.root.path().join("db"));
     assert!(crate::candidate_load::reconcile(
         &f.configurations["A"],
+        &f.startup("A").unwrap(),
+        "fixture",
         incomplete,
         repo.clone(),
         3000

@@ -89,6 +89,8 @@ pub(crate) fn validate_view(
 
 pub(crate) async fn save(
     config: &ManagementConfig,
+    startup: &crate::profile::CandidateStartupV1,
+    profile_name: &str,
     context: JointOperationContext,
     session: SessionRecord,
     repository: Arc<dyn SessionRepository>,
@@ -149,6 +151,13 @@ pub(crate) async fn save(
         return Err(failure());
     }
     let client = config.connect().await.map_err(|_| failure())?;
+    Box::pin(crate::candidate_startup::verify_profile(
+        &client,
+        startup,
+        profile_name,
+        config,
+    ))
+    .await?;
     let current = client
         .thinkthreads()
         .get(sdk::ThinkThreadTargetRequest {
@@ -216,18 +225,39 @@ pub(crate) async fn save(
     };
     let admission = repository.prepare_joint_operation(request).await?;
     let pending = repository.get_joint_operation(admission).await?.operation;
-    run(config, pending, repository, now, timeout_ms).await
+    Box::pin(run(
+        config,
+        startup,
+        profile_name,
+        pending,
+        repository,
+        now,
+        timeout_ms,
+    ))
+    .await
 }
 
 pub(crate) async fn reconcile(
     config: &ManagementConfig,
+    startup: &crate::profile::CandidateStartupV1,
+    profile_name: &str,
     pending: JointPendingOperation,
     repository: Arc<dyn SessionRepository>,
     now: u64,
     timeout_ms: u64,
 ) -> Result<(), SessionDomainError> {
     let admission = pending.admission.clone();
-    match run(config, pending, repository.clone(), now, timeout_ms).await {
+    match Box::pin(run(
+        config,
+        startup,
+        profile_name,
+        pending,
+        repository.clone(),
+        now,
+        timeout_ms,
+    ))
+    .await
+    {
         Ok(_) => Ok(()),
         Err(_)
             if repository
@@ -245,6 +275,8 @@ pub(crate) async fn reconcile(
 
 async fn run(
     config: &ManagementConfig,
+    startup: &crate::profile::CandidateStartupV1,
+    profile_name: &str,
     pending: JointPendingOperation,
     repository: Arc<dyn SessionRepository>,
     now: u64,
@@ -278,7 +310,42 @@ async fn run(
     };
     let run = async {
         if original.operation.stage == "compensating" {
-            compensate(&client, &a, &repository, config).await?;
+            Box::pin(compensate(&client, &a, &repository, config)).await?;
+            return Err(failure());
+        }
+        if crate::candidate_startup::aborted(&original.operation)
+            || startup.validate_sources().is_err()
+            || Box::pin(crate::candidate_startup::verify_profile(
+                &client,
+                startup,
+                profile_name,
+                config,
+            ))
+            .await
+            .is_err()
+        {
+            let n = &original.operation.native.last().ok_or_else(failure)?.0;
+            if !crate::candidate_startup::aborted(&original.operation) {
+                Box::pin(crate::candidate_startup::check(
+                    startup,
+                    &repository,
+                    &a,
+                    n,
+                    "recovery",
+                    false,
+                ))
+                .await?;
+            }
+            Box::pin(crate::candidate_startup::settle(
+                &client,
+                &repository,
+                &a,
+                &c,
+                config,
+            ))
+            .await?;
+            repository.begin_joint_compensation(a.clone()).await?;
+            Box::pin(compensate(&client, &a, &repository, config)).await?;
             return Err(failure());
         }
         for seq in 0..5 {
@@ -385,7 +452,16 @@ async fn run(
                     )
                     .await?;
             }
-            let outcome = step(&client, &repository, &a, &n, &c, config).await?;
+            let outcome = Box::pin(step(
+                &client,
+                &repository,
+                &a,
+                &n,
+                &c,
+                config,
+                Some((startup, profile_name)),
+            ))
+            .await?;
             #[cfg(test)]
             boundary("recorded", &n).await;
             if matches!(
@@ -393,11 +469,35 @@ async fn run(
                 NativeOperationState::Failed | NativeOperationState::NotSent
             ) {
                 repository.begin_joint_compensation(a.clone()).await?;
-                compensate(&client, &a, &repository, config).await?;
+                Box::pin(compensate(&client, &a, &repository, config)).await?;
                 return Err(failure());
             }
             if outcome.state != NativeOperationState::Completed {
                 return Err(failure());
+            }
+            if n.method == "thinkthread.start" {
+                let verified = Box::pin(crate::candidate_startup::verify_profile(
+                    &client,
+                    startup,
+                    profile_name,
+                    config,
+                ))
+                .await
+                .is_ok();
+                if !Box::pin(crate::candidate_startup::check(
+                    startup,
+                    &repository,
+                    &a,
+                    &n,
+                    "after_ready",
+                    verified,
+                ))
+                .await?
+                {
+                    repository.begin_joint_compensation(a.clone()).await?;
+                    Box::pin(compensate(&client, &a, &repository, config)).await?;
+                    return Err(failure());
+                }
             }
             if seq == 3 {
                 let k = repository
@@ -411,10 +511,41 @@ async fn run(
                     .is_none_or(|(s, b)| s.session_format != b.session_format)
                 {
                     repository.begin_joint_compensation(a.clone()).await?;
-                    compensate(&client, &a, &repository, config).await?;
+                    Box::pin(compensate(&client, &a, &repository, config)).await?;
                     return Err(failure());
                 }
             }
+        }
+        let last = repository
+            .get_joint_operation(a.clone())
+            .await?
+            .operation
+            .native
+            .last()
+            .ok_or_else(failure)?
+            .0
+            .clone();
+        let verified = Box::pin(crate::candidate_startup::verify_profile(
+            &client,
+            startup,
+            profile_name,
+            config,
+        ))
+        .await
+        .is_ok();
+        if !Box::pin(crate::candidate_startup::check(
+            startup,
+            &repository,
+            &a,
+            &last,
+            "publication",
+            verified,
+        ))
+        .await?
+        {
+            repository.begin_joint_compensation(a.clone()).await?;
+            Box::pin(compensate(&client, &a, &repository, config)).await?;
+            return Err(failure());
         }
         let source = &c.source_snapshot;
         let published = repository
@@ -535,6 +666,7 @@ pub(crate) async fn step(
     n: &JointNativeIntent,
     c: &JointCandidatePrepareV1,
     config: &ManagementConfig,
+    startup: Option<(&crate::profile::CandidateStartupV1, &str)>,
 ) -> Result<JointNativeOutcome, SessionDomainError> {
     n.validate_candidate_identity()?;
     #[cfg(test)]
@@ -632,6 +764,28 @@ pub(crate) async fn step(
     {
         #[cfg(test)]
         boundary("claimed", n).await;
+        if let Some((startup, name)) =
+            startup.filter(|_| !n.compensation && n.method == "thinkthread.start")
+        {
+            let verified = Box::pin(crate::candidate_startup::verify_profile(
+                client, startup, name, config,
+            ))
+            .await
+            .is_ok();
+            if !Box::pin(crate::candidate_startup::check(
+                startup,
+                repo,
+                a,
+                n,
+                "before_start",
+                verified,
+            ))
+            .await?
+            {
+                not_sent(repo, a, n).await?;
+                return current_outcome(repo, a, n).await;
+            }
+        }
         let response = dispatch(client, n).await;
         #[cfg(test)]
         boundary("response", n).await;
@@ -1388,7 +1542,7 @@ async fn compensate(
                 .as_ref()
                 .is_some_and(|o| o.state == NativeOperationState::Completed)
         {
-            let result = step(client, repo, a, n, c, config).await?;
+            let result = Box::pin(step(client, repo, a, n, c, config, None)).await?;
             #[cfg(test)]
             boundary("recorded", n).await;
             if result.state != NativeOperationState::Completed {
@@ -1439,7 +1593,9 @@ async fn compensate(
                     repo.append_joint_native_step(a.clone(), n.clone()).await?;
                     n
                 };
-                if step(client, repo, a, &n, c, config).await?.state
+                if Box::pin(step(client, repo, a, &n, c, config, None))
+                    .await?
+                    .state
                     != NativeOperationState::Completed
                 {
                     return Err(failure());
@@ -1484,7 +1640,11 @@ async fn compensate(
             repo.append_joint_native_step(a.clone(), n.clone()).await?;
             n
         };
-        if step(client, repo, a, &n, c, config).await?.state != NativeOperationState::Completed {
+        if Box::pin(step(client, repo, a, &n, c, config, None))
+            .await?
+            .state
+            != NativeOperationState::Completed
+        {
             return Err(failure());
         }
         #[cfg(test)]

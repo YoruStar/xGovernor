@@ -68,6 +68,10 @@ while True:
                 assert holders==2
                 checked=True
             db.close()
+        if action and control.get("rewrite_action")==action:
+            with open(control["rewrite_path"],"w") as rewritten: rewritten.write(control["rewrite_content"])
+            control.pop("rewrite_action")
+            with open(state_path+".control","w") as out: json.dump(control,out)
         with open(trace_path,"a") as trace: trace.write(json.dumps(dict(method=method,params=p,journal_checked=checked))+"\n")
         checkpoint_role="proof" if state.get("checkpoints",{}).get(p.get("checkpointId"),{}).get("sourceThinkthreadId")==root_id else "retained"
         result=None; error=None; operation=p.get("operationId")
@@ -91,6 +95,10 @@ while True:
         elif method=="handshake":
             result=dict(managementProtocolVersion=2,contractFingerprint=p["contractFingerprint"],hostVersion="fixture",hostBuildId="fixture",installationId="fixture",runtimeDefinitionSchemaRange=dict(minimum=1,maximum=1),runtimeStateSchemaRange=dict(minimum=1,maximum=1),supportedFeatures=[])
         elif method=="context.bind": result=dict(bound=True)
+        elif method=="profile.show":
+            profile_path=os.path.join(os.path.dirname(state_path),"config","fixture-profile.toml")
+            with open(profile_path) as profile_input: effective=profile_input.read()
+            result=dict(name=p["name"],schemaVersion=4,effectiveToml=control.get("effective_profile",effective),sources=[dict(kind="builtin",present=True)],revision="a"*64)
         elif method=="thinkthread.create":
             state["objects"][root_id]=view(root_id,"Ready")
             result=dict(operation=handle,thinkthreadId=root_id,changed=True)

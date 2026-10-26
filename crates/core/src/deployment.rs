@@ -597,6 +597,88 @@ impl DeploymentGuard {
         }
         tx.commit().map_err(|_| unavailable())
     }
+    /// Verifies existing candidate recovery authority without registering a revision.
+    pub fn check_candidate_recovery_configuration(
+        &self,
+        revision: &str,
+        digest: &str,
+        references: &serde_json::Value,
+    ) -> Result<(), SessionDomainError> {
+        self.validate()?;
+        let connection =
+            rusqlite::Connection::open(&self.database_path).map_err(|_| unavailable())?;
+        let (saved_digest, saved_refs): (String, String) = connection
+            .query_row(
+                "SELECT digest,references_json FROM execution_configurations WHERE revision=?1",
+                [revision],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| unavailable())?;
+        let saved_refs: serde_json::Value =
+            serde_json::from_str(&saved_refs).map_err(|_| unavailable())?;
+        if saved_digest != digest || saved_refs != *references {
+            return Err(unavailable());
+        }
+        let mut stmt = connection.prepare("SELECT o.id,o.request_json,o.admission_json,b.id,b.generation,b.creation_intent,b.root_id,b.owner_kind,b.runtime_kind FROM joint_operations o JOIN joint_bindings b ON b.id=o.binding_id WHERE b.revision=?1 AND o.stage NOT IN ('published','compensated','released','settled') AND (json_extract(o.request_json,'$.candidate') IS NOT NULL OR json_extract(o.request_json,'$.candidate_load') IS NOT NULL)").map_err(|_| unavailable())?;
+        let rows = stmt
+            .query_map([revision], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, u64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })
+            .map_err(|_| unavailable())?;
+        let mut count = 0;
+        for row in rows {
+            let (id, request, admission, binding, generation, creation, root, owner, runtime) =
+                row.map_err(|_| unavailable())?;
+            let r: crate::JointPrepareRequest =
+                serde_json::from_str(&request).map_err(|_| unavailable())?;
+            let a: crate::JointAdmission =
+                serde_json::from_str(&admission).map_err(|_| unavailable())?;
+            if id != creation
+                || r.context.intent_id != id
+                || a.intent_id != id
+                || r.binding != a.binding
+                || r.binding.binding_id != binding
+                || a.generation != generation
+                || r.root_id != root
+                || r.binding.configuration_revision != revision
+                || r.context.configuration_revision != revision
+                || r.binding.owner_kind != owner
+                || r.context.runtime_kind != runtime
+                || references["owner_kind"] != owner
+                || references["runtime_kind"] != runtime
+                || r.candidate.is_some() == r.candidate_load.is_some()
+                || (r.candidate.is_some() && r.context.operation != "checkpoint")
+                || (r.candidate_load.is_some() && r.context.operation != "load")
+            {
+                return Err(unavailable());
+            }
+            let (k_binding, save) = if let Some(k) = &r.candidate_load {
+                (&k.binding.binding_id, &k.save_intent_id)
+            } else {
+                (&binding, &id)
+            };
+            let closed:bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM joint_candidates_v1 WHERE binding_id=?1 AND save_intent_id=?2 AND json_extract(verification_json,'$.owner_intent_id')=?3)",rusqlite::params![k_binding,save,id],|r|r.get(0)).map_err(|_| unavailable())?;
+            if !closed {
+                return Err(unavailable());
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     pub fn activate_default(
         &self,
         owner: &str,

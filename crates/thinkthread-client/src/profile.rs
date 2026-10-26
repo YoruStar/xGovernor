@@ -24,7 +24,7 @@ fn is_false(value: &bool) -> bool {
 fn denied() -> SessionDomainError {
     unsupported_joint("execution_profile")
 }
-fn safe_ref(value: &str) -> bool {
+pub(crate) fn safe_ref(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value
@@ -228,46 +228,9 @@ pub struct CandidateStartupV1 {
     pub hooker_plugins: Vec<String>,
 }
 impl CandidateStartupV1 {
-    fn validate_inputs(&self) -> Result<(), SessionDomainError> {
-        if self.schema_version != 1
-            || self.agent != "xiaoo"
-            || self.lsp_enabled
-            || self.hooker_default != "None"
-            || !self.hooker_enabled.is_empty()
-            || !self.hooker_plugins.is_empty()
-            || !safe_ref(&self.bridge_policy_ref)
-        {
-            return Err(denied());
-        }
-        for (path, digest) in [
-            (&self.native_config, &self.native_config_sha256),
-            (&self.tt_profile_toml, &self.tt_profile_sha256),
-            (&self.agent_executable, &self.agent_sha256),
-        ] {
-            if !path.is_absolute()
-                || digest.len() != 64
-                || host_bytes_digest(&std::fs::read(path).map_err(|_| denied())?) != *digest
-            {
-                return Err(denied());
-            }
-        }
-        let input = std::fs::read_to_string(&self.native_config).map_err(|_| denied())?;
-        let config: toml::Value = toml::from_str(&input).map_err(|_| denied())?;
-        if config
-            .get("lsp")
-            .is_some_and(|lsp| lsp.get("enabled").and_then(toml::Value::as_bool) != Some(false))
-            || config.get("hooker").is_none_or(|h| {
-                h.get("default").and_then(toml::Value::as_str) != Some("None")
-                    || ["enabled", "plugins"].iter().any(|key| {
-                        h.get(*key)
-                            .and_then(toml::Value::as_array)
-                            .is_none_or(|v| !v.is_empty())
-                    })
-            })
-        {
-            return Err(denied());
-        }
-        Ok(())
+    pub(crate) fn validate_inputs(&self) -> Result<(), SessionDomainError> {
+        self.validate_declaration().map_err(|_| denied())?;
+        self.validate_sources().map_err(|_| denied())
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,12 +296,24 @@ impl ExecutionProfile {
         manifest: &DeploymentManifest,
         management: &ManagementConfig,
     ) -> Result<(), SessionDomainError> {
+        self.validate_mode(manifest, management, false)
+    }
+    fn validate_mode(
+        &self,
+        manifest: &DeploymentManifest,
+        management: &ManagementConfig,
+        recovery: bool,
+    ) -> Result<(), SessionDomainError> {
         if self.candidate_startup.is_some() && self.candidate_startup != manifest.candidate_startup
         {
             return Err(denied());
         }
         if let Some(startup) = &self.candidate_startup {
-            startup.validate_inputs()?;
+            if recovery {
+                startup.validate_declaration().map_err(|_| denied())?;
+            } else {
+                startup.validate_inputs()?;
+            }
         }
         self.release.validate()?;
         management.validate().map_err(|_| denied())?;
@@ -474,6 +449,7 @@ pub struct ProfileRevision {
     management: ManagementConfig,
     owner: Arc<dyn JointSessionLifecycle>,
     can_open: bool,
+    recovery_only: bool,
     host_sha256: String,
 }
 impl ProfileRevision {
@@ -484,7 +460,30 @@ impl ProfileRevision {
         create: sdk::ThinkThreadCreateRequest,
         timeout_ms: u64,
     ) -> Result<Self, SessionDomainError> {
-        profile.validate(manifest, &management)?;
+        Self::root_mode(profile, manifest, management, create, timeout_ms, false)
+    }
+    /// Reconstitutes an existing candidate revision for reconciliation only.
+    pub fn recover_root(
+        profile: ExecutionProfile,
+        manifest: &DeploymentManifest,
+        management: ManagementConfig,
+        create: sdk::ThinkThreadCreateRequest,
+        timeout_ms: u64,
+    ) -> Result<Self, SessionDomainError> {
+        Self::root_mode(profile, manifest, management, create, timeout_ms, true)
+    }
+    fn root_mode(
+        profile: ExecutionProfile,
+        manifest: &DeploymentManifest,
+        management: ManagementConfig,
+        create: sdk::ThinkThreadCreateRequest,
+        timeout_ms: u64,
+        recovery_only: bool,
+    ) -> Result<Self, SessionDomainError> {
+        if recovery_only && profile.candidate_startup.is_none() {
+            return Err(denied());
+        }
+        profile.validate_mode(manifest, &management, recovery_only)?;
         if profile.owner_kind != ROOT_OWNER_KIND || profile.runtime_kind != ROOT_RUNTIME_KIND {
             return Err(denied());
         }
@@ -527,6 +526,7 @@ impl ProfileRevision {
             management,
             owner: Arc::new(owner),
             can_open: true,
+            recovery_only,
             host_sha256: manifest.host_sha256.clone(),
         })
     }
@@ -552,6 +552,7 @@ impl ProfileRevision {
             management,
             owner: Arc::new(owner),
             can_open: false,
+            recovery_only: false,
             host_sha256: manifest.host_sha256.clone(),
         })
     }
@@ -562,7 +563,8 @@ impl ProfileRevision {
         new_open: bool,
         operation: &Capability,
     ) -> Result<(), SessionDomainError> {
-        if context.configuration_revision != self.profile.revision
+        if self.recovery_only
+            || context.configuration_revision != self.profile.revision
             || context.owner_ref
                 != context
                     .tenant_id
@@ -667,7 +669,15 @@ impl ProfileRouter {
                 references["experimental_candidate_save"] =
                     serde_json::to_value(permit).map_err(|_| denied())?;
             }
-            guard.register_configuration(&profile.revision, &revision.digest, &references)?;
+            if revision.recovery_only {
+                guard.check_candidate_recovery_configuration(
+                    &profile.revision,
+                    &revision.digest,
+                    &references,
+                )?;
+            } else {
+                guard.register_configuration(&profile.revision, &revision.digest, &references)?;
+            }
             map.insert(profile.revision.clone(), revision);
         }
         let selected = map.get(&default_revision).ok_or_else(denied)?;
@@ -693,13 +703,15 @@ impl ProfileRouter {
             }
             repository = repository.with_joint_candidate_transactions(policy.clone())?;
         }
-        guard.activate_default(
-            &selected.profile.owner_kind,
-            &selected.profile.runtime_kind,
-            &selected.profile.revision,
-            &selected.digest,
-            selected.profile.enabled,
-        )?;
+        if !selected.recovery_only {
+            guard.activate_default(
+                &selected.profile.owner_kind,
+                &selected.profile.runtime_kind,
+                &selected.profile.revision,
+                &selected.digest,
+                selected.profile.enabled,
+            )?;
+        }
         let repository = if joint_transactions {
             repository.with_joint_transactions()
         } else {
@@ -725,6 +737,9 @@ impl ProfileRouter {
         {
             return Err(denied());
         }
+        if let Some(startup) = &selected.profile.candidate_startup {
+            startup.validate_executable().map_err(|_| denied())?;
+        }
         for path in [
             &selected.management.state_root,
             &selected.management.runtime_root,
@@ -746,6 +761,9 @@ impl ProfileRouter {
         load: bool,
     ) -> Result<&'a ExperimentalCandidateSavePermitV1, SessionDomainError> {
         let p = &selected.profile;
+        if selected.recovery_only {
+            return Err(denied());
+        }
         p.candidate_startup
             .as_ref()
             .ok_or_else(denied)?
@@ -802,7 +820,8 @@ impl ProfileRouter {
     ) -> Result<&'a ProfileRevision, SessionDomainError> {
         let binding = session.execution_backing.joint().ok_or_else(denied)?;
         let selected = self.revision(&binding.configuration_revision)?;
-        if binding.owner_kind != selected.profile.owner_kind
+        if selected.recovery_only
+            || binding.owner_kind != selected.profile.owner_kind
             || session.runtime.runtime_kind != selected.profile.runtime_kind
         {
             return Err(denied());
@@ -827,7 +846,7 @@ impl SessionEnvironmentNormalizer for ProfileRouter {
             &selected.profile.revision,
             &selected.digest,
         )?;
-        if !selected.can_open {
+        if selected.recovery_only || !selected.can_open {
             return Err(denied());
         }
         selected.profile.admit(
@@ -955,6 +974,12 @@ impl JointSessionLifecycle for ProfileRouter {
         let permit = self.candidate_permit(selected, &context, &repository, false)?;
         crate::candidate_save::save(
             &selected.management,
+            selected
+                .profile
+                .candidate_startup
+                .as_ref()
+                .ok_or_else(denied)?,
+            &selected.profile.tt_profile_ref,
             context,
             session,
             repository,
@@ -1069,6 +1094,12 @@ impl JointSessionLifecycle for ProfileRouter {
         };
         Box::pin(crate::candidate_load::load(
             &selected.management,
+            selected
+                .profile
+                .candidate_startup
+                .as_ref()
+                .ok_or_else(denied)?,
+            &selected.profile.tt_profile_ref,
             context,
             k,
             record,
@@ -1194,15 +1225,41 @@ impl JointSessionLifecycle for ProfileRouter {
     ) -> Result<(), SessionDomainError> {
         self.check_repository(&repository)?;
         let selected = self.revision(&pending.admission.binding.configuration_revision)?;
+        if selected.recovery_only
+            && pending.request.candidate.is_none()
+            && pending.request.candidate_load.is_none()
+        {
+            return Err(denied());
+        }
+        if pending.request.candidate.is_some() || pending.request.candidate_load.is_some() {
+            let actual = repository
+                .get_joint_operation(pending.admission.clone())
+                .await?
+                .operation;
+            let binding = repository
+                .get_joint_binding(pending.admission.binding.clone())
+                .await?
+                .ok_or_else(denied)?;
+            if serde_json::to_value(&actual.request).map_err(|_| denied())?
+                != serde_json::to_value(&pending.request).map_err(|_| denied())?
+                || binding.creation.context.intent_id != actual.admission.intent_id
+                || serde_json::to_value(&binding.creation).map_err(|_| denied())?
+                    != serde_json::to_value(&actual.request).map_err(|_| denied())?
+                || binding.generation != actual.admission.generation
+                || actual.request.context.configuration_revision != selected.profile.revision
+            {
+                return Err(denied());
+            }
+        }
         if pending.request.candidate_load.is_some() {
-            selected
-                .profile
-                .candidate_startup
-                .as_ref()
-                .ok_or_else(denied)?
-                .validate_inputs()?;
             return Box::pin(crate::candidate_load::reconcile(
                 &selected.management,
+                selected
+                    .profile
+                    .candidate_startup
+                    .as_ref()
+                    .ok_or_else(denied)?,
+                &selected.profile.tt_profile_ref,
                 pending,
                 repository,
                 selected.profile.research_limits.wall_timeout_ms,
@@ -1210,14 +1267,14 @@ impl JointSessionLifecycle for ProfileRouter {
             .await;
         }
         if pending.request.candidate.is_some() {
-            selected
-                .profile
-                .candidate_startup
-                .as_ref()
-                .ok_or_else(denied)?
-                .validate_inputs()?;
             return Box::pin(crate::candidate_save::reconcile(
                 &selected.management,
+                selected
+                    .profile
+                    .candidate_startup
+                    .as_ref()
+                    .ok_or_else(denied)?,
+                &selected.profile.tt_profile_ref,
                 pending,
                 repository,
                 self.clock.now_ms(),

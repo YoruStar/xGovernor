@@ -14,6 +14,7 @@
 //! ```
 
 mod cancel_message;
+mod candidate_startup;
 pub mod durable_operation;
 pub mod message;
 #[cfg(unix)]

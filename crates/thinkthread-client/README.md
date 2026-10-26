@@ -275,3 +275,26 @@ creation and registration update share one transaction. Unbound connections do
 not migrate an older repository; existing reads remain available, while writes
 and cancellation controls require the holder. Partial control schemas are
 rejected rather than silently repaired.
+
+## Candidate startup inputs
+
+Experimental candidate revisions bind the native xiaoO configuration, effective
+ThinkThread Profile and Agent executable to independent deployment inputs. Native
+startup must disable LSP and user hooks, contain no MCP servers, and leave memory
+automation disabled. The effective Profile must use the built-in xiaoO extension
+without arguments or role environment that select another configuration source.
+Save and load verify source digests before each start, after Ready and before
+publication. A changed input aborts that operation and retains its evidence;
+loading does not invalidate the saved candidate merely because deployment inputs
+changed.
+
+`ProfileRevision::recover_root` is restricted to reconciliation of already
+registered candidate operations. Assembly verifies the original configuration
+registration and operation/binding relationship without registering a replacement
+revision. This state refuses ordinary Session operations and all new admissions.
+It permits original UUID queries and directed compensation when configuration
+sources are unreadable, malformed or changed. An operation's recorded rejection
+is irreversible, including after another process restart or restoration of the
+original configuration. Unknown effects retain their ownership and reservations
+until reconciliation proves compensation complete. Ordinary strict assembly can
+then load the same candidate again.

@@ -426,6 +426,9 @@ pub(crate) fn before_claim(
     a: &JointAdmission,
     n: &JointNativeIntent,
 ) -> Result<()> {
+    if !n.compensation {
+        crate::sqlite_candidate::check_startup_decision(tx, a)?;
+    }
     check_owner(tx, a)?;
     let k = current(tx, a)?;
     validate_step(tx, a, n)?;
@@ -747,6 +750,7 @@ pub(crate) fn publish(
     r: &JointPrepareRequest,
     record: &SessionRecord,
 ) -> Result<()> {
+    crate::sqlite_candidate::check_startup_decision(tx, a)?;
     check_owner(tx, a)?;
     let mut k = current(tx, a)?;
     if k.state != "loading" || k.blocker.is_some() {

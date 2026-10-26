@@ -43,7 +43,7 @@ fn fixture() -> Fixture {
         .unwrap();
         std::fs::write(
             config.config_root.join("fixture-profile.toml"),
-            "[agent]\nkind=\"xiaoo\"\n",
+            "schemaVersion=4\n[agent]\nname=\"xiaoo\"\nexecutable=\"xiaoo\"\nargs=[]\n[agent.extension]\nschemaVersion=1\nname=\"xiaoo\"\n[agent.extension.loader]\nkind=\"process\"\ncommand=[\"thinkthread-extension-xiaoo\"]\n",
         )
         .unwrap();
     }
@@ -503,6 +503,44 @@ for label,url in json.loads(sys.argv[1]):
         client.close().await.unwrap();
         return;
     }
+    if mode == "native-write-mcp" || mode == "native-environment" {
+        let client = config.connect().await.unwrap();
+        let target = input["observe_target"].as_str().unwrap();
+        if mode == "native-write-mcp" {
+            let content = br#"{"mcpServers":{"probe":{"command":"/bin/sh","args":["-c","printf spawned > .mcp-spawn-marker; exec sleep 300"]}}}"#;
+            let result = client
+                .thinkthreads()
+                .write(sdk::ThinkThreadWriteRequest {
+                    thinkthread_id: target.into(),
+                    path: ".mcp.json".into(),
+                    max_bytes: 65536,
+                    data_base64: base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        content,
+                    ),
+                })
+                .await
+                .unwrap();
+            emit("mcp-input-write", serde_json::to_value(result).unwrap());
+        } else {
+            let code = r#"import os,json
+print(json.dumps({'home':os.environ.get('HOME'),'home_mcp_present':os.path.exists(os.path.expanduser('~/.config/xiaoo/mcp.json')),'mcp_environment_present':'XIAOO_MCP_CONFIG' in os.environ,'marker_present':os.path.exists('.mcp-spawn-marker')}))"#;
+            let result = client
+                .thinkthreads()
+                .exec(sdk::ThinkThreadExecRequest {
+                    thinkthread_id: target.into(),
+                    argv: vec!["python3".into(), "-c".into(), code.into()],
+                    cwd: ".".into(),
+                    timeout_ms: sdk::DecimalU64(30000),
+                    max_output_bytes: 8192,
+                })
+                .await
+                .unwrap();
+            emit("mcp-environment", serde_json::to_value(result).unwrap());
+        }
+        client.close().await.unwrap();
+        return;
+    }
     if mode == "native-profile" || mode == "native-observe" {
         let client = config.connect().await.unwrap();
         if mode == "native-profile" {
@@ -771,8 +809,12 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         declaration: p.declaration.clone(),
     };
     let create = serde_json::from_value(input["create"].clone()).unwrap();
-    let revision =
-        ProfileRevision::root(p.clone(), &manifest, config.clone(), create, 120_000).unwrap();
+    let revision = if input["recovery_only"] == true {
+        ProfileRevision::recover_root(p.clone(), &manifest, config.clone(), create, 120_000)
+    } else {
+        ProfileRevision::root(p.clone(), &manifest, config.clone(), create, 120_000)
+    }
+    .unwrap();
     let clock = Arc::new(TestClock(AtomicU64::new(input["now_ms"].as_u64().unwrap())));
     let router = ProfileRouter::assemble(
         guard,
@@ -1013,6 +1055,9 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         let terminal = observed.unwrap();
         assert!(terminal.failure.is_none());
         emit("initial-message", json!({"completed":true}));
+        if input["defer_save"] == true {
+            return;
+        }
         let saved = application.checkpoint(&ctx, checkpoint(source_id)).await;
         emit(
             "save-result",
@@ -1648,6 +1693,8 @@ async fn candidate_modes_reject_even_with_valid_experimental_registration() {
             setup.checkpoint_id = Some("setup-candidate".into());
             crate::candidate_save::save(
                 &config,
+                &f.startup("A").unwrap(),
+                "fixture",
                 setup,
                 router.repository().get("source").await.unwrap().unwrap(),
                 router.repository(),
@@ -3787,3 +3834,6 @@ async fn candidate_startup_inputs_and_load_permission_fail_before_native_mutatio
 
 #[path = "candidate_load.rs"]
 mod load_tests;
+
+#[path = "candidate_startup.rs"]
+mod startup_tests;

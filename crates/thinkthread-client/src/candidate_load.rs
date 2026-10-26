@@ -6,6 +6,8 @@ use xgovernor_core::*;
 
 pub(crate) async fn load(
     config: &ManagementConfig,
+    startup: &crate::profile::CandidateStartupV1,
+    profile_name: &str,
     context: JointOperationContext,
     k: JointCandidateStateV1,
     mut record: SessionRecord,
@@ -72,9 +74,24 @@ pub(crate) async fn load(
         {
             return Err(failure());
         }
-        return Box::pin(run(config, pending, repo, timeout_ms)).await;
+        return Box::pin(run(
+            config,
+            startup,
+            profile_name,
+            pending,
+            repo,
+            timeout_ms,
+        ))
+        .await;
     }
     let client = config.connect().await.map_err(|_| failure())?;
+    Box::pin(crate::candidate_startup::verify_profile(
+        &client,
+        startup,
+        profile_name,
+        config,
+    ))
+    .await?;
     let backing = k.backing_id.clone().ok_or_else(failure)?;
     let mut params = value(&sdk::ThinkThreadRestoreCurrentRequest {
         runtime_thinkthread_id: k.lifecycle_parent_id.clone(),
@@ -117,17 +134,39 @@ pub(crate) async fn load(
     };
     let a = repo.prepare_joint_operation(request).await?;
     let pending = repo.get_joint_operation(a).await?.operation;
-    Box::pin(run(config, pending, repo, timeout_ms)).await
+    Box::pin(run(
+        config,
+        startup,
+        profile_name,
+        pending,
+        repo,
+        timeout_ms,
+    ))
+    .await
 }
 pub(crate) async fn reconcile(
     config: &ManagementConfig,
+    startup: &crate::profile::CandidateStartupV1,
+    profile_name: &str,
     pending: JointPendingOperation,
     repo: Arc<dyn SessionRepository>,
     timeout_ms: u64,
 ) -> Result<(), SessionDomainError> {
-    Box::pin(run(config, pending, repo, timeout_ms))
-        .await
-        .map(|_| ())
+    let a = pending.admission.clone();
+    match Box::pin(run(
+        config,
+        startup,
+        profile_name,
+        pending,
+        repo.clone(),
+        timeout_ms,
+    ))
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(_) if repo.get_joint_operation(a).await?.operation.stage == "compensated" => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 fn context(k: &JointCandidateStateV1) -> Result<JointCandidatePrepareV1, SessionDomainError> {
     let mut c = k.provenance.clone();
@@ -226,6 +265,8 @@ async fn preflight(
 }
 async fn run(
     config: &ManagementConfig,
+    startup: &crate::profile::CandidateStartupV1,
+    profile_name: &str,
     pending: JointPendingOperation,
     repo: Arc<dyn SessionRepository>,
     timeout_ms: u64,
@@ -244,6 +285,32 @@ async fn run(
             return Err(failure());
         }
         if current.operation.stage == "compensated" {
+            return Err(failure());
+        }
+        if crate::candidate_startup::aborted(&current.operation)
+            || startup.validate_sources().is_err()
+            || Box::pin(crate::candidate_startup::verify_profile(
+                &client,
+                startup,
+                profile_name,
+                config,
+            ))
+            .await
+            .is_err()
+        {
+            let n = &current.operation.native.last().ok_or_else(failure)?.0;
+            if !crate::candidate_startup::aborted(&current.operation) {
+                Box::pin(crate::candidate_startup::check(
+                    startup, &repo, &a, n, "recovery", false,
+                ))
+                .await?;
+            }
+            Box::pin(crate::candidate_startup::settle(
+                &client, &repo, &a, &c, config,
+            ))
+            .await?;
+            repo.begin_joint_compensation(a.clone()).await?;
+            Box::pin(compensate(&client, &repo, &a, &k, config)).await?;
             return Err(failure());
         }
         if current.operation.native.len() == 1
@@ -341,9 +408,42 @@ async fn run(
                 repo.append_joint_native_step(a.clone(), n.clone()).await?;
                 n
             };
-            let outcome = step(&client, &repo, &a, &n, &c, config).await?;
+            let outcome = Box::pin(step(
+                &client,
+                &repo,
+                &a,
+                &n,
+                &c,
+                config,
+                Some((startup, profile_name)),
+            ))
+            .await?;
             #[cfg(test)]
             boundary("recorded", &n).await;
+            if n.method == "thinkthread.start" && outcome.state == NativeOperationState::Completed {
+                let verified = Box::pin(crate::candidate_startup::verify_profile(
+                    &client,
+                    startup,
+                    profile_name,
+                    config,
+                ))
+                .await
+                .is_ok();
+                if !Box::pin(crate::candidate_startup::check(
+                    startup,
+                    &repo,
+                    &a,
+                    &n,
+                    "after_ready",
+                    verified,
+                ))
+                .await?
+                {
+                    repo.begin_joint_compensation(a.clone()).await?;
+                    Box::pin(compensate(&client, &repo, &a, &k, config)).await?;
+                    return Err(failure());
+                }
+            }
             if seq == 5
                 && outcome.state == NativeOperationState::Completed
                 && outcome
@@ -369,6 +469,37 @@ async fn run(
                 }
                 return Err(failure());
             }
+        }
+        let last = repo
+            .get_joint_operation(a.clone())
+            .await?
+            .operation
+            .native
+            .last()
+            .ok_or_else(failure)?
+            .0
+            .clone();
+        let verified = Box::pin(crate::candidate_startup::verify_profile(
+            &client,
+            startup,
+            profile_name,
+            config,
+        ))
+        .await
+        .is_ok();
+        if !Box::pin(crate::candidate_startup::check(
+            startup,
+            &repo,
+            &a,
+            &last,
+            "publication",
+            verified,
+        ))
+        .await?
+        {
+            repo.begin_joint_compensation(a.clone()).await?;
+            Box::pin(compensate(&client, &repo, &a, &k, config)).await?;
+            return Err(failure());
         }
         let record = pending
             .request
@@ -403,7 +534,10 @@ async fn compensate(
             && !o
                 .as_ref()
                 .is_some_and(|o| o.state == NativeOperationState::Completed)
-            && step(client, repo, a, n, &c, config).await?.state != NativeOperationState::Completed
+            && Box::pin(step(client, repo, a, n, &c, config, None))
+                .await?
+                .state
+                != NativeOperationState::Completed
         {
             return Err(failure());
         }
@@ -456,7 +590,11 @@ async fn compensate(
             repo.append_joint_native_step(a.clone(), n.clone()).await?;
             n
         };
-        if step(client, repo, a, &n, &c, config).await?.state != NativeOperationState::Completed {
+        if Box::pin(step(client, repo, a, &n, &c, config, None))
+            .await?
+            .state
+            != NativeOperationState::Completed
+        {
             return Err(failure());
         }
         #[cfg(test)]
@@ -491,7 +629,9 @@ async fn stop(
             && n.method == "thinkthread.stop"
             && n.journal.as_ref().is_some_and(|j| j.target == *object)
     }) {
-        return if step(client, repo, a, n, c, config).await?.state
+        return if Box::pin(step(client, repo, a, n, c, config, None))
+            .await?
+            .state
             == NativeOperationState::Completed
         {
             Ok(())
@@ -527,7 +667,11 @@ async fn stop(
         true,
     )?;
     repo.append_joint_native_step(a.clone(), n.clone()).await?;
-    if step(client, repo, a, &n, c, config).await?.state != NativeOperationState::Completed {
+    if Box::pin(step(client, repo, a, &n, c, config, None))
+        .await?
+        .state
+        != NativeOperationState::Completed
+    {
         return Err(failure());
     }
     #[cfg(test)]
