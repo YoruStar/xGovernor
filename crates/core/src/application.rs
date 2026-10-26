@@ -29,7 +29,7 @@ use session_protocol::{
     SessionFileWriteRequest, SessionFileWriteResult,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 use xgovernor_manager::InstanceManager;
 
@@ -465,6 +465,7 @@ pub struct SessionApplication {
     turn_gate: Arc<TurnGate>,
     snapshot_transactions: Arc<tokio::sync::Mutex<()>>,
     snapshot_publication: Arc<tokio::sync::Mutex<()>>,
+    open_publications: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     /// tenant_id → count of sessions currently open for that tenant.
     tenant_sessions: Arc<Mutex<HashMap<String, usize>>>,
 }
@@ -554,6 +555,7 @@ impl SessionApplication {
             turn_gate: Arc::new(TurnGate::default()),
             snapshot_transactions: Default::default(),
             snapshot_publication: Default::default(),
+            open_publications: Default::default(),
             tenant_sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -720,12 +722,10 @@ impl SessionApplication {
             .clone()
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         Self::require_non_empty_runtime_id(&runtime_id)?;
-        let existing = {
-            // A saved open is not attachable until its result is consumed or
-            // its abandoned resources have been closed.
-            let _publication = self.snapshot_publication.lock().await;
-            self.records.get(&runtime_id).await?
-        };
+        // A saved open is attachable only after its result is consumed or its
+        // abandoned resources have been cleaned. Other runtime IDs remain free.
+        let publication = self.lock_open_publication(&runtime_id).await;
+        let existing = self.records.get(&runtime_id).await?;
         if let Some(mut record) = existing {
             // Re-attach branch: an existing `runtime_id` belonging to another
             // tenant must 404, not silently attach the caller to it
@@ -745,6 +745,7 @@ impl SessionApplication {
                     });
                 }
             }
+            Self::require_completed_open(&record)?;
             self.ensure_runtime_attached(ctx, &record).await?;
             // `ensure_runtime_attached` already persisted a `running` ->
             // `idle` restoration fallback (§1.3); mirror it onto this local
@@ -958,6 +959,7 @@ impl SessionApplication {
         let ctx = ctx.clone();
         let registration = registration.clone();
         tokio::spawn(async move {
+            let _publication = publication;
             let mut reservation = reservation;
             if delivery.is_closed() {
                 return;
@@ -971,10 +973,11 @@ impl SessionApplication {
                     normalized,
                     runtime_wire_capabilities,
                     start_request,
+                    &mut reservation,
                 )
                 .await;
             match result {
-                Ok((record, _publication)) => {
+                Ok(record) => {
                     let (acknowledge, accepted) = tokio::sync::oneshot::channel();
                     let response = project_session(&record);
                     if delivery.send(Ok((response, acknowledge))).is_ok() && accepted.await.is_ok()
@@ -985,15 +988,28 @@ impl SessionApplication {
                         // only after cleanup succeeds, retaining it for recovery on error.
                         reservation.commit();
                         let runtime_id = record.runtime_id.clone();
+                        let _publication = application.snapshot_publication.lock().await;
                         match application
-                            .finalize_closed_session(&ctx, record, &runtime_id, None)
+                            .finalize_closed_session(&ctx, record.clone(), &runtime_id, None)
                             .await
                         {
                             Ok(_) => {}
-                            Err(_) => tracing::error!(
-                                runtime_id,
-                                "disconnected open cleanup failed; session requires recovery",
-                            ),
+                            Err(_) => {
+                                let mut record = record;
+                                record.status = SessionStatus::Opening;
+                                record.last_error =
+                                    Some("disconnected open cleanup failed; close required".into());
+                                if application.records.save(record).await.is_err() {
+                                    tracing::error!(
+                                        runtime_id,
+                                        "failed to update abandoned session open record"
+                                    );
+                                }
+                                tracing::error!(
+                                    runtime_id,
+                                    "disconnected open cleanup failed; session requires recovery"
+                                );
+                            }
                         }
                     }
                 }
@@ -1024,64 +1040,17 @@ impl SessionApplication {
             session_protocol::SessionRuntimeCapability,
         >,
         start_request: RuntimeStartRequest,
-    ) -> Result<(SessionRecord, tokio::sync::OwnedMutexGuard<()>), SessionDomainError> {
+        reservation: &mut OpenReservation,
+    ) -> Result<SessionRecord, SessionDomainError> {
         let runtime = registration.runtime.clone();
         let now = self.clock.now_ms();
         let (provider_id, manager) = provider_for_request(&registration, &request)?;
-        let backend = match manager
-            .start_instance(
-                runtime_id.clone(),
-                provider_protocol::BackendId(provider_id.clone()),
-                ctx.owner_ref(),
-                provider_options(&normalized.workspace, &normalized.isolation, &provider_id),
-            )
-            .await
-            .map_err(map_provider_error)
-        {
-            Ok(backend) => backend,
-            Err(error) => {
-                return Err(error);
-            }
-        };
-        if let Err(error) = runtime
-            .start(
-                start_request,
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                },
-            )
-            .await
-            .map_err(map_runtime_error)
-        {
-            let _ = manager.stop_instance(&runtime_id).await;
-            return Err(error);
-        }
-
-        // Reuse the pre-existing runtime-state quarantine slot
-        let (runtime_state, runtime_llm) =
-            match export_runtime_snapshot(runtime.as_ref(), &runtime_id).await {
-                Ok(state) => state,
-                Err(SessionDomainError::UnsupportedCapability { .. }) => (
-                    OpaqueRuntimeState {
-                        runtime_kind: runtime.runtime_kind().into(),
-                        schema_version: 1,
-                        state: serde_json::Value::Null,
-                    },
-                    None,
-                ),
-                Err(error) => {
-                    let _ = runtime.stop(&runtime_id).await;
-                    let _ = manager.stop_instance(&runtime_id).await;
-                    return Err(error);
-                }
-            };
-
-        let record = SessionRecord {
+        let mut record = SessionRecord {
             execution_backing: Default::default(),
             runtime_id,
             conversation_id: request.conversation_id,
             sender_id: request.sender_id,
-            status: SessionStatus::Idle,
+            status: SessionStatus::Opening,
             created_at_ms: now,
             updated_at_ms: now,
             workspace: normalized.workspace,
@@ -1093,21 +1062,76 @@ impl SessionApplication {
                     .filter_map(domain_runtime_capability)
                     .collect(),
             },
-            runtime: runtime_state,
-            llm: runtime_llm.or(normalized.llm),
+            runtime: OpaqueRuntimeState {
+                runtime_kind: runtime.runtime_kind().into(),
+                schema_version: 1,
+                state: serde_json::Value::Null,
+            },
+            llm: normalized.llm,
             lease: normalized.lease,
             lineage: None,
-            last_error: None,
+            last_error: Some("session open incomplete; cleanup required".into()),
             tenant_id: ctx.tenant_id().map(str::to_string),
             created_by: ctx.principal.clone(),
         };
-        let publication = self.snapshot_publication.clone().lock_owned().await;
-        if let Err(error) = self.records.save(record.clone()).await {
-            let _ = runtime.stop(&record.runtime_id).await;
-            let _ = manager.stop_instance(&record.runtime_id).await;
+        // Persist ownership before allocating resources. Even an export or final
+        // save failure then has an active record from which close can retry.
+        self.records.save(record.clone()).await?;
+        reservation.commit();
+        let provisioned = async {
+            let backend = manager
+                .start_instance(
+                    record.runtime_id.clone(),
+                    provider_protocol::BackendId(provider_id.clone()),
+                    ctx.owner_ref(),
+                    provider_options(&record.workspace, &record.isolation, &provider_id),
+                )
+                .await
+                .map_err(map_provider_error)?;
+            runtime
+                .start(
+                    start_request,
+                    RuntimeExecutionContext {
+                        operation_backend: backend,
+                    },
+                )
+                .await
+                .map_err(map_runtime_error)?;
+            match export_runtime_snapshot(runtime.as_ref(), &record.runtime_id).await {
+                Ok((state, llm)) => {
+                    record.runtime = state;
+                    record.llm = llm.or(record.llm.take());
+                }
+                Err(SessionDomainError::UnsupportedCapability { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            record.status = SessionStatus::Idle;
+            record.last_error = None;
+            let _publication = self.snapshot_publication.lock().await;
+            self.records.save(record.clone()).await
+        }
+        .await;
+        if let Err(error) = provisioned {
+            // Retain an active cleanup record and its quota until both resource
+            // cleanup and the terminal save are confirmed. Do not report an
+            // incomplete export as a usable session snapshot.
+            record.status = SessionStatus::Opening;
+            record.last_error = Some("session open failed; cleanup required".into());
+            let _publication = self.snapshot_publication.lock().await;
+            if let Err(cleanup_error) = self
+                .finalize_closed_session(ctx, record.clone(), &record.runtime_id, None)
+                .await
+            {
+                // The initial Opening row is already durable if this save fails.
+                if self.records.save(record).await.is_err() {
+                    tracing::error!("failed to update incomplete session open record");
+                }
+                tracing::error!("session open cleanup failed; active record retained");
+                return Err(cleanup_error);
+            }
             return Err(error);
         }
-        Ok((record, publication))
+        Ok(record)
     }
 
     /// Thin audit-logging wrapper (`docs/tenancy_design.md` §6) around
@@ -1529,6 +1553,7 @@ impl SessionApplication {
         runtime_id: &str,
         lease: SessionLeaseClaim,
     ) -> Result<SessionControlResponse, SessionDomainError> {
+        let _open = self.lock_open_publication(runtime_id).await;
         let joint_route = self
             .records
             .get(runtime_id)
@@ -1539,7 +1564,7 @@ impl SessionApplication {
         } else {
             Some(self.snapshot_publication.lock().await)
         };
-        let record = self.require_session(ctx, runtime_id).await?;
+        let record = self.lookup_session(ctx, runtime_id).await?;
         self.check_lease_holder(runtime_id, &lease).await?;
         self.finalize_closed_session(ctx, record, runtime_id, None)
             .await
@@ -1568,7 +1593,8 @@ impl SessionApplication {
         ctx: &SecurityContext,
         runtime_id: &str,
     ) -> Result<SessionControlResponse, SessionDomainError> {
-        let record = self.require_session(ctx, runtime_id).await?;
+        let _open = self.lock_open_publication(runtime_id).await;
+        let record = self.lookup_session(ctx, runtime_id).await?;
         // TOCTOU guard: the reclaim sweep's candidate list is a snapshot, and
         // this record may have already reached a terminal status by the time
         // `check_alive` and this call run (e.g. the owning client noticed the
@@ -1683,7 +1709,8 @@ impl SessionApplication {
         ctx: &SecurityContext,
         runtime_id: &str,
     ) -> Result<bool, SessionDomainError> {
-        let record = self.require_session(ctx, runtime_id).await?;
+        let _open = self.lock_open_publication(runtime_id).await;
+        let record = self.lookup_session(ctx, runtime_id).await?;
         if let Some(binding) = record.execution_backing.joint() {
             return self
                 .joint_owner(&record.runtime.runtime_kind, binding)?
@@ -2289,6 +2316,7 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionCheckpointRequest,
     ) -> Result<SessionCheckpointResult, SessionDomainError> {
+        let _open = self.lock_open_publication(&request.runtime_id).await;
         let joint_route = self
             .records
             .get(&request.runtime_id)
@@ -2299,7 +2327,8 @@ impl SessionApplication {
         } else {
             Some(self.snapshot_transactions.lock().await)
         };
-        let mut record = self.require_session(ctx, &request.runtime_id).await?;
+        let mut record = self.lookup_session(ctx, &request.runtime_id).await?;
+        Self::require_completed_open(&record)?;
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
         let _guard = self.claim_operation(&request.runtime_id)?;
@@ -2830,10 +2859,10 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionForkRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
+        let _open = self.lock_open_publication(&request.parent_runtime_id).await;
         let _transaction = self.snapshot_transactions.lock().await;
-        let mut parent = self
-            .require_session(ctx, &request.parent_runtime_id)
-            .await?;
+        let mut parent = self.lookup_session(ctx, &request.parent_runtime_id).await?;
+        Self::require_completed_open(&parent)?;
         Self::reject_joint_resource(&parent, "fork")?;
         self.check_lease_holder(&request.parent_runtime_id, &request.lease)
             .await?;
@@ -3118,7 +3147,47 @@ impl SessionApplication {
         Ok(())
     }
 
+    async fn lock_open_publication(&self, runtime_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut publications = self
+                .open_publications
+                .lock()
+                .expect("open publication lock poisoned");
+            publications.retain(|_, lock| lock.strong_count() > 0);
+            publications
+                .entry(runtime_id.into())
+                .or_default()
+                .upgrade()
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    publications.insert(runtime_id.into(), Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        lock.lock_owned().await
+    }
+
+    fn require_completed_open(record: &SessionRecord) -> Result<(), SessionDomainError> {
+        if record.status == SessionStatus::Opening && record.execution_backing.joint().is_none() {
+            return Err(SessionDomainError::Unavailable {
+                message: "session open incomplete; close must finish cleanup before reuse".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn require_session(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        let _open = self.lock_open_publication(runtime_id).await;
+        let record = self.lookup_session(ctx, runtime_id).await?;
+        Self::require_completed_open(&record)?;
+        Ok(record)
+    }
+
+    async fn lookup_session(
         &self,
         ctx: &SecurityContext,
         runtime_id: &str,

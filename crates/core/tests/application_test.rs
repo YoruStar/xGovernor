@@ -3052,6 +3052,8 @@ struct OpenDisconnectGate {
     used: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Semaphore,
     proceed: tokio::sync::Semaphore,
+    failures: std::sync::Mutex<BTreeSet<&'static str>>,
+    failures_hit: std::sync::Mutex<BTreeSet<&'static str>>,
 }
 impl OpenDisconnectGate {
     fn new(stage: &'static str) -> Arc<Self> {
@@ -3060,7 +3062,16 @@ impl OpenDisconnectGate {
             used: false.into(),
             entered: tokio::sync::Semaphore::new(0),
             proceed: tokio::sync::Semaphore::new(0),
+            failures: Default::default(),
+            failures_hit: Default::default(),
         })
+    }
+    fn failing(&self, stage: &'static str) -> bool {
+        let failing = self.failures.lock().unwrap().contains(stage);
+        if failing {
+            self.failures_hit.lock().unwrap().insert(stage);
+        }
+        failing
     }
     async fn hit(&self, stage: &str) {
         if self.stage == stage && !self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -3071,6 +3082,7 @@ impl OpenDisconnectGate {
 }
 struct DisconnectRuntime {
     inner: CompletingRuntime,
+    live: std::sync::Mutex<BTreeSet<String>>,
     gate: Arc<OpenDisconnectGate>,
 }
 #[async_trait]
@@ -3079,10 +3091,18 @@ impl AgentRuntime for DisconnectRuntime {
         "test"
     }
     fn capabilities(&self) -> BTreeSet<agent_runtime_protocol::RuntimeCapability> {
-        BTreeSet::new()
+        [agent_runtime_protocol::RuntimeCapability::StateExport]
+            .into_iter()
+            .collect()
     }
     async fn probe_llm(&self, _: &RuntimeStartRequest) -> Result<(), RuntimeError> {
         self.gate.hit("probe").await;
+        if self.gate.failing("probe") {
+            return Err(RuntimeError::InvalidRequest {
+                code: "invalid_request".into(),
+                message: "model authentication failed".into(),
+            });
+        }
         Ok(())
     }
     async fn start(
@@ -3090,22 +3110,37 @@ impl AgentRuntime for DisconnectRuntime {
         request: RuntimeStartRequest,
         context: RuntimeExecutionContext,
     ) -> Result<(), RuntimeError> {
+        let id = request.runtime_id.clone();
         self.inner.start(request, context).await?;
+        self.live.lock().unwrap().insert(id);
         *self.inner.stopped.lock().await = false;
         self.gate.hit("runtime_start").await;
         Ok(())
     }
     async fn stop(&self, id: &str) -> Result<(), RuntimeError> {
+        if self.gate.failing("runtime_stop") {
+            return Err(RuntimeError::WorkerUnavailable {
+                retryable: true,
+                message: "runtime stop failed".into(),
+            });
+        }
+        self.live.lock().unwrap().remove(id);
         self.inner.stop(id).await
     }
     async fn attach(&self, id: &str, context: RuntimeExecutionContext) -> Result<(), RuntimeError> {
         self.inner.attach(id, context).await
     }
-    async fn check_alive(&self, _: &str) -> Result<bool, RuntimeError> {
-        Ok(self.inner.started.lock().await.is_some() && !*self.inner.stopped.lock().await)
+    async fn check_alive(&self, id: &str) -> Result<bool, RuntimeError> {
+        Ok(self.live.lock().unwrap().contains(id))
     }
     async fn export_state(&self, _: &str) -> Result<OpaqueRuntimeState, RuntimeError> {
         self.gate.hit("export").await;
+        if self.gate.failing("export") {
+            return Err(RuntimeError::WorkerUnavailable {
+                retryable: true,
+                message: "export failed".into(),
+            });
+        }
         Ok(OpaqueRuntimeState {
             runtime_kind: "test".into(),
             schema_version: 1,
@@ -3114,6 +3149,12 @@ impl AgentRuntime for DisconnectRuntime {
     }
     async fn describe_llm(&self, _: &str) -> Result<Option<ResolvedLlmDescriptor>, RuntimeError> {
         self.gate.hit("describe").await;
+        if self.gate.failing("describe") {
+            return Err(RuntimeError::WorkerUnavailable {
+                retryable: true,
+                message: "describe failed".into(),
+            });
+        }
         Ok(None)
     }
     async fn submit_turn(
@@ -3133,19 +3174,58 @@ impl AgentRuntime for DisconnectRuntime {
     }
 }
 struct DisconnectRepository {
-    inner: MapRepository,
+    inner: Arc<dyn SessionRepository>,
     gate: Arc<OpenDisconnectGate>,
 }
 #[async_trait]
 impl SessionRepository for DisconnectRepository {
+    async fn save_checkpoint(&self, record: CheckpointRecord) -> Result<(), SessionDomainError> {
+        self.inner.save_checkpoint(record).await
+    }
+    async fn save_operation_intent(
+        &self,
+        id: &str,
+        body: serde_json::Value,
+    ) -> Result<(), SessionDomainError> {
+        self.inner.save_operation_intent(id, body).await
+    }
+    async fn delete_operation_intent(&self, id: &str) -> Result<(), SessionDomainError> {
+        self.inner.delete_operation_intent(id).await
+    }
+
     async fn get(&self, id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
         self.inner.get(id).await
     }
     async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
-        self.gate.hit("save_before").await;
+        let idle = record.status == SessionStatus::Idle;
+        if idle {
+            self.gate.hit("save_before").await;
+            if self.gate.failing("save_before") {
+                return Err(SessionDomainError::Unavailable {
+                    message: "save before commit failed".into(),
+                });
+            }
+        }
+        if record.status == SessionStatus::Closed && self.gate.failing("save_closed") {
+            return Err(SessionDomainError::Unavailable {
+                message: "close save failed".into(),
+            });
+        }
         self.inner.save(record).await?;
-        self.gate.hit("save_after").await;
+        if idle {
+            self.gate.hit("save_after").await;
+            if self.gate.failing("save_after") {
+                return Err(SessionDomainError::Unavailable {
+                    message: "save after commit failed".into(),
+                });
+            }
+        }
         Ok(())
+    }
+    async fn active_session_counts_by_tenant(
+        &self,
+    ) -> Result<HashMap<String, usize>, SessionDomainError> {
+        self.inner.active_session_counts_by_tenant().await
     }
     async fn list_active(
         &self,
@@ -3165,7 +3245,11 @@ impl provider_protocol::ProviderLifecycle for DisconnectProvider {
         &self,
         request: provider_protocol::ProviderCreateRequest,
     ) -> Result<provider_protocol::ProviderInstance, provider_protocol::ProviderControlError> {
-        let instance = self.local.create(request).await?;
+        let mut instance = self.local.create(request).await?;
+        instance
+            .capabilities
+            .lifecycle
+            .insert(provider_protocol::ProviderCapability::Snapshot);
         self.gate.hit("provider_create").await;
         Ok(instance)
     }
@@ -3185,13 +3269,36 @@ impl provider_protocol::ProviderLifecycle for DisconnectProvider {
         &self,
         request: provider_protocol::ProviderCheckpointRequest,
     ) -> Result<provider_protocol::ProviderSnapshot, provider_protocol::ProviderControlError> {
-        self.local.checkpoint(request).await
+        Ok(provider_protocol::ProviderSnapshot {
+            provider: provider_protocol::ProviderKind("local".into()),
+            snapshot_id: provider_protocol::ProviderSnapshotId("independent-snapshot".into()),
+            source_instance_id: Some(request.instance_id),
+            serialized_handle: None,
+            created_at_ms: 1,
+            metadata: serde_json::Value::Null,
+        })
     }
     async fn delete(
         &self,
         request: provider_protocol::ProviderDeleteRequest,
     ) -> Result<provider_protocol::ProviderDeleteOutcome, provider_protocol::ProviderControlError>
     {
+        if self.gate.failing("provider_delete") {
+            return Err(provider_protocol::ProviderControlError::Transport {
+                message: "provider delete failed".into(),
+            });
+        }
+        if let Some(snapshot_id) = request.snapshot_id {
+            return Ok(provider_protocol::ProviderDeleteOutcome {
+                backend_id: request.backend_id,
+                provider: provider_protocol::ProviderKind("local".into()),
+                instance_id: None,
+                deleted: true,
+                retained_snapshots: vec![],
+                deleted_snapshots: vec![snapshot_id],
+                correlation: request.correlation,
+            });
+        }
         self.local.delete(request).await
     }
     async fn inspect(
@@ -3245,10 +3352,11 @@ async fn disconnected_open_cleans_every_resource_and_publication_window() {
         });
         let runtime = Arc::new(DisconnectRuntime {
             inner: CompletingRuntime::default(),
+            live: Default::default(),
             gate: gate.clone(),
         });
         let records = Arc::new(DisconnectRepository {
-            inner: MapRepository::default(),
+            inner: Arc::new(MapRepository::default()),
             gate: gate.clone(),
         });
         let provider = Arc::new(DisconnectProvider {
@@ -3341,10 +3449,11 @@ async fn duplicate_open_waits_for_abandoned_publication_cleanup() {
     let gate = OpenDisconnectGate::new("save_after");
     let runtime = Arc::new(DisconnectRuntime {
         inner: CompletingRuntime::default(),
+        live: Default::default(),
         gate: gate.clone(),
     });
     let records = Arc::new(DisconnectRepository {
-        inner: MapRepository::default(),
+        inner: Arc::new(MapRepository::default()),
         gate: gate.clone(),
     });
     let provider = Arc::new(DisconnectProvider {
@@ -3428,4 +3537,323 @@ async fn duplicate_open_waits_for_abandoned_publication_cleanup() {
     assert!(provider.list_instances().await.unwrap().is_empty());
     assert_eq!(manager.global_active_count(), 0);
     assert!(!runtime.check_alive("unacknowledged").await.unwrap());
+}
+
+struct OpenCleanupFixture {
+    app: SessionApplication,
+    runtime: Arc<DisconnectRuntime>,
+    records: Arc<DisconnectRepository>,
+    provider: Arc<DisconnectProvider>,
+    manager: Arc<InstanceManager>,
+    gate: Arc<OpenDisconnectGate>,
+}
+impl OpenCleanupFixture {
+    fn new(stage: &'static str) -> Self {
+        let gate = OpenDisconnectGate::new(stage);
+        let runtime = Arc::new(DisconnectRuntime {
+            inner: CompletingRuntime::default(),
+            live: Default::default(),
+            gate: gate.clone(),
+        });
+        let records = Arc::new(DisconnectRepository {
+            inner: Arc::new(SqliteSessionRepository::open_in_memory().unwrap()),
+            gate: gate.clone(),
+        });
+        let provider = Arc::new(DisconnectProvider {
+            local: backend::local::LocalProvider::new(),
+            gate: gate.clone(),
+        });
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider.clone(),
+            Arc::new(backend::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
+            provider_protocol::ProviderKind("local".into()),
+            xgovernor_manager::InstanceManagerConfig::new(20, 1024),
+        ));
+        let app = SessionApplication::new(
+            runtime.clone(),
+            [("local".into(), manager.clone())].into_iter().collect(),
+            records.clone(),
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            Arc::new(SnapshotTestEnvironment),
+            Arc::new(FixedTurnId),
+        );
+        Self {
+            app,
+            runtime,
+            records,
+            provider,
+            manager,
+            gate,
+        }
+    }
+    fn request(id: &str) -> SessionOpenRequest {
+        serde_json::from_value(serde_json::json!({"runtime_id":id,"conversation_id":"test","sender_id":"test","workspace":{"kind":"git","url":"https://example.invalid/test.git"}})).unwrap()
+    }
+    async fn wait_status(&self, id: &str, status: SessionStatus) -> SessionRecord {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(record) = self.records.get(id).await.unwrap() {
+                    if record.status == status {
+                        return record;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+fn cleanup_evidence(name: &str, value: serde_json::Value) {
+    if let Ok(dir) = std::env::var("XGOVERNOR_TEST_EVIDENCE_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("{name}.json")),
+            serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unread_open_does_not_block_other_sessions() {
+    use std::time::Duration;
+    let f = OpenCleanupFixture::new("save_after");
+    let ctx = SecurityContext::tenant("publication", "test");
+    let mut opening = Box::pin(f.app.open(&ctx, OpenCleanupFixture::request("unread")));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = f.gate.entered.acquire() => {}
+            result = &mut opening => panic!("open finished before pause: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    f.gate.proceed.add_permits(1);
+    // The A future is kept alive without polling its queued response. Reaching
+    // this same-ID barrier proves that acknowledgement has not completed.
+    let mut same_id = Box::pin(f.app.open(&ctx, OpenCleanupFixture::request("unread")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut same_id)
+            .await
+            .is_err()
+    );
+    let mut same_checkpoint = Box::pin(f.app.checkpoint(
+        &ctx,
+        serde_json::from_value(serde_json::json!({"runtime_id":"unread"})).unwrap(),
+    ));
+    let checkpoint_wait =
+        tokio::time::timeout(Duration::from_millis(100), &mut same_checkpoint).await;
+    let other = tokio::time::timeout(Duration::from_secs(5), async {
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("independent"))
+            .await
+            .unwrap();
+        let checkpoint = f
+            .app
+            .checkpoint(
+                &ctx,
+                serde_json::from_value(serde_json::json!({"runtime_id":"independent"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(f
+            .records
+            .inner
+            .get_checkpoint(&checkpoint.checkpoint_id)
+            .await
+            .unwrap()
+            .is_some());
+        f.app
+            .close(&ctx, "independent", Default::default())
+            .await
+            .unwrap();
+    })
+    .await;
+    // Drop dependent futures before cleaning up A, even on the negative control.
+    drop(same_id);
+    drop(same_checkpoint);
+    drop(opening);
+    f.wait_status("unread", SessionStatus::Closed).await;
+    cleanup_evidence(
+        "independent-publication",
+        serde_json::json!({"other_open_checkpoint_close_completed":other.is_ok(),"same_runtime_blocked":true,"unread_closed":true}),
+    );
+    other.expect("unread open blocked an unrelated open, checkpoint or close");
+    assert!(
+        checkpoint_wait.is_err(),
+        "same-ID checkpoint did not wait: {checkpoint_wait:?}"
+    );
+    assert_eq!(f.manager.global_active_count(), 0);
+    assert!(f.runtime.live.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn abandoned_open_retains_quota_until_cleanup_is_confirmed() {
+    use provider_protocol::ProviderLifecycle;
+    use std::time::Duration;
+    let ctx = SecurityContext::tenant("cleanup", "test").with_quota(TenantQuota {
+        max_sessions: Some(1),
+        ..Default::default()
+    });
+    for stage in [
+        "export",
+        "describe",
+        "save_before",
+        "save_after",
+        "unread_delivery",
+    ] {
+        for cleanup in ["none", "runtime_stop", "provider_delete", "save_closed"] {
+            let pause = if stage == "unread_delivery" {
+                "save_after"
+            } else {
+                stage
+            };
+            let f = OpenCleanupFixture::new(pause);
+            if stage != "unread_delivery" {
+                f.gate.failures.lock().unwrap().insert(stage);
+            }
+            if cleanup != "none" {
+                f.gate.failures.lock().unwrap().insert(cleanup);
+            }
+            let mut opening = Box::pin(f.app.open(&ctx, OpenCleanupFixture::request("abandoned")));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    _ = f.gate.entered.acquire() => {}
+                    result = &mut opening => panic!("{stage}/{cleanup}: completed before pause: {result:?}"),
+                }
+            }).await.unwrap();
+            if stage == "unread_delivery" {
+                f.gate.proceed.add_permits(1);
+                // Queue delivery while the caller remains suspended.
+                let mut visible = Box::pin(f.app.check_visible(&ctx, "abandoned"));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut visible)
+                        .await
+                        .is_err()
+                );
+            }
+            drop(opening);
+            f.gate.proceed.add_permits(1);
+            let retained = cleanup != "none";
+            // check_alive crosses the per-runtime barrier, so cleanup has
+            // finished (successfully or with an error) before we inspect it.
+            let alive =
+                tokio::time::timeout(Duration::from_secs(5), f.app.check_alive(&ctx, "abandoned"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let record = f.records.get("abandoned").await.unwrap().unwrap();
+            assert_eq!(
+                record.status,
+                if retained {
+                    SessionStatus::Opening
+                } else {
+                    SessionStatus::Closed
+                },
+                "{stage}/{cleanup}"
+            );
+            let expected_instances =
+                usize::from(matches!(cleanup, "runtime_stop" | "provider_delete"));
+            assert_eq!(
+                f.manager.global_active_count(),
+                expected_instances,
+                "{stage}/{cleanup}"
+            );
+            assert_eq!(
+                f.provider.list_instances().await.unwrap().len(),
+                expected_instances
+            );
+            assert_eq!(alive, cleanup == "runtime_stop");
+            assert_eq!(
+                f.runtime.check_alive("abandoned").await.unwrap(),
+                cleanup == "runtime_stop"
+            );
+            if retained {
+                assert!(f.gate.failures_hit.lock().unwrap().contains(cleanup));
+                assert!(matches!(
+                    f.app
+                        .open(&ctx, OpenCleanupFixture::request("abandoned"))
+                        .await,
+                    Err(SessionDomainError::Unavailable { .. })
+                ));
+                // Reconstruct the admission counter from the actual SQLite row.
+                f.app.restore_tenant_session_counts().await.unwrap();
+                assert!(
+                    matches!(
+                        f.app
+                            .open(&ctx, OpenCleanupFixture::request("replacement"))
+                            .await,
+                        Err(SessionDomainError::QuotaExceeded { .. })
+                    ),
+                    "{stage}/{cleanup}: released quota before cleanup"
+                );
+                assert_eq!(
+                    f.records
+                        .active_session_counts_by_tenant()
+                        .await
+                        .unwrap()
+                        .get("cleanup"),
+                    Some(&1)
+                );
+                f.gate.failures.lock().unwrap().clear();
+                f.app
+                    .close(&ctx, "abandoned", Default::default())
+                    .await
+                    .unwrap();
+            }
+            f.gate.failures.lock().unwrap().clear();
+            f.app
+                .open(&ctx, OpenCleanupFixture::request("replacement"))
+                .await
+                .unwrap();
+            assert!(matches!(
+                f.app
+                    .open(&ctx, OpenCleanupFixture::request("over-limit"))
+                    .await,
+                Err(SessionDomainError::QuotaExceeded { .. })
+            ));
+            f.app
+                .close(&ctx, "replacement", Default::default())
+                .await
+                .unwrap();
+            assert_eq!(f.manager.global_active_count(), 0);
+            assert!(f.provider.list_instances().await.unwrap().is_empty());
+            assert!(f.runtime.live.lock().unwrap().is_empty());
+            cleanup_evidence(
+                &format!("cleanup-{stage}-{cleanup}"),
+                serde_json::json!({"window":stage,"cleanup_failure":cleanup,"retained_until_cleanup":retained,"record_before_retry":format!("{:?}",record.status),"active_instances_before_retry":expected_instances,"runtime_alive_before_retry":alive,"quota_restored_from_sqlite":retained,"replacement_admitted_after_cleanup":true,"normal_open_counts":true,"final_instances":0}),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_preflight_failure_releases_tenant_quota() {
+    let f = OpenCleanupFixture::new("never");
+    f.gate.failures.lock().unwrap().insert("probe");
+    let ctx = SecurityContext::tenant("preflight", "test").with_quota(TenantQuota {
+        max_sessions: Some(1),
+        ..Default::default()
+    });
+    assert!(matches!(
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("rejected"))
+            .await,
+        Err(SessionDomainError::InvalidRequest { .. })
+    ));
+    assert!(f.records.get("rejected").await.unwrap().is_none());
+    assert_eq!(f.manager.global_active_count(), 0);
+    f.gate.failures.lock().unwrap().clear();
+    f.app
+        .open(&ctx, OpenCleanupFixture::request("accepted"))
+        .await
+        .unwrap();
+    f.app
+        .close(&ctx, "accepted", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(f.manager.global_active_count(), 0);
 }

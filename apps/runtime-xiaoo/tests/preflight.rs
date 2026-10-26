@@ -676,7 +676,7 @@ async fn preflight_retry_classification_timing_and_usage() {
         assert!(hint > 300_000_000_000);
     }
     config("51", "900000");
-    failure(
+    let invalid_config = failure(
         &f,
         api,
         "invalid-config",
@@ -686,6 +686,7 @@ async fn preflight_retry_classification_timing_and_usage() {
         0,
     )
     .await;
+    assert!(invalid_config["elapsed_ms"].as_u64().unwrap() <= 500);
     config("10", "900000");
     for api in ["openai-responses", "openai-completions"] {
         let fraction = std::time::SystemTime::now()

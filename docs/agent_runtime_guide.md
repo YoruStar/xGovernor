@@ -75,4 +75,4 @@ runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。r
 
 新 session 的模型预检使用相同的部署配置和等待规则，每次 open 独立计算重试次数与累计等待，不消耗后续 turn 的预算。10 秒超时只限制每次预检请求，限流等待不占用这 10 秒。预检限流用尽或下一次等待超出累计预算，以及单次请求超时，均返回 `Unavailable`（HTTP 503）；认证失败、模型不存在和额度耗尽仍返回 `InvalidRequest`（HTTP 400），不重试。503 的 message 可包含可读的建议等待毫秒数，但既有 open 错误结构没有机器可读的等待字段，客户端不得依赖解析 message。预检不产生 turn 事件，也不计入 turn usage。
 
-预检 future 被丢弃时，等待和在途请求随之停止，tenant 配额预留被释放。资源启动阶段由应用层完成在途操作；调用方未接收 open 结果时，应用层通过既有 close 路径清理资源。已发布记录按原有规则保留为 Closed；清理失败时保留记录与占额供恢复处理。SessionApplication 不另设 open 总期限，HTTP 入口既有的 900 秒传输时限仍生效。重复 open、checkpoint load、fork 和重启恢复不新增模型预检。
+预检 future 被丢弃时，等待和在途请求随之停止，tenant 配额预留被释放。资源启动前先持久化 Opening 记录，启动阶段由应用层完成在途操作；调用方未接收 open 结果时，应用层通过既有 close 路径清理资源。发布确认只阻塞对应 runtime ID，不持有全局发布锁。只有资源清理和 Closed 记录写入都成功才释放配额；清理失败保留活动记录与占额，重启时从记录恢复计数，可重试 close 或交由回收流程处理。未完成的 Opening 记录不能重新附着为可用 Session。SessionApplication 不另设 open 总期限，HTTP 入口既有的 900 秒传输时限仍生效。重复 open、checkpoint load、fork 和重启恢复不新增模型预检。
