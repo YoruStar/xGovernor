@@ -39,6 +39,18 @@ fn recovery(f: &Fixture, p: ExecutionProfile) -> Result<Arc<ProfileRouter>, Sess
 
 #[tokio::test]
 async fn candidate_native_and_profile_constraints_refuse_before_connect() {
+    let f = fixture();
+    let config = f.configurations["A"].clone();
+    let create: sdk::ThinkThreadCreateRequest = serde_json::from_value(json!({
+        "agent":{"kind":"profile","name":"fixture"},
+        "fs":config.fs_root,"agentArgs":["--config","/other/config.toml"]
+    }))
+    .unwrap();
+    let before = trace(&f);
+    assert!(
+        ProfileRevision::root(load_profile(&f), &f.manifest("A"), config, create, 3000).is_err()
+    );
+    assert_eq!(before, trace(&f));
     let native_cases = [
         "[lsp]\nenabled=true\n[hooker]\ndefault=\"None\"\n",
         "[lsp]\nenabled=false\n",
@@ -223,33 +235,35 @@ async fn startup_input_changes_compensate_without_invalidating_candidate() {
         }
     }
     for action in ["fork", "start"] {
-        let f = fixture();
-        let router = f.router(profile(&f), true).unwrap();
-        f.open(&router, "A", "source").await.unwrap();
-        control(
-            &f,
-            json!({"rewrite_action":action,"rewrite_path":inputs(&f).0,"rewrite_content":"changed = true"}),
-        );
-        assert!(app(&f, &router, true)
-            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
-            .await
-            .is_err());
-        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
-                .get::<_, u32>(0))
+        for profile_file in [false, true] {
+            let f = fixture();
+            let router = f.router(profile(&f), true).unwrap();
+            f.open(&router, "A", "source").await.unwrap();
+            control(
+                &f,
+                json!({"rewrite_action":action,"rewrite_path":if profile_file {inputs(&f).1} else {inputs(&f).0},"rewrite_content":"changed = true"}),
+            );
+            assert!(app(&f, &router, true)
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await
+                .is_err());
+            let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+                    .get::<_, u32>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM joint_candidate_allocations_v1 WHERE state!='released'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
                 .unwrap(),
-            0
-        );
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM joint_candidate_allocations_v1 WHERE state!='released'",
-                [],
-                |r| r.get::<_, u32>(0)
-            )
-            .unwrap(),
-            0
-        );
+                0
+            );
+        }
     }
 }
 
