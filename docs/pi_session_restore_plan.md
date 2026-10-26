@@ -12,7 +12,9 @@ provider 生命周期由 `SessionApplication` 和 `InstanceManager` 管理；Pi 
 
 Pi 通过 `RuntimeStateSnapshot` 保存版本化 opaque state，其中包含重新拉起 worker/Pi 所需的 runtime 私有信息，例如 session 目录、可执行文件配置和会话文件位置。core 不解析这些字段，只校验和路由 `runtime_kind`。
 
-每次 open 成功后，Application 调用 `export_state` 并保存到 `SessionRecord.runtime`。Pi session JSONL 存在 per-runtime 目录中；恢复前必须校验最新文件完整且最后一条 `message` 记录是非 pending 的 assistant 终态。回合结束后 pi 追加的簿记记录（`compaction` / `model_change` / `thinking_level_change` 等）不参与该判定，向后扫描跳过；仅物理末行出现半行 JSON 视为截断。
+Application 在发布 open 结果前调用 `export_state` 并保存到 `SessionRecord.runtime`。普通 open 返回成功时，后台的确认保存与 open intent 退役可能仍未完成；成功响应不代表已取得重启可恢复的持久化确认。若服务在这个窗口崩溃，重启后该 Session 按未完成 open 拒绝附着，不进入下述 Pi 惰性恢复路径，并保留资源归属与 tenant 占额。调用方须完成 close 清理，再使用新的 runtime ID 重新 open。
+
+Pi session JSONL 存在 per-runtime 目录中；完成后台发布确认的 Session 在恢复前仍必须校验最新文件完整且最后一条 `message` 记录是非 pending 的 assistant 终态。回合结束后 pi 追加的簿记记录（`compaction` / `model_change` / `thinking_level_change` 等）不参与该判定，向后扫描跳过；仅物理末行出现半行 JSON 视为截断。
 
 ## 惰性恢复
 

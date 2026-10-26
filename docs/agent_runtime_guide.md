@@ -77,6 +77,8 @@ runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。r
 
 预检 future 被丢弃时，等待和在途请求随之停止，tenant 配额预留被释放。资源启动前先持久化 Opening 记录，启动阶段由应用层完成在途操作；调用方未接收 open 结果时，应用层通过既有 close 路径清理资源。发布确认只阻塞对应 runtime ID，不持有全局发布锁。只有资源清理和 Closed 记录写入都成功才释放配额；清理失败保留活动记录与占额，重启时从记录恢复计数，可重试 close 或交由回收流程处理。未完成的 Opening 记录以及保留 open operation intent 的记录均不能重新附着为可用 Session。该 intent 在资源分配前持久化，直到结果确认与快照保存均成功，或 close 确认清理完成后才移除；最终记录已写入 Idle 但保存返回错误时仍由 intent 保持不可附着。open、load 的目标 ID 与 fork 的父/目标 ID 共用屏障；多个 ID 按字典序去重取锁，再进入全局快照事务/发布锁。load 与 fork 拒绝已有记录的目标 ID（含关闭记录），不覆盖其归属。SessionApplication 不另设 open 总期限，HTTP 入口既有的 900 秒传输时限仍生效。重复 open、checkpoint load、fork 和重启恢复不新增模型预检。
 
+普通 open 返回成功时，后台的确认保存与 open intent 退役可能尚未完成；成功响应不代表已取得重启可恢复的持久化确认。若服务在这个窗口崩溃，重启后该 Session 按未完成 open 拒绝附着，并保留资源归属与 tenant 占额。调用方须完成 close 清理，再使用新的 runtime ID 重新 open，不能依赖原成功响应继续附着该未完成的 Session。
+
 Session 的 tenant 占额按同一判定恢复和释放：记录非终态，或仍有该 ID 的 open intent，均占一个额度；两者同时存在只计一次。运行中的预留按 runtime ID 维护，Closed/Failed 但 intent 退休失败的记录在重启后仍占额。close 确认这两个条件均不再成立后仅移除该 ID 的额度，重复 close 不释放其他 Session 的额度。写入已提交但返回错误时，按回读的持久状态判断。
 
 准入写入或核实失败时，应用保留该 ID 的待回收准入信息和已取得的清理句柄。调用方可使用同一 runtime ID 重试 open、load、fork 或 close/reclaim；应用先核实已有记录、intent 与已发起的资源操作，完成必要清理后才重新准入。没有记录的 close/reclaim 仍可返回 NotFound，但会先核实并回收该 ID 的旧预留。恢复计数前也会重试未完成的准入清理；核实或清理仍失败时保留预留，不将未知结果视为已回收。
