@@ -145,7 +145,7 @@ pub async fn run_worker_from_env() -> Result<(), String> {
                                 usage: Default::default(),
                             },
                             Ok(RuntimeOutput::Suspended(_)) => failed("xiaoo_suspended", "xiaoO suspended without a pending interaction"),
-                            Err(_) if cancel.is_cancelled() => RuntimeEvent::Completed {
+                            Err(_) if retry.was_wait_cancelled() => RuntimeEvent::Completed {
                                 outcome: session_protocol::SessionTurnOutcome::Cancelled,
                                 usage: Default::default(),
                             },

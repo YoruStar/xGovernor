@@ -41,6 +41,7 @@ impl RetryConfig {
 struct Progress {
     waited_ms: u64,
     exhausted: Option<u64>,
+    wait_cancelled: bool,
 }
 
 pub(crate) struct TurnRetry {
@@ -65,11 +66,28 @@ impl TurnRetry {
     }
 
     pub(crate) fn clear_failure(&self) {
-        self.progress.lock().expect("retry progress lock").exhausted = None;
+        let mut progress = self.progress.lock().expect("retry progress lock");
+        progress.exhausted = None;
+        progress.wait_cancelled = false;
     }
 
     pub(crate) fn failure(&self) -> Option<u64> {
         self.progress.lock().expect("retry progress lock").exhausted
+    }
+
+    pub(crate) fn was_wait_cancelled(&self) -> bool {
+        self.progress
+            .lock()
+            .expect("retry progress lock")
+            .wait_cancelled
+    }
+
+    fn cancel_wait(&self) -> LlmError {
+        self.progress
+            .lock()
+            .expect("retry progress lock")
+            .wait_cancelled = true;
+        LlmError::Cancelled
     }
 
     pub(crate) async fn wait(
@@ -98,11 +116,11 @@ impl TurnRetry {
         };
         tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => return Err(LlmError::Cancelled),
+            _ = self.cancel.cancelled() => return Err(self.cancel_wait()),
             _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
         }
         if self.cancel.is_cancelled() {
-            return Err(LlmError::Cancelled);
+            return Err(self.cancel_wait());
         }
         let mut progress = self.progress.lock().expect("retry progress lock");
         progress.waited_ms += wait_ms;

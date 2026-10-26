@@ -373,6 +373,50 @@ async fn case(api: &str, label: &str, replies: Vec<Reply>) -> (Endpoint, Vec<Run
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[tokio::test]
+async fn cancelling_retry_wait_reports_cancelled_and_allows_next_turn() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for non_stream in [false, true] {
+        if non_stream {
+            std::env::set_var("XIAOO_NON_STREAMING", "1");
+        } else {
+            std::env::remove_var("XIAOO_NON_STREAMING");
+        }
+        for api in ["openai-responses", "openai-completions"] {
+            let endpoint = Endpoint::new(vec![
+                Reply::limited(429, Some("30")),
+                Reply::success(api, false, non_stream, 2, 1),
+            ])
+            .await;
+            let session = Session::new(api, &endpoint.base).await;
+            let events = session
+                .collect(&endpoint, &format!("{api}-wait-cancel-{non_stream}"), true)
+                .await;
+            assert_eq!(
+                serde_json::to_value(&events).unwrap(),
+                json!([{
+                    "kind":"completed","outcome":"cancelled",
+                    "usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}
+                }])
+            );
+            count(&endpoint, 1);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            count(&endpoint, 1);
+            let events = session
+                .collect(
+                    &endpoint,
+                    &format!("{api}-after-wait-cancel-{non_stream}"),
+                    false,
+                )
+                .await;
+            complete(&events, 2, 1);
+            count(&endpoint, 2);
+            session.close().await;
+        }
+    }
+    std::env::remove_var("XIAOO_NON_STREAMING");
+}
+
+#[tokio::test]
 async fn partial_stream_then_sdk_rate_limit_does_not_replay_output() {
     let _guard = TEST_LOCK.lock().unwrap();
     let api = "openai-completions";
