@@ -732,3 +732,155 @@ fn recovery_with_manifest(
         f.clock.clone(),
     )
 }
+
+#[tokio::test]
+async fn root_creation_seals_startup_evidence_and_refuses_later_requalification() {
+    // The currently resolved Profile can become safe after an unsafe creation.
+    // That change cannot grant candidate eligibility to the already sealed Root.
+    let f = fixture();
+    let router = f.router(load_profile(&f), true).unwrap();
+    control(
+        &f,
+        json!({"effective_profile":"schemaVersion=4\n[agent]\nname=\"other\"\n"}),
+    );
+    f.open(&router, "A", "source").await.unwrap();
+    control(&f, json!({}));
+    let before = trace(&f);
+    let rows = owned_snapshot::database(&f.root.path().join("db"));
+    assert!(app(&f, &router, true)
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .is_err());
+    assert_eq!(trace(&f), before);
+    assert_eq!(rows, owned_snapshot::database(&f.root.path().join("db")));
+
+    for field in [
+        "missing",
+        "verified",
+        "declaration_digest",
+        "binding",
+        "generation",
+        "create_operation_id",
+        "create_digest",
+        "profile",
+    ] {
+        let (f, router, application, cp) = ready().await;
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT outcome_json FROM joint_native_steps WHERE step='create'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut outcome: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(outcome["payload"]["rootStartup"]["verified"], true);
+        if field == "missing" {
+            outcome["payload"]
+                .as_object_mut()
+                .unwrap()
+                .remove("rootStartup");
+        } else {
+            outcome["payload"]["rootStartup"][field] = json!("other");
+        }
+        db.execute(
+            "UPDATE joint_native_steps SET outcome_json=?1 WHERE step='create'",
+            [outcome.to_string()],
+        )
+        .unwrap();
+        let before = trace(&f);
+        let rows = owned_snapshot::database(&f.root.path().join("db"));
+        assert!(
+            application
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await
+                .is_err(),
+            "{field}"
+        );
+        assert!(
+            application
+                .load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&cp, "refused")
+                )
+                .await
+                .is_err(),
+            "{field}"
+        );
+        assert_eq!(trace(&f), before, "{field}");
+        assert_eq!(
+            rows,
+            owned_snapshot::database(&f.root.path().join("db")),
+            "{field}"
+        );
+        drop(router);
+    }
+}
+
+#[tokio::test]
+async fn root_creation_recovery_retains_only_the_original_profile_witness() {
+    for recorded in [true, false] {
+        let f = fixture();
+        let router = f.router(load_profile(&f), true).unwrap();
+        control(&f, json!({"drop_method":"thinkthread.create"}));
+        assert!(f.open(&router, "A", "source").await.is_err());
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT outcome_json FROM joint_native_steps WHERE step='create'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut outcome: Value = serde_json::from_str(&raw).unwrap();
+        let original = outcome["payload"]["rootStartup"].clone();
+        assert_eq!(original["verified"], true);
+        if !recorded {
+            outcome["payload"]
+                .as_object_mut()
+                .unwrap()
+                .remove("rootStartup");
+            db.execute(
+                "UPDATE joint_native_steps SET outcome_json=?1 WHERE step='create'",
+                [outcome.to_string()],
+            )
+            .unwrap();
+        }
+        control(
+            &f,
+            json!({"effective_profile":"schemaVersion=4\n[agent]\nname=\"other\"\n"}),
+        );
+        let repo = router.repository();
+        for pending in repo.pending_joint_operations().await.unwrap() {
+            router.reconcile(pending, repo.clone()).await.unwrap();
+        }
+        let raw: String = db
+            .query_row(
+                "SELECT outcome_json FROM joint_native_steps WHERE step='create'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let saved: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            saved["payload"]["rootStartup"],
+            if recorded { original } else { Value::Null }
+        );
+        assert_eq!(
+            mutations(&f)
+                .iter()
+                .filter(|v| v["method"] == "thinkthread.create")
+                .count(),
+            1
+        );
+        control(&f, json!({}));
+        let before = trace(&f);
+        let result = app(&f, &router, true)
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await;
+        assert_eq!(result.is_ok(), recorded);
+        if !recorded {
+            assert_eq!(trace(&f), before);
+        }
+    }
+}

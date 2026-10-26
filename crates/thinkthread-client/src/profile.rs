@@ -512,7 +512,7 @@ impl ProfileRevision {
         let mut frozen = profile.clone();
         frozen.enabled = false;
         let digest = host_digest(&serde_json::json!({"profile":frozen,"create":template}));
-        let owner = RootSessionOwner::new(
+        let mut owner = RootSessionOwner::new(
             management.clone(),
             create,
             profile.revision.clone(),
@@ -520,6 +520,7 @@ impl ProfileRevision {
             0,
             timeout_ms,
         )?;
+        owner.candidate_startup = profile.candidate_startup.clone();
         Ok(Self {
             profile,
             digest,

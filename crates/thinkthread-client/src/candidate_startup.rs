@@ -137,7 +137,7 @@ pub(crate) async fn verify_profile(
     startup: &CandidateStartupV1,
     name: &str,
     config: &ManagementConfig,
-) -> Result<(), SessionDomainError> {
+) -> Result<Value, SessionDomainError> {
     let view = client
         .profiles()
         .show(sdk::ProfileTargetRequest { name: name.into() })
@@ -167,6 +167,79 @@ pub(crate) async fn verify_profile(
     if view.name != name
         || view.schema_version != 4
         || projection(&effective) != projection(&declared)
+    {
+        return Err(failure());
+    }
+    Ok(json!({"name":view.name,"revision":view.revision,
+        "effective_projection_digest":host_digest(&projection(&effective)),
+        "declared_projection_digest":host_digest(&projection(&declared))}))
+}
+
+/// Requires a create-time witness; a later Profile lookup cannot qualify an old Root.
+pub(crate) async fn verify_root(
+    repo: &Arc<dyn SessionRepository>,
+    startup: &CandidateStartupV1,
+    name: &str,
+    binding: &JointBinding,
+) -> Result<(), SessionDomainError> {
+    let root = repo
+        .get_joint_binding(binding.clone())
+        .await?
+        .ok_or_else(failure)?;
+    if root.stage != "active"
+        || root.creation.context.operation != "open"
+        || root.creation.binding != *binding
+        || root.creation.parent_binding.is_some()
+        || root.creation.native.len() != 1
+    {
+        return Err(failure());
+    }
+    let native = &root.creation.native[0];
+    if native.method != "thinkthread.create"
+        || native.step != "create"
+        || native.params["agent"] != json!({"kind":"profile","name":name})
+    {
+        return Err(failure());
+    }
+    // This is an exact read of an already registered creation, not a new admission.
+    let a = repo.prepare_joint_operation(root.creation.clone()).await?;
+    let creation = repo.get_joint_operation(a.clone()).await?;
+    if creation.operation.stage != "published"
+        || a.binding != *binding
+        || a.generation != root.generation
+    {
+        return Err(failure());
+    }
+    let outcome = creation
+        .operation
+        .native
+        .iter()
+        .find(|(n, _)| n == native)
+        .and_then(|(_, o)| o.as_ref())
+        .ok_or_else(failure)?;
+    let evidence = &outcome.payload["rootStartup"];
+    let object = root
+        .objects
+        .iter()
+        .find(|o| o.kind == "root")
+        .ok_or_else(failure)?;
+    if outcome.state != NativeOperationState::Completed
+        || !outcome.resources.contains(object)
+        || evidence["schema_version"] != 1
+        || evidence["phase"] != "before_create"
+        || evidence["verified"] != true
+        || evidence["declaration_digest"]
+            != host_digest(&serde_json::to_value(startup).map_err(|_| failure())?)
+        || evidence["binding"] != serde_json::to_value(binding).map_err(|_| failure())?
+        || evidence["generation"] != root.generation
+        || evidence["create_operation_id"] != native.operation_id
+        || evidence["create_digest"] != native.digest
+        || evidence["profile"]["name"] != name
+        || evidence["profile"]["effective_projection_digest"]
+            != evidence["profile"]["declared_projection_digest"]
+        || evidence["profile"]["effective_projection_digest"]
+            .as_str()
+            .is_none_or(|s| s.len() != 64)
     {
         return Err(failure());
     }

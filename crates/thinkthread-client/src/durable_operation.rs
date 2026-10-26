@@ -1,5 +1,5 @@
 //! Durable sending and exact-identity recovery for a bounded Management operation set.
-use crate::sdk;
+use crate::{sdk, ManagementConfig};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use xgovernor_core::{
@@ -22,10 +22,24 @@ pub enum DurableOperationError {
 pub struct DurableManagementOperation<'a> {
     client: &'a sdk::ThinkThreadClient,
     repository: Arc<dyn SessionRepository>,
+    candidate_startup: Option<(&'a crate::profile::CandidateStartupV1, &'a ManagementConfig)>,
 }
 impl<'a> DurableManagementOperation<'a> {
     pub fn new(client: &'a sdk::ThinkThreadClient, repository: Arc<dyn SessionRepository>) -> Self {
-        Self { client, repository }
+        Self {
+            client,
+            repository,
+            candidate_startup: None,
+        }
+    }
+
+    pub(crate) fn with_candidate_startup(
+        mut self,
+        startup: Option<&'a crate::profile::CandidateStartupV1>,
+        config: &'a ManagementConfig,
+    ) -> Self {
+        self.candidate_startup = startup.map(|s| (s, config));
+        self
     }
 
     async fn original(
@@ -233,12 +247,55 @@ impl<'a> DurableManagementOperation<'a> {
                 _ => self.query(admission, step).await,
             };
         }
+        let startup_evidence = if native.method == "thinkthread.create" {
+            if let Some((startup, config)) = self.candidate_startup {
+                let name = native.params["agent"]["name"]
+                    .as_str()
+                    .ok_or(DurableOperationError::Identity("missing Profile selector"))?;
+                let profile = Box::pin(crate::candidate_startup::verify_profile(
+                    self.client,
+                    startup,
+                    name,
+                    config,
+                ))
+                .await;
+                Some(
+                    json!({"schema_version":1,"phase":"before_create","verified":startup.validate_inputs().is_ok() && profile.is_ok(),
+                    "declaration_digest":xgovernor_core::host_digest(&serde_json::to_value(startup).map_err(|_|DurableOperationError::Identity("startup declaration encoding"))?),
+                    "binding":admission.binding,"generation":admission.generation,
+                    "create_operation_id":native.operation_id,"create_digest":native.digest,
+                    "profile":profile.unwrap_or(Value::Null)}),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let claimed = self
             .repository
             .claim_joint_native_send(admission.clone(), step.into())
             .await?;
         if claimed.as_ref() != Some(&native) {
             return self.query(admission, step).await;
+        }
+        // Only the caller with initial send admission may bind a Profile witness.
+        // Recovery queries retain this original evidence and never sign a new view.
+        if let Some(evidence) = startup_evidence {
+            let (_, _, claimed) = Box::pin(self.original(&admission, step)).await?;
+            let mut claimed = claimed.ok_or(DurableOperationError::Identity(
+                "missing initial send claim",
+            ))?;
+            claimed.payload["rootStartup"] = evidence;
+            self.repository
+                .record_joint_native_result(
+                    admission.clone(),
+                    native.step.clone(),
+                    native.operation_id.clone(),
+                    native.digest.clone(),
+                    claimed,
+                )
+                .await?;
         }
         let reply = match native.method.as_str() {
             "thinkthread.create" => self
@@ -464,12 +521,19 @@ impl<'a> DurableManagementOperation<'a> {
         } else {
             vec![]
         };
+        let mut payload = json!({"result":result});
+        if native.method == "thinkthread.create" {
+            let (_, _, previous) = Box::pin(self.original(&admission, &native.step)).await?;
+            if let Some(evidence) = previous.as_ref().and_then(|o| o.payload.get("rootStartup")) {
+                payload["rootStartup"] = evidence.clone();
+            }
+        }
         let outcome = JointNativeOutcome {
             query_attempts: 0,
             observations: vec![],
             state,
             resources,
-            payload: json!({"result":result}),
+            payload,
         };
         self.repository
             .record_joint_native_result(

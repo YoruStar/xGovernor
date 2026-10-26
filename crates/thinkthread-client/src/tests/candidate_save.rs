@@ -1651,8 +1651,9 @@ async fn candidate_modes_reject_even_with_valid_experimental_registration() {
             let router = f.router(p, true).unwrap();
             let config = f.configurations["A"].clone();
             let create=serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"models":[],"allowSharedFs":false})).unwrap();
-            let owner =
+            let mut owner =
                 RootSessionOwner::new(config.clone(), create, "A".into(), 0, 0, 3000).unwrap();
+            owner.candidate_startup = f.startup("A");
             let normalized = NormalizedSessionEnvironment {
                 workspace: WorkspaceFacts {
                     workspace_id: "context/A".into(),

@@ -20,6 +20,7 @@ pub(crate) struct RootSessionOwner {
     create: sdk::ThinkThreadCreateRequest,
     pub(crate) revision: String,
     pub(crate) timeout_ms: u64,
+    pub(crate) candidate_startup: Option<crate::profile::CandidateStartupV1>,
 }
 impl RootSessionOwner {
     /// The legacy limit arguments are ignored; repository assembly owns resource budgets.
@@ -46,6 +47,7 @@ impl RootSessionOwner {
             create,
             revision,
             timeout_ms,
+            candidate_startup: None,
         })
     }
 
@@ -273,7 +275,8 @@ impl RootSessionOwner {
         let record = self.validate_pending(&pending)?;
         let native_work = async {
             let client = self.connect().await?;
-            let bridge = DurableManagementOperation::new(&client, repository.clone());
+            let bridge = DurableManagementOperation::new(&client, repository.clone())
+                .with_candidate_startup(self.candidate_startup.as_ref(), &self.config);
             let created = bridge
                 .execute(pending.admission.clone(), "create")
                 .await

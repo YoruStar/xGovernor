@@ -288,6 +288,15 @@ publication. A changed input aborts that operation and retains its evidence;
 loading does not invalidate the saved candidate merely because deployment inputs
 changed.
 
+Candidate eligibility also requires a witness captured before the owning Root's
+initial create send. The witness binds the validated effective Profile to the
+startup declaration, creation UUID and binding generation. Forked backing and
+live children use that original Root's sealed Profile inheritance chain. A later
+safe `profile.show` cannot qualify an older Root with no witness or a failed
+creation-time check. Such Roots remain usable for ordinary operations, while
+candidate save and load are refused before connecting to Management. Recovery
+queries preserve the original witness and never replace it with a current view.
+
 `ProfileRevision::recover_root` is restricted to reconciliation of already
 registered candidate operations. Assembly verifies the original configuration
 registration and operation/binding relationship without registering a replacement

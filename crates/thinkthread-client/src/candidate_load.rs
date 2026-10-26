@@ -15,6 +15,13 @@ pub(crate) async fn load(
     repo: Arc<dyn SessionRepository>,
     timeout_ms: u64,
 ) -> Result<SessionRecord, SessionDomainError> {
+    Box::pin(crate::candidate_startup::verify_root(
+        &repo,
+        startup,
+        profile_name,
+        &k.root_binding,
+    ))
+    .await?;
     let id = context.target_runtime_id.as_deref().ok_or_else(failure)?;
     let binding = JointBinding {
         owner_kind: k.binding.owner_kind.clone(),
@@ -289,6 +296,14 @@ async fn run(
         }
         if crate::candidate_startup::aborted(&current.operation)
             || startup.validate_sources().is_err()
+            || Box::pin(crate::candidate_startup::verify_root(
+                &repo,
+                startup,
+                profile_name,
+                &k.root_binding,
+            ))
+            .await
+            .is_err()
             || Box::pin(crate::candidate_startup::verify_profile(
                 &client,
                 startup,

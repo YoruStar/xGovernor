@@ -150,6 +150,13 @@ pub(crate) async fn save(
     {
         return Err(failure());
     }
+    Box::pin(crate::candidate_startup::verify_root(
+        &repository,
+        startup,
+        profile_name,
+        &root_binding,
+    ))
+    .await?;
     let client = config.connect().await.map_err(|_| failure())?;
     Box::pin(crate::candidate_startup::verify_profile(
         &client,
@@ -315,6 +322,14 @@ async fn run(
         }
         if crate::candidate_startup::aborted(&original.operation)
             || startup.validate_sources().is_err()
+            || Box::pin(crate::candidate_startup::verify_root(
+                &repository,
+                startup,
+                profile_name,
+                &c.root_binding,
+            ))
+            .await
+            .is_err()
             || Box::pin(crate::candidate_startup::verify_profile(
                 &client,
                 startup,
