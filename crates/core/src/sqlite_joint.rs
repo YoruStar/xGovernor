@@ -794,6 +794,15 @@ impl SqliteSessionRepository {
             let observed_resources=outcome.resources.clone();
             if let Some(old)=old {
                 let old:JointNativeOutcome=decode(&old)?;
+                if native.method=="thinkthread.create" && request.context.operation=="open" {
+                    if let Some(evidence)=old.payload.get("rootStartup") {
+                        if outcome.payload.get("rootStartup").is_some_and(|current|current!=evidence) {
+                            return Err(conflict("Root startup evidence is immutable"));
+                        }
+                        outcome.payload.as_object_mut().ok_or_else(||conflict("Root startup result must be an object"))?
+                            .insert("rootStartup".into(),evidence.clone());
+                    }
+                }
                 let incoming=std::mem::replace(&mut outcome.resources,old.resources.clone());
                 for resource in incoming {
                     if !outcome.resources.contains(&resource) {outcome.resources.push(resource);}

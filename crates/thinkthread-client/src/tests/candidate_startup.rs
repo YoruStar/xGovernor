@@ -835,6 +835,61 @@ async fn root_creation_recovery_retains_only_the_original_profile_witness() {
         let mut outcome: Value = serde_json::from_str(&raw).unwrap();
         let original = outcome["payload"]["rootStartup"].clone();
         assert_eq!(original["verified"], true);
+        if recorded {
+            let repo = router.repository();
+            let pending = repo
+                .pending_joint_operations()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| p.request.context.operation == "open")
+                .unwrap();
+            let (native, old) = pending
+                .native
+                .iter()
+                .find(|(n, _)| n.step == "create")
+                .unwrap();
+            let mut stale = old.clone().unwrap();
+            stale.payload.as_object_mut().unwrap().remove("rootStartup");
+            repo.record_joint_native_result(
+                pending.admission.clone(),
+                native.step.clone(),
+                native.operation_id.clone(),
+                native.digest.clone(),
+                stale,
+            )
+            .await
+            .unwrap();
+            let after = repo
+                .get_joint_operation(pending.admission.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                after
+                    .operation
+                    .native
+                    .iter()
+                    .find(|(n, _)| n.step == "create")
+                    .unwrap()
+                    .1
+                    .as_ref()
+                    .unwrap()
+                    .payload["rootStartup"],
+                original
+            );
+            let mut changed = old.clone().unwrap();
+            changed.payload["rootStartup"]["verified"] = json!(false);
+            assert!(repo
+                .record_joint_native_result(
+                    pending.admission.clone(),
+                    native.step.clone(),
+                    native.operation_id.clone(),
+                    native.digest.clone(),
+                    changed
+                )
+                .await
+                .is_err());
+        }
         if !recorded {
             outcome["payload"]
                 .as_object_mut()
@@ -883,4 +938,72 @@ async fn root_creation_recovery_retains_only_the_original_profile_witness() {
             assert_eq!(trace(&f), before);
         }
     }
+}
+
+#[tokio::test]
+async fn candidate_recovery_without_root_witness_compensates_original_work() {
+    let (f, router, application, cp) = ready().await;
+    control(&f, json!({"drop_method":"thinkthread.start"}));
+    assert!(application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&cp, "old-root-load")
+        )
+        .await
+        .is_err());
+    let repo = router.repository();
+    let pending = repo
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.request.candidate_load.is_some())
+        .unwrap();
+    let original_start = pending
+        .native
+        .iter()
+        .find(|(n, _)| n.method == "thinkthread.start")
+        .unwrap()
+        .0
+        .operation_id
+        .clone();
+    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+    db.execute("UPDATE joint_native_steps SET outcome_json=json_remove(outcome_json,'$.payload.rootStartup') WHERE step='create'",[]).unwrap();
+    control(&f, json!({}));
+    let before = mutations(&f).len();
+    router
+        .reconcile(pending.clone(), repo.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_joint_operation(pending.admission)
+            .await
+            .unwrap()
+            .operation
+            .stage,
+        "compensated"
+    );
+    assert!(repo.get("old-root-load").await.unwrap().is_none());
+    assert_eq!(
+        db.query_row("SELECT state FROM joint_candidates_v1", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "available"
+    );
+    let calls = mutations(&f);
+    assert!(calls.iter().skip(before).all(|v| !matches!(
+        v["method"].as_str(),
+        Some("thinkthread.start" | "thinkthread.fork" | "checkpoint.create")
+    )));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|v| v["params"]["operationId"] == original_start)
+            .count(),
+        1
+    );
+    assert!(trace(&f).lines().any(|line| {
+        let v: Value = serde_json::from_str(line).unwrap();
+        v["method"] == "operation.get" && v["params"]["operationId"] == original_start
+    }));
 }
