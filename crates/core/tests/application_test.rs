@@ -3059,6 +3059,13 @@ impl OpenDisconnectGate {
             failures_hit: Default::default(),
         })
     }
+    fn admission_write_failed(&self) -> bool {
+        self.failures_hit
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.starts_with("opening_save_") || s.starts_with("intent_"))
+    }
     fn failing(&self, stage: &'static str) -> bool {
         let failing = self.failures.lock().unwrap().contains(stage);
         if failing {
@@ -3175,7 +3182,21 @@ impl SessionRepository for DisconnectRepository {
     async fn operation_intents(
         &self,
     ) -> Result<Vec<(String, serde_json::Value)>, SessionDomainError> {
-        self.inner.operation_intents().await
+        if self.gate.admission_write_failed() && self.gate.failing("recovery_intents") {
+            return Err(SessionDomainError::Unavailable {
+                message: "intent verification unavailable".into(),
+            });
+        }
+        let intents = self.inner.operation_intents().await?;
+        self.gate.hit("intent_scan").await;
+        Ok(intents)
+    }
+
+    async fn get_checkpoint(
+        &self,
+        id: &str,
+    ) -> Result<Option<CheckpointRecord>, SessionDomainError> {
+        self.inner.get_checkpoint(id).await
     }
 
     async fn save_checkpoint(&self, record: CheckpointRecord) -> Result<(), SessionDomainError> {
@@ -3186,7 +3207,40 @@ impl SessionRepository for DisconnectRepository {
         id: &str,
         body: serde_json::Value,
     ) -> Result<(), SessionDomainError> {
-        self.inner.save_operation_intent(id, body).await
+        let stage = if body["kind"] == "load" {
+            Some("intent_initial")
+        } else if body["kind"] == "fork" {
+            if body.get("history").is_none() {
+                Some("intent_initial")
+            } else if body["snapshot"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("request:"))
+            {
+                Some("intent_history")
+            } else {
+                Some("intent_snapshot")
+            }
+        } else {
+            None
+        };
+        let (before, after) = match stage {
+            Some("intent_initial") => ("intent_initial_before", "intent_initial_after"),
+            Some("intent_history") => ("intent_history_before", "intent_history_after"),
+            Some("intent_snapshot") => ("intent_snapshot_before", "intent_snapshot_after"),
+            _ => ("never_before", "never_after"),
+        };
+        if self.gate.failing(before) {
+            return Err(SessionDomainError::Unavailable {
+                message: "intent save failed".into(),
+            });
+        }
+        self.inner.save_operation_intent(id, body).await?;
+        if self.gate.failing(after) {
+            return Err(SessionDomainError::Unavailable {
+                message: "intent save committed but acknowledgement failed".into(),
+            });
+        }
+        Ok(())
     }
     async fn delete_operation_intent(&self, id: &str) -> Result<(), SessionDomainError> {
         self.gate.hit("delete_intent").await;
@@ -3205,12 +3259,22 @@ impl SessionRepository for DisconnectRepository {
     }
 
     async fn get(&self, id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
+        if self.gate.admission_write_failed() && self.gate.failing("recovery_get") {
+            return Err(SessionDomainError::Unavailable {
+                message: "record verification unavailable".into(),
+            });
+        }
         self.inner.get(id).await
     }
     async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
         let idle = record.status == SessionStatus::Idle;
         let opening = record.status == SessionStatus::Opening;
         let closed = record.status == SessionStatus::Closed;
+        if opening && self.gate.failing("opening_save_before") {
+            return Err(SessionDomainError::Unavailable {
+                message: "initial Opening save failed".into(),
+            });
+        }
         let confirmed = idle && record.last_error.is_none();
         if confirmed {
             self.gate.hit("confirmation_before").await;
@@ -3242,6 +3306,11 @@ impl SessionRepository for DisconnectRepository {
             });
         }
         self.inner.save(record).await?;
+        if opening && self.gate.failing("opening_save_after") {
+            return Err(SessionDomainError::Unavailable {
+                message: "initial Opening save committed but acknowledgement failed".into(),
+            });
+        }
         if closed && self.gate.failing("save_closed_after") {
             return Err(SessionDomainError::Unavailable {
                 message: "Closed save committed but acknowledgement failed".into(),
@@ -3303,7 +3372,15 @@ impl provider_protocol::ProviderLifecycle for DisconnectProvider {
         &self,
         request: provider_protocol::ProviderLoadRequest,
     ) -> Result<provider_protocol::ProviderInstance, provider_protocol::ProviderControlError> {
-        self.local.load(request).await
+        self.create(provider_protocol::ProviderCreateRequest {
+            backend_id: request.backend_id,
+            owner_ref: request.owner_ref,
+            reason: request.reason,
+            resource_limits: request.resource_limits,
+            provider_options: request.provider_options,
+            correlation: request.correlation,
+        })
+        .await
     }
     async fn pause(
         &self,
@@ -4492,4 +4569,371 @@ async fn committed_close_errors_update_only_their_own_quota_slot() {
             serde_json::json!({"committed_failure_observed":true,"replacement_admitted_after_nonholding_transition":true,"repeated_close_preserves_replacement":true}),
         );
     }
+}
+
+#[tokio::test]
+async fn unverified_initial_save_has_retryable_admission_recovery() {
+    for write in ["opening_save_before", "opening_save_after"] {
+        for verification in ["recovery_get", "recovery_intents"] {
+            if write == "opening_save_after" && verification == "recovery_intents" {
+                continue;
+            }
+            for retry in ["open", "close", "reclaim", "restore"] {
+                let f = OpenCleanupFixture::new("never");
+                let ctx = SecurityContext::tenant("unverified", "test").with_quota(TenantQuota {
+                    max_sessions: Some(1),
+                    ..Default::default()
+                });
+                f.gate
+                    .failures
+                    .lock()
+                    .unwrap()
+                    .extend([write, verification]);
+                assert!(f
+                    .app
+                    .open(&ctx, OpenCleanupFixture::request("pending"))
+                    .await
+                    .is_err());
+                assert!(f.gate.failures_hit.lock().unwrap().contains(write));
+                assert!(f.gate.failures_hit.lock().unwrap().contains(verification));
+                assert_eq!(f.manager.global_active_count(), 0);
+                assert!(f.runtime.live.lock().unwrap().is_empty());
+                // Leave only the verification fault active: another ID cannot
+                // consume quota while the original admission remains unknown.
+                f.gate.failures.lock().unwrap().remove(write);
+                assert!(f
+                    .app
+                    .open(&ctx, OpenCleanupFixture::request("unrelated"))
+                    .await
+                    .is_err());
+                let foreign = SecurityContext::tenant("foreign", "test");
+                assert!(matches!(
+                    f.app.close(&foreign, "pending", Default::default()).await,
+                    Err(SessionDomainError::NotFound { .. })
+                ));
+                f.gate.failures.lock().unwrap().clear();
+                let durable = write == "opening_save_after";
+                match retry {
+                    "open" => {
+                        let result = f
+                            .app
+                            .open(&ctx, OpenCleanupFixture::request("pending"))
+                            .await;
+                        if durable {
+                            assert!(matches!(
+                                result,
+                                Err(SessionDomainError::Unavailable { .. })
+                            ));
+                        } else {
+                            result.unwrap();
+                        }
+                        f.app
+                            .close(&ctx, "pending", Default::default())
+                            .await
+                            .unwrap();
+                    }
+                    "close" => {
+                        let result = f.app.close(&ctx, "pending", Default::default()).await;
+                        if durable {
+                            result.unwrap();
+                        } else {
+                            assert!(matches!(result, Err(SessionDomainError::NotFound { .. })));
+                        }
+                    }
+                    "reclaim" => {
+                        let result = f.app.reclaim(&ctx, "pending").await;
+                        if durable {
+                            result.unwrap();
+                        } else {
+                            assert!(matches!(result, Err(SessionDomainError::NotFound { .. })));
+                        }
+                    }
+                    _ => {
+                        f.app.restore_tenant_session_counts().await.unwrap();
+                        if durable {
+                            f.app
+                                .close(&ctx, "pending", Default::default())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+                f.app
+                    .open(&ctx, OpenCleanupFixture::request("replacement"))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    f.app
+                        .open(&ctx, OpenCleanupFixture::request("over-limit"))
+                        .await,
+                    Err(SessionDomainError::QuotaExceeded { .. })
+                ));
+                f.app
+                    .close(&ctx, "replacement", Default::default())
+                    .await
+                    .unwrap();
+                assert_eq!(f.manager.global_active_count(), 0);
+                cleanup_evidence(
+                    &format!("unverified-{write}-{verification}-{retry}"),
+                    serde_json::json!({"write_fault":write,"verification_fault":verification,"recovery":retry,"original_record_durable":durable,"no_resources_before_recovery":true,"replacement_admitted":true,"normal_quota_enforced":true}),
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn branch_intent_save_failures_recover_admission_without_touching_source() {
+    for kind in ["load", "fork"] {
+        let phases: &[&'static str] = if kind == "load" {
+            &["intent_initial_before", "intent_initial_after"]
+        } else {
+            &[
+                "intent_initial_before",
+                "intent_initial_after",
+                "intent_history_before",
+                "intent_history_after",
+                "intent_snapshot_before",
+                "intent_snapshot_after",
+            ]
+        };
+        for &fault in phases {
+            for verification_failed in [false, true] {
+                let f = OpenCleanupFixture::new("never");
+                let ctx =
+                    SecurityContext::tenant("branch-admission", "test").with_quota(TenantQuota {
+                        max_sessions: Some(2),
+                        ..Default::default()
+                    });
+                f.app
+                    .open(&ctx, OpenCleanupFixture::request("parent"))
+                    .await
+                    .unwrap();
+                f.app.check_visible(&ctx, "parent").await.unwrap();
+                let checkpoint = f
+                    .app
+                    .checkpoint(
+                        &ctx,
+                        serde_json::from_value(serde_json::json!({"runtime_id":"parent"})).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                f.gate.failures.lock().unwrap().insert(fault);
+                if verification_failed {
+                    f.gate.failures.lock().unwrap().insert("recovery_get");
+                }
+                let result = if kind == "load" {
+                    f.app.load_checkpoint(&ctx, serde_json::from_value(serde_json::json!({"checkpoint_id":checkpoint.checkpoint_id,"runtime_id":"target"})).unwrap()).await
+                } else {
+                    f.app.fork(&ctx, serde_json::from_value(serde_json::json!({"parent_runtime_id":"parent","runtime_id":"target"})).unwrap()).await
+                };
+                assert!(result.is_err(), "{kind}/{fault}");
+                assert!(f.gate.failures_hit.lock().unwrap().contains(fault));
+                if verification_failed {
+                    assert!(f.gate.failures_hit.lock().unwrap().contains("recovery_get"));
+                }
+                f.gate.failures.lock().unwrap().clear();
+                if verification_failed {
+                    // A missing record still has a same-ID close path which
+                    // retries cleanup from the retained admission handles.
+                    assert!(
+                        matches!(
+                            f.app.close(&ctx, "target", Default::default()).await,
+                            Err(SessionDomainError::NotFound { .. })
+                        ),
+                        "{kind}/{fault}"
+                    );
+                }
+                assert!(f.records.get("target").await.unwrap().is_none());
+                assert!(!f
+                    .records
+                    .operation_intents()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, b)| b["target"] == "target"));
+                assert_eq!(f.manager.global_active_count(), 1, "{kind}/{fault}");
+                assert!(f.runtime.check_alive("parent").await.unwrap());
+                f.app
+                    .open(&ctx, OpenCleanupFixture::request("target"))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    f.app
+                        .open(&ctx, OpenCleanupFixture::request("over-limit"))
+                        .await,
+                    Err(SessionDomainError::QuotaExceeded { .. })
+                ));
+                f.app
+                    .close(&ctx, "target", Default::default())
+                    .await
+                    .unwrap();
+                f.app
+                    .close(&ctx, "parent", Default::default())
+                    .await
+                    .unwrap();
+                cleanup_evidence(
+                    &format!("branch-{kind}-{fault}-{verification_failed}"),
+                    serde_json::json!({"kind":kind,"fault":fault,"verification_failed":verification_failed,"source_preserved":true,"target_record_absent_after_cleanup":true,"target_intent_retired":true,"same_id_readmitted":true,"normal_quota_enforced":true,"final_instances":f.manager.global_active_count()}),
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unpublished_branch_cleanup_failures_retain_a_retry_path() {
+    for cleanup_fault in ["runtime_stop", "provider_delete"] {
+        let f = OpenCleanupFixture::new("never");
+        let ctx = SecurityContext::tenant("cleanup-retry", "test").with_quota(TenantQuota {
+            max_sessions: Some(2),
+            ..Default::default()
+        });
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("parent"))
+            .await
+            .unwrap();
+        f.app.check_visible(&ctx, "parent").await.unwrap();
+        let write_fault = if cleanup_fault == "runtime_stop" {
+            "save_before"
+        } else {
+            "intent_snapshot_before"
+        };
+        f.gate
+            .failures
+            .lock()
+            .unwrap()
+            .extend([write_fault, cleanup_fault]);
+        assert!(f
+            .app
+            .fork(
+                &ctx,
+                serde_json::from_value(
+                    serde_json::json!({"parent_runtime_id":"parent","runtime_id":"target"})
+                )
+                .unwrap()
+            )
+            .await
+            .is_err());
+        assert!(f.gate.failures_hit.lock().unwrap().contains(cleanup_fault));
+        assert!(f
+            .app
+            .open(&ctx, OpenCleanupFixture::request("unrelated"))
+            .await
+            .is_err());
+        assert!(f
+            .app
+            .close(&ctx, "target", Default::default())
+            .await
+            .is_err());
+        f.gate.failures.lock().unwrap().clear();
+        // Recovery is an explicit retry too: it must finish pending cleanup
+        // before replacing the in-memory admission set with durable owners.
+        f.app.restore_tenant_session_counts().await.unwrap();
+        assert!(f.records.get("target").await.unwrap().is_none());
+        assert!(!f
+            .records
+            .operation_intents()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, b)| b["target"] == "target"));
+        assert!(f.runtime.check_alive("parent").await.unwrap());
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("target"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.app
+                .open(&ctx, OpenCleanupFixture::request("over-limit"))
+                .await,
+            Err(SessionDomainError::QuotaExceeded { .. })
+        ));
+        f.app
+            .close(&ctx, "target", Default::default())
+            .await
+            .unwrap();
+        f.app
+            .close(&ctx, "parent", Default::default())
+            .await
+            .unwrap();
+        cleanup_evidence(
+            &format!("admission-cleanup-{cleanup_fault}"),
+            serde_json::json!({"cleanup_failure_hit":true,"retained_until_explicit_recovery":true,"source_preserved":true,"same_id_readmitted":true,"final_instances":f.manager.global_active_count()}),
+        );
+    }
+}
+
+#[tokio::test]
+async fn admission_retry_waits_for_snapshot_recovery_to_finish() {
+    use std::time::Duration;
+    let f = OpenCleanupFixture::new("intent_scan");
+    f.gate.used.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ctx = SecurityContext::tenant("recovery-order", "test").with_quota(TenantQuota {
+        max_sessions: Some(2),
+        ..Default::default()
+    });
+    f.app
+        .open(&ctx, OpenCleanupFixture::request("parent"))
+        .await
+        .unwrap();
+    f.app.check_visible(&ctx, "parent").await.unwrap();
+    f.gate
+        .failures
+        .lock()
+        .unwrap()
+        .extend(["intent_history_before", "recovery_get"]);
+    assert!(f
+        .app
+        .fork(
+            &ctx,
+            serde_json::from_value(
+                serde_json::json!({"parent_runtime_id":"parent","runtime_id":"target"})
+            )
+            .unwrap()
+        )
+        .await
+        .is_err());
+    f.gate.failures.lock().unwrap().clear();
+    f.gate
+        .used
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let app = f.app.clone();
+    let recovering = tokio::spawn(async move { app.reconcile_snapshot_intents().await });
+    tokio::time::timeout(Duration::from_secs(5), f.gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut retry = Box::pin(f.app.open(&ctx, OpenCleanupFixture::request("target")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut retry)
+            .await
+            .is_err(),
+        "target reused before old snapshot recovery finished"
+    );
+    f.gate.proceed.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), recovering)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), retry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.runtime.check_alive("parent").await.unwrap());
+    assert!(f.runtime.check_alive("target").await.unwrap());
+    f.app
+        .close(&ctx, "target", Default::default())
+        .await
+        .unwrap();
+    f.app
+        .close(&ctx, "parent", Default::default())
+        .await
+        .unwrap();
+    cleanup_evidence(
+        "admission-recovery-order",
+        serde_json::json!({"retry_waited_for_background_recovery":true,"source_preserved":true,"new_target_preserved":true,"final_instances":f.manager.global_active_count()}),
+    );
 }

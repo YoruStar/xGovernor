@@ -480,6 +480,19 @@ pub struct SessionApplication {
     open_publications: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     /// tenant_id → runtime IDs holding quota, including in-flight admission.
     tenant_sessions: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
+    unpublished_admissions: Arc<Mutex<HashMap<String, UnpublishedAdmission>>>,
+}
+
+#[derive(Clone)]
+struct UnpublishedAdmission {
+    tenant_id: Option<String>,
+    runtime: Arc<dyn AgentRuntime>,
+    manager: Arc<InstanceManager>,
+    intent: Option<(String, serde_json::Value)>,
+    effects_started: bool,
+    target_started: bool,
+    snapshot_started: bool,
+    exported: Option<OpaqueRuntimeState>,
 }
 
 /// Rolls back admission when an open future disappears before publication.
@@ -571,6 +584,7 @@ impl SessionApplication {
             snapshot_publication: Default::default(),
             open_publications: Default::default(),
             tenant_sessions: Arc::new(Mutex::new(HashMap::new())),
+            unpublished_admissions: Default::default(),
         })
     }
 
@@ -663,6 +677,20 @@ impl SessionApplication {
     /// if it fails; otherwise a daemon restart would temporarily reset every
     /// tenant's `max_sessions` usage to zero.
     pub async fn restore_tenant_session_counts(&self) -> Result<(), SessionDomainError> {
+        let mut pending: Vec<_> = self
+            .unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        pending.sort();
+        let recovery = SecurityContext::admin("system:admission-recovery");
+        for runtime_id in pending {
+            let _open = self.lock_open_publication(&runtime_id).await;
+            self.recover_unpublished_admission(&recovery, &runtime_id)
+                .await?;
+        }
         let owners = self.records.quota_session_owners().await?;
         let mut counts: HashMap<String, BTreeSet<String>> = HashMap::new();
         for (runtime_id, tenant_id) in owners {
@@ -736,6 +764,244 @@ impl SessionApplication {
         Ok(())
     }
 
+    fn remember_admission(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+        runtime: Arc<dyn AgentRuntime>,
+        manager: Arc<InstanceManager>,
+        intent: Option<(String, serde_json::Value)>,
+    ) {
+        self.unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .insert(
+                runtime_id.into(),
+                UnpublishedAdmission {
+                    tenant_id: ctx.tenant_id().map(str::to_owned),
+                    runtime,
+                    manager,
+                    intent,
+                    effects_started: false,
+                    target_started: false,
+                    snapshot_started: false,
+                    exported: None,
+                },
+            );
+    }
+
+    fn update_admission(
+        &self,
+        runtime_id: &str,
+        effects_started: bool,
+        intent: Option<(String, serde_json::Value)>,
+    ) {
+        if let Some(admission) = self
+            .unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .get_mut(runtime_id)
+        {
+            admission.effects_started |= effects_started;
+            if intent.is_some() {
+                admission.intent = intent;
+            }
+        }
+    }
+
+    fn begin_admission_target(&self, runtime_id: &str) {
+        if let Some(admission) = self
+            .unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .get_mut(runtime_id)
+        {
+            admission.target_started = true;
+            admission.effects_started = true;
+        }
+    }
+
+    fn begin_admission_snapshot(&self, runtime_id: &str) {
+        if let Some(admission) = self
+            .unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .get_mut(runtime_id)
+        {
+            admission.snapshot_started = true;
+            admission.effects_started = true;
+        }
+    }
+
+    fn remember_admission_export(&self, runtime_id: &str, exported: OpaqueRuntimeState) {
+        if let Some(admission) = self
+            .unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .get_mut(runtime_id)
+        {
+            admission.exported = Some(exported);
+        }
+    }
+
+    fn forget_admission(&self, runtime_id: &str) {
+        self.unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .remove(runtime_id);
+    }
+
+    /// Called under the ID barrier before a new create or close. A failed
+    /// verification retains the admission and its exact cleanup handles.
+    async fn recover_unpublished_admission(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+    ) -> Result<(), SessionDomainError> {
+        let admission = self
+            .unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .get(runtime_id)
+            .cloned();
+        if let Some(admission) = admission {
+            if !ctx.owns(admission.tenant_id.as_deref()) {
+                return Err(SessionDomainError::NotFound {
+                    runtime_id: runtime_id.into(),
+                });
+            }
+            // An old background reconciliation must finish before a new create
+            // can reuse this target. The caller already owns the ID barrier.
+            let _transaction = if admission.intent.is_some() {
+                Some(self.snapshot_transactions.lock().await)
+            } else {
+                None
+            };
+            self.recover_unpublished_admission_locked(ctx, runtime_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn recover_unpublished_admission_locked(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+    ) -> Result<(), SessionDomainError> {
+        let admission = self
+            .unpublished_admissions
+            .lock()
+            .expect("admission recovery lock poisoned")
+            .get(runtime_id)
+            .cloned();
+        let Some(admission) = admission else {
+            return Ok(());
+        };
+        if !ctx.owns(admission.tenant_id.as_deref()) {
+            return Err(SessionDomainError::NotFound {
+                runtime_id: runtime_id.into(),
+            });
+        }
+        if self.records.get(runtime_id).await?.is_some() {
+            // A durable record owns recovery and quota from here on.
+            self.forget_admission(runtime_id);
+            return Ok(());
+        }
+        if admission.target_started {
+            match admission
+                .runtime
+                .stop(runtime_id)
+                .await
+                .map_err(map_runtime_error)
+            {
+                Ok(()) | Err(SessionDomainError::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            admission
+                .manager
+                .abort_pending_snapshot_load(runtime_id)
+                .await
+                .map_err(map_provider_error)?;
+            admission
+                .manager
+                .destroy_by_runtime_id(runtime_id)
+                .await
+                .map_err(map_provider_error)?;
+        }
+        if let Some(exported) = &admission.exported {
+            match admission
+                .runtime
+                .delete_checkpoint_state(exported)
+                .await
+                .map_err(map_runtime_error)
+            {
+                Ok(()) | Err(SessionDomainError::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some((id, body)) = &admission.intent {
+            if admission.effects_started {
+                let mut body = body.clone();
+                if !admission.target_started {
+                    body.as_object_mut()
+                        .expect("branch intent is an object")
+                        .remove("target");
+                }
+                if !admission.snapshot_started {
+                    body.as_object_mut()
+                        .expect("branch intent is an object")
+                        .remove("snapshot");
+                }
+                if admission.exported.is_some() {
+                    body.as_object_mut()
+                        .expect("branch intent is an object")
+                        .remove("history");
+                }
+                self.reconcile_snapshot_intent(id, &body).await?;
+            } else {
+                // No runtime/provider/artifact operation has been issued.
+                self.records.delete_operation_intent(id).await?;
+            }
+        }
+        let intents = self.records.operation_intents().await?;
+        if self.records.get(runtime_id).await?.is_some()
+            || intents.iter().any(|(id, body)| {
+                has_open_intent(&[(id.clone(), body.clone())], runtime_id)
+                    || body["target"].as_str() == Some(runtime_id)
+            })
+        {
+            return Err(SessionDomainError::Unavailable {
+                message: "session admission cleanup still requires recovery".into(),
+            });
+        }
+        if let Some(tenant_id) = &admission.tenant_id {
+            self.release_tenant_session(tenant_id, runtime_id);
+        }
+        self.forget_admission(runtime_id);
+        Ok(())
+    }
+
+    async fn finish_admission<T>(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+        result: Result<T, SessionDomainError>,
+    ) -> Result<T, SessionDomainError> {
+        if result.is_ok() {
+            self.forget_admission(runtime_id);
+        } else if self
+            .recover_unpublished_admission_locked(ctx, runtime_id)
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                runtime_id,
+                "unpublished admission retained; retry with the same runtime ID or close"
+            );
+        }
+        result
+    }
+
     /// Thin audit-logging wrapper (`docs/tenancy_design.md` §6) around
     /// [`Self::open_impl`] — see [`audit_log`].
     pub async fn open(
@@ -767,6 +1033,7 @@ impl SessionApplication {
         // A saved open is attachable only after its result is consumed or its
         // abandoned resources have been cleaned. Other runtime IDs remain free.
         let publication = self.lock_open_publication(&runtime_id).await;
+        self.recover_unpublished_admission(ctx, &runtime_id).await?;
         let existing = self.records.get(&runtime_id).await?;
         if let Some(mut record) = existing {
             // Re-attach branch: an existing `runtime_id` belonging to another
@@ -1135,14 +1402,20 @@ impl SessionApplication {
         // save failure then has an active record from which close can retry.
         // Retain admission across an ambiguous first save as well. If no row
         // was written, the shared predicate proves the slot can be rolled back.
+        self.remember_admission(
+            ctx,
+            &record.runtime_id,
+            runtime.clone(),
+            manager.clone(),
+            None,
+        );
         reservation.commit();
         if let Err(error) = self.records.save(record.clone()).await {
-            if let Some(tenant_id) = &record.tenant_id {
-                self.reconcile_tenant_session_slot(tenant_id, &record.runtime_id)
-                    .await?;
-            }
-            return Err(error);
+            return self
+                .finish_admission(ctx, &record.runtime_id, Err(error))
+                .await;
         }
+        self.forget_admission(&record.runtime_id);
         let provisioned = async {
             self.records.save_operation_intent(
                 &Self::open_intent_id(&record.runtime_id),
@@ -1620,6 +1893,7 @@ impl SessionApplication {
         lease: SessionLeaseClaim,
     ) -> Result<SessionControlResponse, SessionDomainError> {
         let _open = self.lock_open_publication(runtime_id).await;
+        self.recover_unpublished_admission(ctx, runtime_id).await?;
         let joint_route = self
             .records
             .get(runtime_id)
@@ -1660,6 +1934,7 @@ impl SessionApplication {
         runtime_id: &str,
     ) -> Result<SessionControlResponse, SessionDomainError> {
         let _open = self.lock_open_publication(runtime_id).await;
+        self.recover_unpublished_admission(ctx, runtime_id).await?;
         let record = self.lookup_session(ctx, runtime_id).await?;
         // TOCTOU guard: the reclaim sweep's candidate list is a snapshot, and
         // this record may have already reached a terminal status by the time
@@ -2605,6 +2880,7 @@ impl SessionApplication {
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         Self::require_non_empty_runtime_id(&runtime_id)?;
         let _open = self.lock_open_publication(&runtime_id).await;
+        self.recover_unpublished_admission(ctx, &runtime_id).await?;
         self.require_unused_runtime_id(ctx, &runtime_id).await?;
         let joint_checkpoint = self
             .records
@@ -2696,6 +2972,7 @@ impl SessionApplication {
         runtime
             .validate_llm_config(request.llm.as_ref())
             .map_err(map_runtime_error)?;
+        let (provider_id, manager) = provider_for_isolation(registration, &checkpoint.isolation)?;
         let tenant_id_for_quota = ctx.tenant_id().map(str::to_string);
         if let Some(tenant_id) = &tenant_id_for_quota {
             self.reserve_tenant_session(tenant_id, &runtime_id, ctx.quota.max_sessions)
@@ -2704,105 +2981,99 @@ impl SessionApplication {
                     limit,
                 })?;
         }
-        let (provider_id, manager) = provider_for_isolation(registration, &checkpoint.isolation)?;
-        let intent_id = format!("load:{runtime_id}");
-        self.records.save_operation_intent(&intent_id,serde_json::json!({"kind":"load","provider":provider_id,"runtime_kind":checkpoint.runtime_state.runtime_kind,"target":runtime_id})).await?;
-        let backend = match manager
-            .load_instance_from_snapshot(
-                runtime_id.clone(),
-                provider_protocol::BackendId(provider_id.clone()),
-                ctx.owner_ref(),
-                provider_protocol::ProviderSnapshotId(checkpoint.provider_snapshot_id.clone()),
-                provider_options(&checkpoint.workspace, &checkpoint.isolation, &provider_id),
-            )
-            .await
-            .map_err(map_provider_error)
-        {
-            Ok(backend) => backend,
-            Err(error) => {
-                if let Some(id) = &tenant_id_for_quota {
-                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-                }
-                return Err(error);
-            }
-        };
-        if let Err(error) = runtime
-            .start(
-                RuntimeStartRequest {
-                    runtime_id: runtime_id.clone(),
-                    conversation_id: request
-                        .conversation_id
-                        .clone()
-                        .unwrap_or_else(|| checkpoint.source_runtime_id.clone()),
-                    sender_id: request
-                        .sender_id
-                        .clone()
-                        .unwrap_or_else(|| ctx.principal.clone()),
-                    workspace: checkpoint.workspace.clone(),
-                    state: Some(checkpoint.runtime_state.clone()),
-                    llm: request.llm.clone(),
-                    ext: Default::default(),
-                },
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                },
-            )
-            .await
-            .map_err(map_runtime_error)
-        {
-            let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(id) = &tenant_id_for_quota {
-                self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-            }
-            return Err(error);
-        }
-        let (durable_state, runtime_llm) =
-            match export_runtime_snapshot(runtime.as_ref(), &runtime_id).await {
-                Ok(state) => state,
+        self.remember_admission(ctx, &runtime_id, runtime.clone(), manager.clone(), None);
+        let result = async {
+            let intent_id = format!("load:{runtime_id}");
+            let intent = serde_json::json!({"kind":"load","provider":provider_id,"runtime_kind":checkpoint.runtime_state.runtime_kind,"target":runtime_id});
+            self.update_admission(&runtime_id, false, Some((intent_id.clone(), intent.clone())));
+            self.records.save_operation_intent(&intent_id, intent).await?;
+            self.begin_admission_target(&runtime_id);
+            let backend = match manager
+                .load_instance_from_snapshot(
+                    runtime_id.clone(),
+                    provider_protocol::BackendId(provider_id.clone()),
+                    ctx.owner_ref(),
+                    provider_protocol::ProviderSnapshotId(checkpoint.provider_snapshot_id.clone()),
+                    provider_options(&checkpoint.workspace, &checkpoint.isolation, &provider_id),
+                )
+                .await
+                .map_err(map_provider_error)
+            {
+                Ok(backend) => backend,
                 Err(error) => {
-                    let _ = runtime.stop(&runtime_id).await;
-                    let _ = manager.stop_instance(&runtime_id).await;
-                    if let Some(id) = &tenant_id_for_quota {
-                        self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-                    }
                     return Err(error);
                 }
             };
-        let now = self.clock.now_ms();
-        let record = SessionRecord {
-            execution_backing: Default::default(),
-            runtime_id: runtime_id.clone(),
-            conversation_id: request
-                .conversation_id
-                .unwrap_or_else(|| checkpoint.source_runtime_id.clone()),
-            sender_id: request.sender_id.unwrap_or_else(|| ctx.principal.clone()),
-            status: SessionStatus::Idle,
-            created_at_ms: now,
-            updated_at_ms: now,
-            workspace: checkpoint.workspace,
-            isolation: checkpoint.isolation,
-            capabilities: checkpoint.capabilities,
-            runtime: durable_state,
-            llm: runtime_llm.or(resolved_llm),
-            lease: None,
-            lineage: Some(CheckpointLineage {
-                parent_runtime_id: None,
-                source_checkpoint_id: Some(request.checkpoint_id),
-            }),
-            last_error: None,
-            tenant_id: ctx.tenant_id().map(str::to_string),
-            created_by: ctx.principal.clone(),
-        };
-        if let Err(error) = self.records.save(record.clone()).await {
-            let _ = runtime.stop(&runtime_id).await;
-            let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(id) = &tenant_id_for_quota {
-                self.reconcile_tenant_session_slot(id, &runtime_id).await?;
+            if let Err(error) = runtime
+                .start(
+                    RuntimeStartRequest {
+                        runtime_id: runtime_id.clone(),
+                        conversation_id: request
+                            .conversation_id
+                            .clone()
+                            .unwrap_or_else(|| checkpoint.source_runtime_id.clone()),
+                        sender_id: request
+                            .sender_id
+                            .clone()
+                            .unwrap_or_else(|| ctx.principal.clone()),
+                        workspace: checkpoint.workspace.clone(),
+                        state: Some(checkpoint.runtime_state.clone()),
+                        llm: request.llm.clone(),
+                        ext: Default::default(),
+                    },
+                    RuntimeExecutionContext {
+                        operation_backend: backend,
+                    },
+                )
+                .await
+                .map_err(map_runtime_error)
+            {
+                let _ = manager.stop_instance(&runtime_id).await;
+                return Err(error);
             }
-            return Err(error);
-        }
-        self.records.delete_operation_intent(&intent_id).await?;
-        Ok(project_session(&record))
+            let (durable_state, runtime_llm) =
+                match export_runtime_snapshot(runtime.as_ref(), &runtime_id).await {
+                    Ok(state) => state,
+                    Err(error) => {
+                        let _ = runtime.stop(&runtime_id).await;
+                        let _ = manager.stop_instance(&runtime_id).await;
+                        return Err(error);
+                    }
+                };
+            let now = self.clock.now_ms();
+            let record = SessionRecord {
+                execution_backing: Default::default(),
+                runtime_id: runtime_id.clone(),
+                conversation_id: request
+                    .conversation_id
+                    .unwrap_or_else(|| checkpoint.source_runtime_id.clone()),
+                sender_id: request.sender_id.unwrap_or_else(|| ctx.principal.clone()),
+                status: SessionStatus::Idle,
+                created_at_ms: now,
+                updated_at_ms: now,
+                workspace: checkpoint.workspace,
+                isolation: checkpoint.isolation,
+                capabilities: checkpoint.capabilities,
+                runtime: durable_state,
+                llm: runtime_llm.or(resolved_llm),
+                lease: None,
+                lineage: Some(CheckpointLineage {
+                    parent_runtime_id: None,
+                    source_checkpoint_id: Some(request.checkpoint_id),
+                }),
+                last_error: None,
+                tenant_id: ctx.tenant_id().map(str::to_string),
+                created_by: ctx.principal.clone(),
+            };
+            if let Err(error) = self.records.save(record.clone()).await {
+                let _ = runtime.stop(&runtime_id).await;
+                let _ = manager.stop_instance(&runtime_id).await;
+                return Err(error);
+            }
+            self.records.delete_operation_intent(&intent_id).await?;
+            Ok(project_session(&record))
+        }.await;
+        self.finish_admission(ctx, &runtime_id, result).await
     }
 
     pub async fn delete_checkpoint(
@@ -2960,6 +3231,7 @@ impl SessionApplication {
         let _open = self
             .lock_runtime_ids([request.parent_runtime_id.as_str(), runtime_id.as_str()])
             .await;
+        self.recover_unpublished_admission(ctx, &runtime_id).await?;
         self.require_unused_runtime_id(ctx, &runtime_id).await?;
         let _transaction = self.snapshot_transactions.lock().await;
         let mut parent = self.lookup_session(ctx, &request.parent_runtime_id).await?;
@@ -3008,6 +3280,7 @@ impl SessionApplication {
             .unwrap_or_else(|| parent.sender_id.clone());
         let now = self.clock.now_ms();
 
+        let (provider_id, manager) = provider_for_isolation(registration, &parent.isolation)?;
         // `docs/tenancy_design.md` §7 step 4: a fork opens a new session
         // owned by `ctx`'s tenant just like `open` does, so it counts against
         // the same `max_sessions` ceiling.
@@ -3020,189 +3293,167 @@ impl SessionApplication {
                 })?;
         }
 
-        let intent_id = format!("fork:{runtime_id}");
-        let intent_provider = provider_for_isolation(registration, &parent.isolation)
-            .ok()
-            .map(|p| p.0)
-            .unwrap_or_default();
-        let mut intent = serde_json::json!({"kind":"fork","provider":intent_provider,"runtime_kind":parent.runtime.runtime_kind,"target":runtime_id,"source":request.parent_runtime_id,"snapshot":format!("request:{intent_id}")});
-        if !intent_provider.is_empty() {
-            self.records
-                .save_operation_intent(&intent_id, intent.clone())
-                .await?;
-        }
-        let exported = match runtime
-            .export_checkpoint_state(&request.parent_runtime_id)
-            .await
-            .map_err(map_runtime_error)
-        {
-            Ok(state) => state,
-            Err(error) => {
-                if let Some(id) = &tenant_id_for_quota {
-                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-                }
-                return Err(error);
-            }
-        };
-        intent["history"] =
-            serde_json::to_value(&exported).map_err(|e| SessionDomainError::Internal {
-                message: e.to_string(),
-                source: None,
-            })?;
-        self.records
-            .save_operation_intent(&intent_id, intent.clone())
-            .await?;
-        let (provider_id, manager) = match provider_for_isolation(registration, &parent.isolation) {
-            Ok(pair) => pair,
-            Err(error) => {
-                let _ = runtime.delete_checkpoint_state(&exported).await;
-                if let Some(id) = &tenant_id_for_quota {
-                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-                }
-                return Err(error);
-            }
-        };
-        let snapshot = match manager
-            .checkpoint_instance_correlated(
-                &request.parent_runtime_id,
-                serde_json::json!({"request_id":intent_id}),
-            )
-            .await
-            .map_err(map_provider_error)
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let _ = runtime.delete_checkpoint_state(&exported).await;
-                if let Some(id) = &tenant_id_for_quota {
-                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-                }
-                return Err(error);
-            }
-        };
-        intent["snapshot"] = serde_json::json!(snapshot.snapshot_id.0);
-        self.records
-            .save_operation_intent(&intent_id, intent)
-            .await?;
-        let loaded = manager
-            .load_instance_from_snapshot(
-                runtime_id.clone(),
-                provider_protocol::BackendId(provider_id.clone()),
-                ctx.owner_ref(),
-                snapshot.snapshot_id.clone(),
-                provider_options(&parent.workspace, &parent.isolation, &provider_id),
-            )
-            .await
-            .map_err(map_provider_error);
-        let _ = manager
-            .delete_snapshot(
-                provider_protocol::BackendId(provider_id),
-                snapshot.snapshot_id,
-            )
-            .await;
-        let backend = match loaded {
-            Ok(backend) => backend,
-            Err(error) => {
-                let _ = runtime.delete_checkpoint_state(&exported).await;
-                if let Some(id) = &tenant_id_for_quota {
-                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-                }
-                return Err(error);
-            }
-        };
-        if let Err(error) = runtime
-            .start(
-                RuntimeStartRequest {
-                    runtime_id: runtime_id.clone(),
-                    conversation_id: conversation_id.clone(),
-                    sender_id: sender_id.clone(),
-                    workspace: parent.workspace.clone(),
-                    state: Some(exported.clone()),
-                    llm: None,
-                    ext: Default::default(),
-                },
-                RuntimeExecutionContext {
-                    operation_backend: backend,
-                },
-            )
-            .await
-            .map_err(map_runtime_error)
-        {
-            let _ = runtime.delete_checkpoint_state(&exported).await;
-            let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.reconcile_tenant_session_slot(tenant_id, &runtime_id)
+        self.remember_admission(ctx, &runtime_id, runtime.clone(), manager.clone(), None);
+        let result = async {
+            let intent_id = format!("fork:{runtime_id}");
+            let intent_provider = provider_id.clone();
+            let mut intent = serde_json::json!({"kind":"fork","provider":intent_provider,"runtime_kind":parent.runtime.runtime_kind,"target":runtime_id,"source":request.parent_runtime_id,"snapshot":format!("request:{intent_id}")});
+            self.update_admission(&runtime_id, false, Some((intent_id.clone(), intent.clone())));
+            if !intent_provider.is_empty() {
+                self.records
+                    .save_operation_intent(&intent_id, intent.clone())
                     .await?;
             }
-            return Err(error);
-        }
-
-        let _ = runtime.delete_checkpoint_state(&exported).await;
-        let (durable_state, runtime_llm) =
-            match export_runtime_snapshot(runtime.as_ref(), &runtime_id).await {
+            self.update_admission(&runtime_id, true, None);
+            let exported = match runtime
+                .export_checkpoint_state(&request.parent_runtime_id)
+                .await
+                .map_err(map_runtime_error)
+            {
                 Ok(state) => state,
                 Err(error) => {
-                    let _ = runtime.stop(&runtime_id).await;
-                    let _ = manager.stop_instance(&runtime_id).await;
-                    if let Some(id) = &tenant_id_for_quota {
-                        self.reconcile_tenant_session_slot(id, &runtime_id).await?;
-                    }
                     return Err(error);
                 }
             };
-        let _publication = self.snapshot_publication.lock().await;
-        if self
-            .records
-            .get(&request.parent_runtime_id)
-            .await?
-            .is_none_or(|r| matches!(r.status, SessionStatus::Closed | SessionStatus::Failed))
-        {
-            return Err(SessionDomainError::Conflict {
-                message: "parent closed during fork".into(),
-            });
-        }
-        if manager
-            .inspect_instance(&request.parent_runtime_id)
-            .await
-            .map_err(map_provider_error)?
-            .state
-            != provider_protocol::ProviderLifecycleState::Active
-        {
-            return Err(SessionDomainError::Unavailable {
-                message: "fork source is no longer active".into(),
-            });
-        }
-        let record = SessionRecord {
-            execution_backing: Default::default(),
-            runtime_id: runtime_id.clone(),
-            conversation_id,
-            sender_id,
-            status: SessionStatus::Idle,
-            created_at_ms: now,
-            updated_at_ms: now,
-            workspace: parent.workspace,
-            isolation: parent.isolation,
-            capabilities: parent.capabilities,
-            runtime: durable_state,
-            llm: runtime_llm.or(parent.llm),
-            lease: None,
-            lineage: Some(CheckpointLineage {
-                parent_runtime_id: Some(request.parent_runtime_id),
-                source_checkpoint_id: None,
-            }),
-            last_error: None,
-            tenant_id: ctx.tenant_id().map(str::to_string),
-            created_by: ctx.principal.clone(),
-        };
-        if let Err(error) = self.records.save(record.clone()).await {
-            let _ = runtime.stop(&record.runtime_id).await;
-            let _ = manager.stop_instance(&record.runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.reconcile_tenant_session_slot(tenant_id, &runtime_id)
-                    .await?;
+            self.remember_admission_export(&runtime_id, exported.clone());
+            intent["history"] =
+                serde_json::to_value(&exported).map_err(|e| SessionDomainError::Internal {
+                    message: e.to_string(),
+                    source: None,
+                })?;
+            self.update_admission(&runtime_id, true, Some((intent_id.clone(), intent.clone())));
+            self.records
+                .save_operation_intent(&intent_id, intent.clone())
+                .await?;
+            self.begin_admission_snapshot(&runtime_id);
+            let snapshot = match manager
+                .checkpoint_instance_correlated(
+                    &request.parent_runtime_id,
+                    serde_json::json!({"request_id":intent_id}),
+                )
+                .await
+                .map_err(map_provider_error)
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    let _ = runtime.delete_checkpoint_state(&exported).await;
+                    return Err(error);
+                }
+            };
+            intent["snapshot"] = serde_json::json!(snapshot.snapshot_id.0);
+            self.update_admission(&runtime_id, true, Some((intent_id.clone(), intent.clone())));
+            self.records
+                .save_operation_intent(&intent_id, intent)
+                .await?;
+            self.begin_admission_target(&runtime_id);
+            let loaded = manager
+                .load_instance_from_snapshot(
+                    runtime_id.clone(),
+                    provider_protocol::BackendId(provider_id.clone()),
+                    ctx.owner_ref(),
+                    snapshot.snapshot_id.clone(),
+                    provider_options(&parent.workspace, &parent.isolation, &provider_id),
+                )
+                .await
+                .map_err(map_provider_error);
+            let _ = manager
+                .delete_snapshot(
+                    provider_protocol::BackendId(provider_id),
+                    snapshot.snapshot_id,
+                )
+                .await;
+            let backend = match loaded {
+                Ok(backend) => backend,
+                Err(error) => {
+                    let _ = runtime.delete_checkpoint_state(&exported).await;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = runtime
+                .start(
+                    RuntimeStartRequest {
+                        runtime_id: runtime_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        sender_id: sender_id.clone(),
+                        workspace: parent.workspace.clone(),
+                        state: Some(exported.clone()),
+                        llm: None,
+                        ext: Default::default(),
+                    },
+                    RuntimeExecutionContext {
+                        operation_backend: backend,
+                    },
+                )
+                .await
+                .map_err(map_runtime_error)
+            {
+                let _ = runtime.delete_checkpoint_state(&exported).await;
+                let _ = manager.stop_instance(&runtime_id).await;
+                return Err(error);
             }
-            return Err(error);
-        }
-        Ok(project_session(&record))
+
+            let _ = runtime.delete_checkpoint_state(&exported).await;
+            let (durable_state, runtime_llm) =
+                match export_runtime_snapshot(runtime.as_ref(), &runtime_id).await {
+                    Ok(state) => state,
+                    Err(error) => {
+                        let _ = runtime.stop(&runtime_id).await;
+                        let _ = manager.stop_instance(&runtime_id).await;
+                        return Err(error);
+                    }
+                };
+            let _publication = self.snapshot_publication.lock().await;
+            if self
+                .records
+                .get(&request.parent_runtime_id)
+                .await?
+                .is_none_or(|r| matches!(r.status, SessionStatus::Closed | SessionStatus::Failed))
+            {
+                return Err(SessionDomainError::Conflict {
+                    message: "parent closed during fork".into(),
+                });
+            }
+            if manager
+                .inspect_instance(&request.parent_runtime_id)
+                .await
+                .map_err(map_provider_error)?
+                .state
+                != provider_protocol::ProviderLifecycleState::Active
+            {
+                return Err(SessionDomainError::Unavailable {
+                    message: "fork source is no longer active".into(),
+                });
+            }
+            let record = SessionRecord {
+                execution_backing: Default::default(),
+                runtime_id: runtime_id.clone(),
+                conversation_id,
+                sender_id,
+                status: SessionStatus::Idle,
+                created_at_ms: now,
+                updated_at_ms: now,
+                workspace: parent.workspace,
+                isolation: parent.isolation,
+                capabilities: parent.capabilities,
+                runtime: durable_state,
+                llm: runtime_llm.or(parent.llm),
+                lease: None,
+                lineage: Some(CheckpointLineage {
+                    parent_runtime_id: Some(request.parent_runtime_id.clone()),
+                    source_checkpoint_id: None,
+                }),
+                last_error: None,
+                tenant_id: ctx.tenant_id().map(str::to_string),
+                created_by: ctx.principal.clone(),
+            };
+            if let Err(error) = self.records.save(record.clone()).await {
+                let _ = runtime.stop(&record.runtime_id).await;
+                let _ = manager.stop_instance(&record.runtime_id).await;
+                return Err(error);
+            }
+            Ok(project_session(&record))
+        }.await;
+        self.finish_admission(ctx, &runtime_id, result).await
     }
 
     /// Shared `lease_table.is_some()`-gated holder check used by
