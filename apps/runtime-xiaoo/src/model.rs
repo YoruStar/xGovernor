@@ -10,7 +10,10 @@ use agent_types::{LlmError, LlmRequest, LlmResponse, ReasoningEffort, StreamChun
 use async_trait::async_trait;
 use llm_client::{resolve_config, ProtocolFamily, ResolveInput, ResolvedConfig};
 use session_protocol::{LlmApi, LlmCapabilities, LlmOverrideRequest, ResolvedLlmDescriptor};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tracing::instrument::WithSubscriber;
 use xgovernor_core::SessionDomainError;
 
@@ -299,22 +302,21 @@ impl ConfiguredProvider {
         }
         let mut retries = 0;
         loop {
-            let call = async {
+            let output_started = AtomicBool::new(false);
+            let result = async {
                 match callback {
-                    Some(callback) => self.inner.complete_stream(&request, callback).await,
+                    Some(callback) => {
+                        let observed = |chunk| {
+                            output_started.store(true, Ordering::Relaxed);
+                            callback(chunk);
+                        };
+                        self.inner.complete_stream(&request, &observed).await
+                    }
                     None => self.inner.complete(&request).await,
                 }
             }
-            .with_subscriber(tracing::subscriber::NoSubscriber::default());
-            let result = if let Some(retry) = &self.retry {
-                tokio::select! {
-                    biased;
-                    _ = retry.cancel.cancelled() => return Err(LlmError::Cancelled),
-                    result = call => result,
-                }
-            } else {
-                call.await
-            };
+            .with_subscriber(tracing::subscriber::NoSubscriber::default())
+            .await;
             match result.and_then(validate_response) {
                 Err(LlmError::RateLimited {
                     retry_after_ms,
@@ -326,6 +328,7 @@ impl ConfiguredProvider {
                                 retries,
                                 retry_after_ms,
                                 self.responses && message == crate::retry::ZERO_RETRY_AFTER_MESSAGE,
+                                output_started.load(Ordering::Relaxed),
                             )
                             .await?;
                         retries += 1;

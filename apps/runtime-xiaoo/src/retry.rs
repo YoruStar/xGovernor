@@ -77,12 +77,14 @@ impl TurnRetry {
         previous_retries: u32,
         suggested_ms: u64,
         explicit_zero: bool,
+        output_started: bool,
     ) -> Result<(), LlmError> {
         let hint = (suggested_ms > 0 || explicit_zero).then_some(suggested_ms);
         let (wait_ms, attempt) = {
             let mut progress = self.progress.lock().expect("retry progress lock");
             let wait_ms = delay_ms(hint, previous_retries, rand::thread_rng().gen());
-            if self.config.max_wait_ms == 0
+            if output_started
+                || self.config.max_wait_ms == 0
                 || previous_retries >= self.config.max_retries
                 || wait_ms > self.config.max_wait_ms.saturating_sub(progress.waited_ms)
             {

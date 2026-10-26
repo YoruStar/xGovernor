@@ -3,6 +3,7 @@ use agent_runtime_protocol::{
     AgentRuntime, RuntimeEvent, RuntimeExecutionContext, RuntimeStartRequest, RuntimeTurnRequest,
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,6 +15,7 @@ struct Reply {
     header: Option<String>,
     body: String,
     hang: bool,
+    truncated: bool,
 }
 impl Reply {
     fn limited(status: u16, header: Option<&str>) -> Self {
@@ -22,6 +24,7 @@ impl Reply {
             header: header.map(str::to_owned),
             body: json!({"error":{"message":"SENTINEL-BODY"}}).to_string(),
             hang: false,
+            truncated: false,
         }
     }
     fn success(api: &str, tool: bool, non_stream: bool, input: u64, output: u64) -> Self {
@@ -54,6 +57,7 @@ impl Reply {
             header: None,
             body,
             hang: false,
+            truncated: false,
         }
     }
 }
@@ -62,6 +66,8 @@ struct Endpoint {
     base: String,
     requests: Arc<Mutex<Vec<Value>>>,
     task: Arc<tokio::task::JoinHandle<()>>,
+    started: Instant,
+    terminal_at_ms: Arc<AtomicU64>,
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
@@ -76,8 +82,8 @@ impl Endpoint {
         let base = format!("http://{}/SENTINEL-URL/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let records = requests.clone();
+        let start = Instant::now();
         let task = tokio::spawn(async move {
-            let start = Instant::now();
             let mut index = 0usize;
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -129,14 +135,19 @@ impl Endpoint {
                     .header
                     .map(|v| format!("Retry-After: {v}\r\n"))
                     .unwrap_or_default();
-                let response = format!("HTTP/1.1 {} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{header}\r\n{}",reply.status, reply.body.len(),reply.body);
+                let length = reply.body.len() + if reply.truncated { 100 } else { 0 };
+                let response = format!("HTTP/1.1 {} Test\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\n{header}\r\n{}",reply.status,reply.body);
                 let _ = socket.write_all(response.as_bytes()).await;
+                records.lock().unwrap()[index - 1]["response_at_ms"] =
+                    json!(start.elapsed().as_millis() as u64);
             }
         });
         Self {
             base,
             requests,
             task: Arc::new(task),
+            started: start,
+            terminal_at_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -199,6 +210,10 @@ impl Session {
                 let terminal = event.is_terminal();
                 events.push(event);
                 if terminal {
+                    endpoint.terminal_at_ms.store(
+                        endpoint.started.elapsed().as_millis() as u64,
+                        Ordering::Relaxed,
+                    );
                     break;
                 }
             }
@@ -213,7 +228,7 @@ impl Session {
         let elapsed = started.elapsed().as_millis() as u64;
         evidence(
             label,
-            json!({"api_base":"local-scripted-endpoint","runtime_id":self.id,"turn_id":turn_id,"events":events,"requests":*endpoint.requests.lock().unwrap(),"elapsed_ms":elapsed}),
+            json!({"api_base":"local-scripted-endpoint","runtime_id":self.id,"turn_id":turn_id,"events":events,"requests":*endpoint.requests.lock().unwrap(),"elapsed_ms":elapsed,"terminal_at_ms":endpoint.terminal_at_ms.load(Ordering::Relaxed)}),
         );
         let raw = serde_json::to_string(&events).unwrap();
         for marker in ["SENTINEL-KEY", "SENTINEL-URL", "SENTINEL-BODY"] {
@@ -275,6 +290,21 @@ fn failure(events: &[RuntimeEvent], retryable: bool) -> &agent_runtime_protocol:
 }
 fn count(endpoint: &Endpoint, expected: usize) {
     assert_eq!(endpoint.requests.lock().unwrap().len(), expected);
+}
+fn prompt_failure(endpoint: &Endpoint, events: &[RuntimeEvent], input: u64, output: u64) {
+    failure(events, true);
+    let terminal = serde_json::to_value(events.last().unwrap()).unwrap();
+    assert_eq!(
+        terminal["usage"],
+        json!({"input_tokens":input,"output_tokens":output,"total_tokens":input+output})
+    );
+    let requests = endpoint.requests.lock().unwrap();
+    let response_at = requests.last().unwrap()["response_at_ms"].as_u64().unwrap();
+    let terminal_at = endpoint.terminal_at_ms.load(Ordering::Relaxed);
+    assert!(
+        terminal_at.saturating_sub(response_at) < 500,
+        "terminal at {terminal_at} ms, last response at {response_at} ms"
+    );
 }
 fn intervals(endpoint: &Endpoint) -> Vec<u64> {
     endpoint
@@ -341,6 +371,64 @@ async fn case(api: &str, label: &str, replies: Vec<Reply>) -> (Endpoint, Vec<Run
 }
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[tokio::test]
+async fn partial_stream_then_sdk_rate_limit_does_not_replay_output() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let api = "openai-completions";
+    for content in ["text", "reasoning", "tool"] {
+        let partial_text = "partial-fragment/".repeat(4);
+        let partial_reasoning = "partial-reasoning/".repeat(4);
+        let delta = match content {
+            "text" => json!({"content":partial_text}),
+            "reasoning" => json!({"reasoning_content":partial_reasoning}),
+            _ => {
+                json!({"tool_calls":[{"index":0,"id":"call_partial","type":"function","function":{"name":"file_read","arguments":"{\"file_path\":\"sample.txt\"}"}}]})
+            }
+        };
+        let mut partial = Reply::success(api, false, false, 100, 50);
+        partial.body = format!(
+            "data: {}\n\n",
+            json!({"id":"partial","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":delta,"finish_reason":null}]})
+        );
+        partial.truncated = true;
+        let endpoint = Endpoint::new(vec![
+            Reply::success(api, true, false, 2, 1),
+            partial,
+            Reply::limited(429, Some("1")),
+            Reply::success(api, false, false, 100, 50),
+        ])
+        .await;
+        let session = Session::new(api, &endpoint.base).await;
+        let events = session
+            .collect(&endpoint, &format!("partial-stream-{content}"), false)
+            .await;
+        count(&endpoint, 3);
+        identical(&endpoint, 1, 2);
+        assert!(endpoint.requests.lock().unwrap()[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("tool-result-marker"));
+        assert_eq!(failure(&events, true).details["retry_after_ms"], 1000);
+        prompt_failure(&endpoint, &events, 2, 1);
+        let tool_summary = format!(
+            r#"{{"type":"text","filePath":{},"content":"tool-result-marker","numLines":1,"startLine":1,"totalLines":1}}"#,
+            serde_json::to_string(&session.root.path().join("sample.txt")).unwrap()
+        );
+        let mut expected = vec![
+            json!({"kind":"tool_activity","activity_id":"call_mock","phase":"end","name":"file_read","status":"succeeded","summary":tool_summary,"ext":{"xiaoo":{"args_preview":"{\n  \"file_path\": \"sample.txt\"\n}"}}}),
+        ];
+        if content == "text" {
+            expected.push(json!({"kind":"output_delta","stream_id":"assistant","sequence":1,"delta":partial_text}));
+        } else if content == "reasoning" {
+            expected.push(json!({"kind":"extension","namespace":"xiaoo","payload":{"kind":"reasoning_delta","delta":partial_reasoning}}));
+        }
+        expected.push(json!({"kind":"failed","error":{"code":"xiaoo_runtime_error","message":"model rate limited","retryable":true,"details":{"retry_after_ms":1000}},"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}));
+        // Compare every event, including complete text, reasoning and tool payloads.
+        assert_eq!(serde_json::to_value(&events).unwrap(), json!(expected));
+        session.close().await;
+    }
+}
 
 #[tokio::test]
 async fn retry_counts_and_backoff_restart_for_each_model_request() {
@@ -410,6 +498,7 @@ async fn retry_wait_budget_spans_successful_model_requests() {
         let total = diagnostics_attempts(&events, &[1, 1], &endpoint);
         assert!((4000..=4800).contains(&total));
         assert!(total < 5000);
+        prompt_failure(&endpoint, &events, 2, 1);
     }
     config(None, None);
 }
@@ -480,6 +569,7 @@ async fn model_error_contract() {
                     header: None,
                     body: body.into(),
                     hang: false,
+                    truncated: false,
                 }],
             )
             .await;
@@ -654,7 +744,7 @@ async fn throttling_timing_and_bounds() {
         config(Some("10"), Some("10000"));
         let (endpoint, events) = case(api, "wait-limit", vec![Reply::limited(429, None)]).await;
         count(&endpoint, 3);
-        failure(&events, true);
+        prompt_failure(&endpoint, &events, 0, 0);
         interval(&endpoint, &[2000, 4000], false);
         config(None, None);
         let (endpoint, events) = case(api, "defaults", vec![Reply::limited(429, Some("1"))]).await;
@@ -724,7 +814,11 @@ async fn throttling_timing_and_bounds() {
                 count(&endpoint, 7);
                 interval(&endpoint, &[2000, 4000, 8000, 16000, 32000, 60000], false);
                 diagnostics(&events, 6, &endpoint);
-                intervals(&endpoint)
+                let waits: Vec<u64> = events.iter().filter_map(|event| match event {
+                    RuntimeEvent::Extension { payload, .. } if payload["kind"] == "model_rate_limit_retry" => Some(payload["wait_ms"].as_u64().unwrap()),
+                    _ => None,
+                }).collect();
+                json!({"api":api,"repeat":repeat,"wait_ms":waits,"interval_ms":intervals(&endpoint)})
             }));
         }
     }
@@ -732,7 +826,24 @@ async fn throttling_timing_and_bounds() {
     for job in jobs {
         samples.push(job.await.unwrap());
     }
-    assert!(samples.windows(2).any(|w| w[0][0] != w[1][0]));
+    for api in ["openai-responses", "openai-completions"] {
+        let path_samples: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample["api"] == api)
+            .collect();
+        assert_eq!(path_samples.len(), 5);
+        for tier in 0..5 {
+            assert!(
+                path_samples
+                    .windows(2)
+                    .any(|pair| pair[0]["wait_ms"][tier] != pair[1]["wait_ms"][tier]),
+                "no wait jitter for {api} tier {tier}"
+            );
+        }
+        assert!(path_samples
+            .iter()
+            .all(|sample| sample["wait_ms"][5] == 60000));
+    }
     evidence("cap-samples", json!(samples));
 }
 
@@ -756,6 +867,7 @@ async fn model_request_deadlines() {
                     header: None,
                     body: String::new(),
                     hang: true,
+                    truncated: false,
                 }],
             )
             .await;
