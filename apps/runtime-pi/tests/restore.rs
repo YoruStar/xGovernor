@@ -27,7 +27,7 @@ use session_protocol::{SessionEvent, SessionOpenRequest, SessionTurnOutcome, Ses
 use std::path::Path;
 use std::sync::Arc as StdArc;
 use tempfile::TempDir;
-use xgovernor_core::{SecurityContext, SessionDomainError, SessionStatus};
+use xgovernor_core::{SecurityContext, SessionApplication, SessionDomainError, SessionStatus};
 use xgovernor_runtime_pi::PiRuntime;
 
 /// Minimal valid `.jsonl` line pair matching `session_file.rs`'s validation
@@ -73,6 +73,46 @@ fn turn_request(text: &str) -> SessionTurnRequest {
     }
 }
 
+/// A completed-open restart starts after the acknowledged publication is durable.
+/// The visibility check waits on the same ID barrier as the publication worker;
+/// it also fails if confirmation left a cleanup fence instead of clearing it.
+async fn open_before_restart(
+    app: &SessionApplication,
+    repository: &support::MemoryRepository,
+    ctx: &SecurityContext,
+    case: &str,
+) {
+    let opened = app
+        .open(ctx, open_request())
+        .await
+        .expect("open must succeed against a real pi subprocess");
+    let before = repository.0.lock().unwrap().clone().unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.check_visible(ctx, &opened.runtime_id),
+    )
+    .await
+    .expect("open publication must finish")
+    .expect("the acknowledged session must be attachable before restart");
+    let persisted = repository.0.lock().unwrap().clone().unwrap();
+    assert_eq!(persisted.status, SessionStatus::Idle);
+    assert_eq!(persisted.last_error, None);
+    if let Ok(dir) = std::env::var("XGOVERNOR_TEST_EVIDENCE_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            Path::new(&dir).join(format!("pi-restart-{case}.json")),
+            serde_json::json!({
+                "marker_at_open_return": before.last_error,
+                "status_before_restart": format!("{:?}", persisted.status),
+                "marker_before_restart": persisted.last_error,
+                "publication_barrier_completed": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+}
+
 /// The core Phase 2 happy path: a `submit_turn` against a session whose
 /// adapter registry was wiped by a restart must transparently restore it
 /// (`ensure_runtime_attached`, `application.rs`) — replaying `start()` with
@@ -102,10 +142,7 @@ async fn restart_then_submit_turn_triggers_lazy_restoration_and_resumes_the_pers
             repository.clone(),
             workspace_root.clone(),
         );
-        app_a
-            .open(&ctx, open_request())
-            .await
-            .expect("open must succeed against a real pi subprocess");
+        open_before_restart(&app_a, &repository, &ctx, "resume").await;
     } // app_a (and runtime_a) dropped here: kill_on_drop kills the fake_pi
       // process, simulating a daemon restart. `managers` and `session_root`
       // outlive this scope, matching how a restart leaves the sandbox/ledger
@@ -239,10 +276,7 @@ async fn resume_fails_closed_and_persists_failure_when_the_provider_instance_is_
             repository.clone(),
             workspace_root.clone(),
         );
-        app_a
-            .open(&ctx, open_request())
-            .await
-            .expect("open must succeed against a real pi subprocess");
+        open_before_restart(&app_a, &repository, &ctx, "missing-provider").await;
     }
 
     let record = repository.0.lock().unwrap().clone().unwrap();
@@ -321,10 +355,7 @@ async fn close_after_restart_destroys_provider_without_spawning_pi() {
             repository.clone(),
             workspace_root.clone(),
         );
-        app_a
-            .open(&ctx, open_request())
-            .await
-            .expect("open must succeed against a real pi subprocess");
+        open_before_restart(&app_a, &repository, &ctx, "close").await;
     } // simulated restart: fake_pi killed, sandbox/ledger entry survives.
 
     let record = repository.0.lock().unwrap().clone().unwrap();
@@ -408,10 +439,7 @@ async fn restart_with_trailing_compaction_record_still_restores_the_session() {
             repository.clone(),
             workspace_root.clone(),
         );
-        app_a
-            .open(&ctx, open_request())
-            .await
-            .expect("open must succeed against a real pi subprocess");
+        open_before_restart(&app_a, &repository, &ctx, "compaction").await;
     } // simulated restart: fake_pi killed, sandbox/ledger entry survives.
 
     let record = repository
