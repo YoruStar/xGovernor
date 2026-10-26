@@ -346,6 +346,8 @@ const FORWARD_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// idempotency window's design envelope.
 const RECEIPT_WINDOW_CAP: usize = 64;
 
+const OPEN_PENDING: &str = "session open incomplete; cleanup required";
+
 /// In-memory turn gate: single active turn per session + bounded
 /// idempotency-receipt memory. Deliberately process-local (same posture as
 /// the in-memory `SessionRepository` and `SessionLeaseTable`): a daemon
@@ -745,7 +747,7 @@ impl SessionApplication {
                     });
                 }
             }
-            Self::require_completed_open(&record)?;
+            self.require_completed_open(&record).await?;
             self.ensure_runtime_attached(ctx, &record).await?;
             // `ensure_runtime_attached` already persisted a `running` ->
             // `idle` restoration fallback (§1.3); mirror it onto this local
@@ -982,6 +984,32 @@ impl SessionApplication {
                     let response = project_session(&record);
                     if delivery.send(Ok((response, acknowledge))).is_ok() && accepted.await.is_ok()
                     {
+                        // Clear the record marker only after the caller consumes
+                        // success. The journal additionally fences ambiguous saves.
+                        let mut confirmed = record.clone();
+                        confirmed.last_error = None;
+                        let _publication = application.snapshot_publication.lock().await;
+                        match application.records.save(confirmed).await {
+                            Ok(()) => {
+                                if application
+                                    .records
+                                    .delete_operation_intent(&Self::open_intent_id(
+                                        &record.runtime_id,
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    tracing::error!(
+                                        runtime_id = record.runtime_id,
+                                        "confirmed open journal retirement failed; close required"
+                                    );
+                                }
+                            }
+                            Err(_) => tracing::error!(
+                                runtime_id = record.runtime_id,
+                                "confirmed open publication uncertain; ownership retained"
+                            ),
+                        }
                         reservation.commit();
                     } else {
                         // The published record now owns the slot. Close releases it
@@ -994,22 +1022,10 @@ impl SessionApplication {
                             .await
                         {
                             Ok(_) => {}
-                            Err(_) => {
-                                let mut record = record;
-                                record.status = SessionStatus::Opening;
-                                record.last_error =
-                                    Some("disconnected open cleanup failed; close required".into());
-                                if application.records.save(record).await.is_err() {
-                                    tracing::error!(
-                                        runtime_id,
-                                        "failed to update abandoned session open record"
-                                    );
-                                }
-                                tracing::error!(
-                                    runtime_id,
-                                    "disconnected open cleanup failed; session requires recovery"
-                                );
-                            }
+                            Err(_) => tracing::error!(
+                                runtime_id,
+                                "incomplete open cleanup failed; durable ownership retained",
+                            ),
                         }
                     }
                 }
@@ -1070,7 +1086,7 @@ impl SessionApplication {
             llm: normalized.llm,
             lease: normalized.lease,
             lineage: None,
-            last_error: Some("session open incomplete; cleanup required".into()),
+            last_error: Some(OPEN_PENDING.into()),
             tenant_id: ctx.tenant_id().map(str::to_string),
             created_by: ctx.principal.clone(),
         };
@@ -1079,6 +1095,10 @@ impl SessionApplication {
         self.records.save(record.clone()).await?;
         reservation.commit();
         let provisioned = async {
+            self.records.save_operation_intent(
+                &Self::open_intent_id(&record.runtime_id),
+                serde_json::json!({"kind":"open","target":record.runtime_id,"runtime_kind":record.runtime.runtime_kind,"provider":provider_id}),
+            ).await?;
             let backend = manager
                 .start_instance(
                     record.runtime_id.clone(),
@@ -1105,8 +1125,9 @@ impl SessionApplication {
                 Err(SessionDomainError::UnsupportedCapability { .. }) => {}
                 Err(error) => return Err(error),
             }
+            // The durable journal remains a non-attachable marker across this
+            // save, caller acknowledgement, and any ambiguous save failure.
             record.status = SessionStatus::Idle;
-            record.last_error = None;
             let _publication = self.snapshot_publication.lock().await;
             self.records.save(record.clone()).await
         }
@@ -1122,10 +1143,6 @@ impl SessionApplication {
                 .finalize_closed_session(ctx, record.clone(), &record.runtime_id, None)
                 .await
             {
-                // The initial Opening row is already durable if this save fails.
-                if self.records.save(record).await.is_err() {
-                    tracing::error!("failed to update incomplete session open record");
-                }
                 tracing::error!("session open cleanup failed; active record retained");
                 return Err(cleanup_error);
             }
@@ -1676,9 +1693,14 @@ impl SessionApplication {
         record.updated_at_ms = now;
         if note.is_some() {
             record.last_error = note;
+        } else if record.last_error.as_deref() == Some(OPEN_PENDING) {
+            record.last_error = None;
         }
         let tenant_id = record.tenant_id.clone();
         self.records.save(record).await?;
+        self.records
+            .delete_operation_intent(&Self::open_intent_id(runtime_id))
+            .await?;
 
         if let Some(lease_table) = &self.lease_table {
             lease_table.remove(runtime_id).await;
@@ -2328,7 +2350,7 @@ impl SessionApplication {
             Some(self.snapshot_transactions.lock().await)
         };
         let mut record = self.lookup_session(ctx, &request.runtime_id).await?;
-        Self::require_completed_open(&record)?;
+        self.require_completed_open(&record).await?;
         self.check_lease_holder(&request.runtime_id, &request.lease)
             .await?;
         let _guard = self.claim_operation(&request.runtime_id)?;
@@ -2510,6 +2532,13 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionLoadRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
+        let runtime_id = request
+            .runtime_id
+            .clone()
+            .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
+        Self::require_non_empty_runtime_id(&runtime_id)?;
+        let _open = self.lock_open_publication(&runtime_id).await;
+        self.require_unused_runtime_id(ctx, &runtime_id).await?;
         let joint_checkpoint = self
             .records
             .get_joint_checkpoint(&request.checkpoint_id)
@@ -2547,10 +2576,6 @@ impl SessionApplication {
                     .unwrap_or_else(|| "runtime_default".to_string()),
             })
         });
-        let runtime_id = request
-            .runtime_id
-            .clone()
-            .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         let _deployment = request.deployment.clone();
         let _requested_capabilities = request.requested_capabilities.clone();
         if let Some(checkpoint) = joint_checkpoint {
@@ -2859,10 +2884,19 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionForkRequest,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
-        let _open = self.lock_open_publication(&request.parent_runtime_id).await;
+        let runtime_id = request
+            .runtime_id
+            .clone()
+            .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
+        Self::require_non_empty_runtime_id(&runtime_id)?;
+        Self::require_non_empty_runtime_id(&request.parent_runtime_id)?;
+        let _open = self
+            .lock_runtime_ids([request.parent_runtime_id.as_str(), runtime_id.as_str()])
+            .await;
+        self.require_unused_runtime_id(ctx, &runtime_id).await?;
         let _transaction = self.snapshot_transactions.lock().await;
         let mut parent = self.lookup_session(ctx, &request.parent_runtime_id).await?;
-        Self::require_completed_open(&parent)?;
+        self.require_completed_open(&parent).await?;
         Self::reject_joint_resource(&parent, "fork")?;
         self.check_lease_holder(&request.parent_runtime_id, &request.lease)
             .await?;
@@ -2897,10 +2931,6 @@ impl SessionApplication {
             });
         }
 
-        let runtime_id = request
-            .runtime_id
-            .clone()
-            .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         let conversation_id = request
             .conversation_id
             .clone()
@@ -3167,8 +3197,60 @@ impl SessionApplication {
         lock.lock_owned().await
     }
 
-    fn require_completed_open(record: &SessionRecord) -> Result<(), SessionDomainError> {
-        if record.status == SessionStatus::Opening && record.execution_backing.joint().is_none() {
+    async fn lock_runtime_ids<const N: usize>(
+        &self,
+        mut ids: [&str; N],
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        ids.sort_unstable();
+        let mut guards = Vec::new();
+        let mut previous = None;
+        for id in ids {
+            if previous != Some(id) {
+                guards.push(self.lock_open_publication(id).await);
+                previous = Some(id);
+            }
+        }
+        guards
+    }
+
+    async fn require_unused_runtime_id(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+    ) -> Result<(), SessionDomainError> {
+        if let Some(record) = self.records.get(runtime_id).await? {
+            if !ctx.owns(record.tenant_id.as_deref()) {
+                return Err(SessionDomainError::NotFound {
+                    runtime_id: runtime_id.into(),
+                });
+            }
+            return Err(SessionDomainError::Conflict {
+                message: "target runtime_id already has a session record".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn open_intent_id(runtime_id: &str) -> String {
+        format!("open:{runtime_id}")
+    }
+
+    async fn require_completed_open(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<(), SessionDomainError> {
+        if record.execution_backing.joint().is_none()
+            && (record.status == SessionStatus::Opening
+                || record.last_error.as_deref() == Some(OPEN_PENDING)
+                || self
+                    .records
+                    .operation_intents()
+                    .await?
+                    .iter()
+                    .any(|(id, body)| {
+                        id == &Self::open_intent_id(&record.runtime_id) && body["kind"] == "open"
+                    }))
+        {
             return Err(SessionDomainError::Unavailable {
                 message: "session open incomplete; close must finish cleanup before reuse".into(),
             });
@@ -3183,7 +3265,7 @@ impl SessionApplication {
     ) -> Result<SessionRecord, SessionDomainError> {
         let _open = self.lock_open_publication(runtime_id).await;
         let record = self.lookup_session(ctx, runtime_id).await?;
-        Self::require_completed_open(&record)?;
+        self.require_completed_open(&record).await?;
         Ok(record)
     }
 
@@ -3458,6 +3540,11 @@ impl SessionApplication {
         };
         let mut first_error = joint_error;
         for (id, mut body) in self.records.operation_intents().await? {
+            // Open ownership is retired only by acknowledged publication or
+            // confirmed close. Snapshot recovery must not remove its fence.
+            if body["kind"] == "open" {
+                continue;
+            }
             if body["retry_at_ms"].as_u64().unwrap_or(0) > self.clock.now_ms() {
                 continue;
             }

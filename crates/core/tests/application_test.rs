@@ -1764,6 +1764,14 @@ impl AgentRuntime for CountingRuntime {
 }
 
 struct SequencedIds(std::sync::atomic::AtomicU32);
+impl RuntimeIdGenerator for SequencedIds {
+    fn next_runtime_id(&self) -> String {
+        format!(
+            "runtime-{}",
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        )
+    }
+}
 
 impl TurnIdGenerator for SequencedIds {
     fn next_turn_id(&self) -> String {
@@ -2426,15 +2434,20 @@ async fn fork_counts_against_the_same_tenant_session_quota() {
         Arc::new(FixedTurnId),
     );
     let ctx = quota_tenant_ctx(1);
-    let fork_request = || SessionForkRequest {
-        parent_runtime_id: "runtime-1".into(),
-        runtime_id: None,
-        conversation_id: None,
-        sender_id: None,
-        workspace: None,
-        deployment: None,
-        requested_capabilities: Default::default(),
-        lease: Default::default(),
+    let sequence = std::cell::Cell::new(0);
+    let fork_request = || {
+        let id = sequence.get();
+        sequence.set(id + 1);
+        SessionForkRequest {
+            parent_runtime_id: "runtime-1".into(),
+            runtime_id: Some(format!("fork-{id}")),
+            conversation_id: None,
+            sender_id: None,
+            workspace: None,
+            deployment: None,
+            requested_capabilities: Default::default(),
+            lease: Default::default(),
+        }
     };
 
     application
@@ -3179,6 +3192,12 @@ struct DisconnectRepository {
 }
 #[async_trait]
 impl SessionRepository for DisconnectRepository {
+    async fn operation_intents(
+        &self,
+    ) -> Result<Vec<(String, serde_json::Value)>, SessionDomainError> {
+        self.inner.operation_intents().await
+    }
+
     async fn save_checkpoint(&self, record: CheckpointRecord) -> Result<(), SessionDomainError> {
         self.inner.save_checkpoint(record).await
     }
@@ -3190,6 +3209,11 @@ impl SessionRepository for DisconnectRepository {
         self.inner.save_operation_intent(id, body).await
     }
     async fn delete_operation_intent(&self, id: &str) -> Result<(), SessionDomainError> {
+        if self.gate.failing("delete_intent") {
+            return Err(SessionDomainError::Unavailable {
+                message: "journal delete failed".into(),
+            });
+        }
         self.inner.delete_operation_intent(id).await
     }
 
@@ -3198,6 +3222,15 @@ impl SessionRepository for DisconnectRepository {
     }
     async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
         let idle = record.status == SessionStatus::Idle;
+        let opening = record.status == SessionStatus::Opening;
+        if opening
+            && self.gate.used.load(std::sync::atomic::Ordering::SeqCst)
+            && self.gate.failing("opening_rewrite")
+        {
+            return Err(SessionDomainError::Unavailable {
+                message: "Opening rewrite failed".into(),
+            });
+        }
         if idle {
             self.gate.hit("save_before").await;
             if self.gate.failing("save_before") {
@@ -3212,6 +3245,9 @@ impl SessionRepository for DisconnectRepository {
             });
         }
         self.inner.save(record).await?;
+        if opening {
+            self.gate.hit("opening_saved").await;
+        }
         if idle {
             self.gate.hit("save_after").await;
             if self.gate.failing("save_after") {
@@ -3575,7 +3611,7 @@ impl OpenCleanupFixture {
             [("local".into(), manager.clone())].into_iter().collect(),
             records.clone(),
             Arc::new(FixedTurnId),
-            Arc::new(FixedTurnId),
+            Arc::new(SequencedIds(std::sync::atomic::AtomicU32::new(0))),
             Arc::new(SnapshotTestEnvironment),
             Arc::new(FixedTurnId),
         );
@@ -3587,6 +3623,19 @@ impl OpenCleanupFixture {
             manager,
             gate,
         }
+    }
+    fn application_with_records(&self, records: Arc<dyn SessionRepository>) -> SessionApplication {
+        SessionApplication::new(
+            self.runtime.clone(),
+            [("local".into(), self.manager.clone())]
+                .into_iter()
+                .collect(),
+            records,
+            Arc::new(FixedTurnId),
+            Arc::new(SequencedIds(std::sync::atomic::AtomicU32::new(0))),
+            Arc::new(SnapshotTestEnvironment),
+            Arc::new(FixedTurnId),
+        )
     }
     fn request(id: &str) -> SessionOpenRequest {
         serde_json::from_value(serde_json::json!({"runtime_id":id,"conversation_id":"test","sender_id":"test","workspace":{"kind":"git","url":"https://example.invalid/test.git"}})).unwrap()
@@ -3749,7 +3798,11 @@ async fn abandoned_open_retains_quota_until_cleanup_is_confirmed() {
             assert_eq!(
                 record.status,
                 if retained {
-                    SessionStatus::Opening
+                    if matches!(stage, "save_after" | "unread_delivery") {
+                        SessionStatus::Idle
+                    } else {
+                        SessionStatus::Opening
+                    }
                 } else {
                     SessionStatus::Closed
                 },
@@ -3779,6 +3832,18 @@ async fn abandoned_open_retains_quota_until_cleanup_is_confirmed() {
                         .await,
                     Err(SessionDomainError::Unavailable { .. })
                 ));
+                assert!(
+                    matches!(
+                        f.app
+                            .open(
+                                &ctx,
+                                OpenCleanupFixture::request("replacement-before-restore")
+                            )
+                            .await,
+                        Err(SessionDomainError::QuotaExceeded { .. })
+                    ),
+                    "{stage}/{cleanup}: running counter released quota before cleanup"
+                );
                 // Reconstruct the admission counter from the actual SQLite row.
                 f.app.restore_tenant_session_counts().await.unwrap();
                 assert!(
@@ -3824,7 +3889,7 @@ async fn abandoned_open_retains_quota_until_cleanup_is_confirmed() {
             assert!(f.runtime.live.lock().unwrap().is_empty());
             cleanup_evidence(
                 &format!("cleanup-{stage}-{cleanup}"),
-                serde_json::json!({"window":stage,"cleanup_failure":cleanup,"retained_until_cleanup":retained,"record_before_retry":format!("{:?}",record.status),"active_instances_before_retry":expected_instances,"runtime_alive_before_retry":alive,"quota_restored_from_sqlite":retained,"replacement_admitted_after_cleanup":true,"normal_open_counts":true,"final_instances":0}),
+                serde_json::json!({"window":stage,"cleanup_failure":cleanup,"retained_until_cleanup":retained,"record_before_retry":format!("{:?}",record.status),"active_instances_before_retry":expected_instances,"runtime_alive_before_retry":alive,"quota_rejected_before_restore":retained,"quota_restored_from_sqlite":retained,"replacement_admitted_after_cleanup":true,"normal_open_counts":true,"final_instances":0}),
             );
         }
     }
@@ -3856,4 +3921,325 @@ async fn ordinary_preflight_failure_releases_tenant_quota() {
         .await
         .unwrap();
     assert_eq!(f.manager.global_active_count(), 0);
+}
+
+#[tokio::test]
+async fn creation_targets_share_the_open_publication_barrier() {
+    use std::time::Duration;
+    for kind in ["load", "fork"] {
+        let f = OpenCleanupFixture::new("opening_saved");
+        let ctx = SecurityContext::tenant("creation", "test");
+        f.gate.used.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("parent"))
+            .await
+            .unwrap();
+        f.app.check_visible(&ctx, "parent").await.unwrap();
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("unrelated"))
+            .await
+            .unwrap();
+        f.app.check_visible(&ctx, "unrelated").await.unwrap();
+        let checkpoint = f
+            .app
+            .checkpoint(
+                &ctx,
+                serde_json::from_value(serde_json::json!({"runtime_id":"parent"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        f.gate
+            .used
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut opening = Box::pin(f.app.open(&ctx, OpenCleanupFixture::request("target")));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = f.gate.entered.acquire() => {}
+                result = &mut opening => panic!("open finished before allocation: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        let initial = f.records.get("target").await.unwrap().unwrap();
+        assert_eq!(initial.status, SessionStatus::Opening);
+        assert_eq!(f.manager.global_active_count(), 2);
+        let app = f.app.clone();
+        let other_ctx = ctx.clone();
+        let mut competing = Box::pin(async move {
+            if kind == "load" {
+                app.load_checkpoint(&other_ctx, serde_json::from_value(serde_json::json!({"checkpoint_id":checkpoint.checkpoint_id,"runtime_id":"target"})).unwrap()).await
+            } else {
+                app.fork(
+                    &other_ctx,
+                    serde_json::from_value(
+                        serde_json::json!({"parent_runtime_id":"parent","runtime_id":"target"}),
+                    )
+                    .unwrap(),
+                )
+                .await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut competing)
+                .await
+                .is_err(),
+            "{kind}: target bypassed the open barrier"
+        );
+        assert_eq!(f.records.get("target").await.unwrap(), Some(initial));
+        assert_eq!(f.manager.global_active_count(), 2);
+        // While the competing target is waiting, it must not own the global
+        // snapshot transaction and prevent an unrelated checkpoint.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            f.app.checkpoint(
+                &ctx,
+                serde_json::from_value(serde_json::json!({"runtime_id":"unrelated"})).unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        f.gate.proceed.add_permits(1);
+        let opened = tokio::time::timeout(Duration::from_secs(5), &mut opening)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.runtime_id, "target");
+        let error = tokio::time::timeout(Duration::from_secs(5), competing)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, SessionDomainError::Conflict { .. }),
+            "{kind}: {error:?}"
+        );
+        assert_eq!(
+            f.records
+                .get("target")
+                .await
+                .unwrap()
+                .unwrap()
+                .conversation_id,
+            "test"
+        );
+        assert_eq!(f.manager.global_active_count(), 3);
+        assert!(f.runtime.check_alive("target").await.unwrap());
+        f.app
+            .close(&ctx, "target", Default::default())
+            .await
+            .unwrap();
+        assert!(f.runtime.check_alive("parent").await.unwrap());
+        f.app
+            .close(&ctx, "parent", Default::default())
+            .await
+            .unwrap();
+        f.app
+            .close(&ctx, "unrelated", Default::default())
+            .await
+            .unwrap();
+        cleanup_evidence(
+            &format!("creation-barrier-{kind}"),
+            serde_json::json!({"competing_blocked":true,"opening_unchanged":true,"independent_checkpoint_completed":true,"target_conflict":true,"target_and_parent_preserved":true,"final_instances":f.manager.global_active_count()}),
+        );
+    }
+}
+
+#[tokio::test]
+async fn creation_targets_reject_existing_records_and_order_multiple_ids() {
+    use std::time::Duration;
+    let f = OpenCleanupFixture::new("never");
+    let ctx = SecurityContext::tenant("creation", "test");
+    f.app
+        .open(&ctx, OpenCleanupFixture::request("a"))
+        .await
+        .unwrap();
+    f.app
+        .open(&ctx, OpenCleanupFixture::request("z"))
+        .await
+        .unwrap();
+    let checkpoint = f
+        .app
+        .checkpoint(
+            &ctx,
+            serde_json::from_value(serde_json::json!({"runtime_id":"a"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let a = f.records.get("a").await.unwrap().unwrap();
+    for target in ["a", "z"] {
+        assert!(matches!(f.app.load_checkpoint(&ctx, serde_json::from_value(serde_json::json!({"checkpoint_id":checkpoint.checkpoint_id,"runtime_id":target})).unwrap()).await, Err(SessionDomainError::Conflict { .. })));
+    }
+    let fork_a = f.app.fork(
+        &ctx,
+        serde_json::from_value(serde_json::json!({"parent_runtime_id":"a","runtime_id":"z"}))
+            .unwrap(),
+    );
+    let fork_z = f.app.fork(
+        &ctx,
+        serde_json::from_value(serde_json::json!({"parent_runtime_id":"z","runtime_id":"a"}))
+            .unwrap(),
+    );
+    let (left, right) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(fork_a, fork_z)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(left, Err(SessionDomainError::Conflict { .. })));
+    assert!(matches!(right, Err(SessionDomainError::Conflict { .. })));
+    assert!(matches!(
+        f.app
+            .fork(
+                &ctx,
+                serde_json::from_value(
+                    serde_json::json!({"parent_runtime_id":"a","runtime_id":"a"})
+                )
+                .unwrap()
+            )
+            .await,
+        Err(SessionDomainError::Conflict { .. })
+    ));
+    let foreign = SecurityContext::tenant("foreign", "test");
+    assert!(matches!(
+        f.app
+            .load_checkpoint(
+                &foreign,
+                serde_json::from_value(
+                    serde_json::json!({"checkpoint_id":checkpoint.checkpoint_id,"runtime_id":"a"})
+                )
+                .unwrap()
+            )
+            .await,
+        Err(SessionDomainError::NotFound { .. })
+    ));
+    assert_eq!(f.records.get("a").await.unwrap(), Some(a));
+    f.app.close(&ctx, "a", Default::default()).await.unwrap();
+    assert!(matches!(
+        f.app
+            .load_checkpoint(
+                &ctx,
+                serde_json::from_value(
+                    serde_json::json!({"checkpoint_id":checkpoint.checkpoint_id,"runtime_id":"a"})
+                )
+                .unwrap()
+            )
+            .await,
+        Err(SessionDomainError::Conflict { .. })
+    ));
+    f.app.close(&ctx, "z", Default::default()).await.unwrap();
+    cleanup_evidence(
+        "creation-target-checks",
+        serde_json::json!({"existing_targets_rejected":true,"opposing_ids_completed":true,"same_parent_target_rejected":true,"foreign_target_not_found":true,"closed_target_not_overwritten":true}),
+    );
+}
+
+#[tokio::test]
+async fn incomplete_open_fence_survives_combined_failures_and_reopen() {
+    use std::time::Duration;
+    for stage in ["save_after", "unread_delivery"] {
+        for cleanup in ["runtime_stop", "provider_delete", "save_closed"] {
+            let f = OpenCleanupFixture::new("save_after");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sessions.sqlite");
+            let durable = Arc::new(SqliteSessionRepository::open(&path).unwrap());
+            let records = Arc::new(DisconnectRepository {
+                inner: durable.clone(),
+                gate: f.gate.clone(),
+            });
+            let app = f.application_with_records(records.clone());
+            let ctx = SecurityContext::tenant("fence", "test").with_quota(TenantQuota {
+                max_sessions: Some(1),
+                ..Default::default()
+            });
+            f.gate
+                .failures
+                .lock()
+                .unwrap()
+                .extend([cleanup, "opening_rewrite"]);
+            if stage == "save_after" {
+                f.gate.failures.lock().unwrap().insert("save_after");
+            }
+            let mut opening = Box::pin(app.open(&ctx, OpenCleanupFixture::request("pending")));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    _ = f.gate.entered.acquire() => {}
+                    result = &mut opening => panic!("completed before publication: {result:?}"),
+                }
+            })
+            .await
+            .unwrap();
+            if stage == "unread_delivery" {
+                f.gate.proceed.add_permits(1);
+                let mut visible = Box::pin(app.check_visible(&ctx, "pending"));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), &mut visible)
+                        .await
+                        .is_err()
+                );
+            }
+            drop(opening);
+            f.gate.proceed.add_permits(1);
+            let _ = tokio::time::timeout(Duration::from_secs(5), app.check_alive(&ctx, "pending"))
+                .await
+                .unwrap()
+                .unwrap();
+            let record = records.get("pending").await.unwrap().unwrap();
+            assert_eq!(record.status, SessionStatus::Idle);
+            assert!(
+                matches!(
+                    app.open(&ctx, OpenCleanupFixture::request("pending")).await,
+                    Err(SessionDomainError::Unavailable { .. })
+                ),
+                "{stage}/{cleanup}: attached an incomplete open"
+            );
+            assert!(matches!(
+                app.open(&ctx, OpenCleanupFixture::request("replacement"))
+                    .await,
+                Err(SessionDomainError::QuotaExceeded { .. })
+            ));
+            let reopened = Arc::new(SqliteSessionRepository::open(&path).unwrap());
+            let restored = f.application_with_records(reopened.clone());
+            restored.restore_tenant_session_counts().await.unwrap();
+            restored.reconcile_snapshot_intents().await.unwrap();
+            assert!(reopened
+                .operation_intents()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(_, b)| b["kind"] == "open"));
+            assert!(matches!(
+                restored
+                    .open(&ctx, OpenCleanupFixture::request("pending"))
+                    .await,
+                Err(SessionDomainError::Unavailable { .. })
+            ));
+            assert!(matches!(
+                restored.check_visible(&ctx, "pending").await,
+                Err(SessionDomainError::Unavailable { .. })
+            ));
+            assert!(matches!(
+                restored
+                    .open(&ctx, OpenCleanupFixture::request("replacement"))
+                    .await,
+                Err(SessionDomainError::QuotaExceeded { .. })
+            ));
+            f.gate.failures.lock().unwrap().clear();
+            restored
+                .close(&ctx, "pending", Default::default())
+                .await
+                .unwrap();
+            assert!(reopened.operation_intents().await.unwrap().is_empty());
+            restored
+                .open(&ctx, OpenCleanupFixture::request("replacement"))
+                .await
+                .unwrap();
+            restored
+                .close(&ctx, "replacement", Default::default())
+                .await
+                .unwrap();
+            cleanup_evidence(
+                &format!("durable-fence-{stage}-{cleanup}"),
+                serde_json::json!({"database_state":"idle","pending_intent_retained":true,"attachment_rejected_before_restart":true,"quota_rejected_before_restore":true,"database_reopened":true,"attachment_rejected_after_restart":true,"quota_rejected_after_restore":true,"close_retry_succeeded":true,"final_instances":f.manager.global_active_count()}),
+            );
+        }
+    }
 }
