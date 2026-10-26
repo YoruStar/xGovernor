@@ -1964,26 +1964,6 @@ impl SessionRepository for MapRepository {
             limit,
         ))
     }
-
-    async fn active_session_counts_by_tenant(
-        &self,
-    ) -> Result<HashMap<String, usize>, SessionDomainError> {
-        let records = self.0.lock().await;
-        let mut counts = HashMap::new();
-        for record in records.values().filter(|record| {
-            record.tenant_id.is_some()
-                && matches!(
-                    record.status,
-                    SessionStatus::Opening
-                        | SessionStatus::Idle
-                        | SessionStatus::Running
-                        | SessionStatus::Paused
-                )
-        }) {
-            *counts.entry(record.tenant_id.clone().unwrap()).or_insert(0) += 1;
-        }
-        Ok(counts)
-    }
 }
 
 /// Fails `start` exactly once, then succeeds on every subsequent call —
@@ -3209,12 +3189,19 @@ impl SessionRepository for DisconnectRepository {
         self.inner.save_operation_intent(id, body).await
     }
     async fn delete_operation_intent(&self, id: &str) -> Result<(), SessionDomainError> {
+        self.gate.hit("delete_intent").await;
         if self.gate.failing("delete_intent") {
             return Err(SessionDomainError::Unavailable {
                 message: "journal delete failed".into(),
             });
         }
-        self.inner.delete_operation_intent(id).await
+        self.inner.delete_operation_intent(id).await?;
+        if self.gate.failing("delete_intent_after") {
+            return Err(SessionDomainError::Unavailable {
+                message: "journal delete committed but acknowledgement failed".into(),
+            });
+        }
+        Ok(())
     }
 
     async fn get(&self, id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
@@ -3223,6 +3210,16 @@ impl SessionRepository for DisconnectRepository {
     async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
         let idle = record.status == SessionStatus::Idle;
         let opening = record.status == SessionStatus::Opening;
+        let closed = record.status == SessionStatus::Closed;
+        let confirmed = idle && record.last_error.is_none();
+        if confirmed {
+            self.gate.hit("confirmation_before").await;
+            if self.gate.failing("confirmation_before") {
+                return Err(SessionDomainError::Unavailable {
+                    message: "confirmation save failed".into(),
+                });
+            }
+        }
         if opening
             && self.gate.used.load(std::sync::atomic::Ordering::SeqCst)
             && self.gate.failing("opening_rewrite")
@@ -3245,6 +3242,19 @@ impl SessionRepository for DisconnectRepository {
             });
         }
         self.inner.save(record).await?;
+        if closed && self.gate.failing("save_closed_after") {
+            return Err(SessionDomainError::Unavailable {
+                message: "Closed save committed but acknowledgement failed".into(),
+            });
+        }
+        if confirmed {
+            self.gate.hit("confirmation_after").await;
+            if self.gate.failing("confirmation_after") {
+                return Err(SessionDomainError::Unavailable {
+                    message: "confirmation save committed but acknowledgement failed".into(),
+                });
+            }
+        }
         if opening {
             self.gate.hit("opening_saved").await;
         }
@@ -4241,5 +4251,245 @@ async fn incomplete_open_fence_survives_combined_failures_and_reopen() {
                 serde_json::json!({"database_state":"idle","pending_intent_retained":true,"attachment_rejected_before_restart":true,"quota_rejected_before_restore":true,"database_reopened":true,"attachment_rejected_after_restart":true,"quota_rejected_after_restore":true,"close_retry_succeeded":true,"final_instances":f.manager.global_active_count()}),
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn closed_open_intent_restores_quota_and_repeated_close_preserves_siblings() {
+    use std::time::Duration;
+    let f = OpenCleanupFixture::new("save_after");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quota.sqlite");
+    let records = Arc::new(DisconnectRepository {
+        inner: Arc::new(SqliteSessionRepository::open(&path).unwrap()),
+        gate: f.gate.clone(),
+    });
+    let app = f.application_with_records(records.clone());
+    let ctx = SecurityContext::tenant("closed-intent", "test").with_quota(TenantQuota {
+        max_sessions: Some(1),
+        ..Default::default()
+    });
+    f.gate.failures.lock().unwrap().insert("delete_intent");
+    let mut opening = Box::pin(app.open(&ctx, OpenCleanupFixture::request("a")));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! { _ = f.gate.entered.acquire() => {}, result = &mut opening => panic!("completed before gate: {result:?}") }
+    }).await.unwrap();
+    drop(opening);
+    f.gate.proceed.add_permits(1);
+    app.check_alive(&ctx, "a").await.unwrap();
+    assert!(f
+        .gate
+        .failures_hit
+        .lock()
+        .unwrap()
+        .contains("delete_intent"));
+    assert_eq!(
+        records.get("a").await.unwrap().unwrap().status,
+        SessionStatus::Closed
+    );
+    assert!(matches!(
+        app.open(&ctx, OpenCleanupFixture::request("b-running"))
+            .await,
+        Err(SessionDomainError::QuotaExceeded { .. })
+    ));
+    let reopened = Arc::new(SqliteSessionRepository::open(&path).unwrap());
+    let restored = f.application_with_records(reopened.clone());
+    restored.restore_tenant_session_counts().await.unwrap();
+    let restored_count = reopened
+        .active_session_counts_by_tenant()
+        .await
+        .unwrap()
+        .get("closed-intent")
+        .copied()
+        .unwrap_or(0);
+    let b = restored.open(&ctx, OpenCleanupFixture::request("b")).await;
+    let b_rejected_before_cleanup = matches!(b, Err(SessionDomainError::QuotaExceeded { .. }));
+    // Follow through even on an undercounting implementation: if B was already
+    // admitted, retrying A must still never release B's slot.
+    f.gate.failures.lock().unwrap().clear();
+    restored.close(&ctx, "a", Default::default()).await.unwrap();
+    if b_rejected_before_cleanup {
+        restored
+            .open(&ctx, OpenCleanupFixture::request("b"))
+            .await
+            .unwrap();
+    } else {
+        b.unwrap();
+    }
+    restored.close(&ctx, "a", Default::default()).await.unwrap();
+    restored.reclaim(&ctx, "a").await.unwrap();
+    let c = restored.open(&ctx, OpenCleanupFixture::request("c")).await;
+    let c_rejected = matches!(c, Err(SessionDomainError::QuotaExceeded { .. }));
+    cleanup_evidence(
+        "closed-intent-quota",
+        serde_json::json!({"closed_with_intent":true,"restored_count":restored_count,"b_rejected_until_a_retires":b_rejected_before_cleanup,"c_rejected_after_repeated_close_a":c_rejected}),
+    );
+    if c.is_ok() {
+        restored.close(&ctx, "c", Default::default()).await.unwrap();
+    }
+    restored.close(&ctx, "b", Default::default()).await.unwrap();
+    assert!(
+        b_rejected_before_cleanup,
+        "Closed plus open intent must still own quota after restore"
+    );
+    assert!(c_rejected, "retry close released a sibling session's quota");
+    assert_eq!(restored_count, 1);
+}
+
+async fn confirmation_failure_keeps_quota(fault: &'static str, marker_cleared: bool) {
+    use std::time::Duration;
+    let f = OpenCleanupFixture::new(fault);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("confirmation.sqlite");
+    let records = Arc::new(DisconnectRepository {
+        inner: Arc::new(SqliteSessionRepository::open(&path).unwrap()),
+        gate: f.gate.clone(),
+    });
+    let app = f.application_with_records(records.clone());
+    let ctx = SecurityContext::tenant("confirmation", "test").with_quota(TenantQuota {
+        max_sessions: Some(1),
+        ..Default::default()
+    });
+    f.gate.failures.lock().unwrap().insert(fault);
+    // The caller consumes success before the selected confirmation write.
+    app.open(&ctx, OpenCleanupFixture::request("a"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), f.gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    f.gate.proceed.add_permits(1);
+    app.check_alive(&ctx, "a").await.unwrap();
+    assert!(f.gate.failures_hit.lock().unwrap().contains(fault));
+    let record = records.get("a").await.unwrap().unwrap();
+    assert_eq!(record.status, SessionStatus::Idle);
+    assert_eq!(record.last_error.is_none(), marker_cleared);
+    assert!(records
+        .operation_intents()
+        .await
+        .unwrap()
+        .iter()
+        .any(|(id, b)| id == "open:a" && b["kind"] == "open"));
+    assert!(matches!(
+        app.open(&ctx, OpenCleanupFixture::request("a")).await,
+        Err(SessionDomainError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        app.open(&ctx, OpenCleanupFixture::request("b-running"))
+            .await,
+        Err(SessionDomainError::QuotaExceeded { .. })
+    ));
+    let reopened = Arc::new(SqliteSessionRepository::open(&path).unwrap());
+    let recovery_records = Arc::new(DisconnectRepository {
+        inner: reopened.clone(),
+        gate: f.gate.clone(),
+    });
+    let restored = f.application_with_records(recovery_records);
+    restored.restore_tenant_session_counts().await.unwrap();
+    assert_eq!(
+        reopened
+            .active_session_counts_by_tenant()
+            .await
+            .unwrap()
+            .get("confirmation"),
+        Some(&1)
+    );
+    assert!(matches!(
+        restored.open(&ctx, OpenCleanupFixture::request("a")).await,
+        Err(SessionDomainError::Unavailable { .. })
+    ));
+    assert!(matches!(
+        restored
+            .open(&ctx, OpenCleanupFixture::request("b-reopened"))
+            .await,
+        Err(SessionDomainError::QuotaExceeded { .. })
+    ));
+    if fault == "delete_intent" {
+        assert!(restored.close(&ctx, "a", Default::default()).await.is_err());
+        assert_eq!(
+            reopened.get("a").await.unwrap().unwrap().status,
+            SessionStatus::Closed
+        );
+        assert_eq!(
+            reopened
+                .active_session_counts_by_tenant()
+                .await
+                .unwrap()
+                .get("confirmation"),
+            Some(&1)
+        );
+        assert!(matches!(
+            restored
+                .open(&ctx, OpenCleanupFixture::request("still-blocked"))
+                .await,
+            Err(SessionDomainError::QuotaExceeded { .. })
+        ));
+    }
+    f.gate.failures.lock().unwrap().clear();
+    restored.close(&ctx, "a", Default::default()).await.unwrap();
+    assert!(reopened.operation_intents().await.unwrap().is_empty());
+    restored
+        .open(&ctx, OpenCleanupFixture::request("b"))
+        .await
+        .unwrap();
+    restored.close(&ctx, "a", Default::default()).await.unwrap();
+    assert!(matches!(
+        restored.open(&ctx, OpenCleanupFixture::request("c")).await,
+        Err(SessionDomainError::QuotaExceeded { .. })
+    ));
+    restored.close(&ctx, "b", Default::default()).await.unwrap();
+    assert_eq!(f.manager.global_active_count(), 0);
+    cleanup_evidence(
+        &format!("confirmation-{fault}"),
+        serde_json::json!({"caller_consumed_success":true,"fault_hit":true,"record_marker_cleared":marker_cleared,"intent_retained":true,"attachment_rejected_running_and_reopened":true,"quota_rejected_running_and_reopened":true,"close_releases_only_once":true}),
+    );
+}
+
+#[tokio::test]
+async fn confirmation_save_failures_retain_quota_and_block_attachment_after_reopen() {
+    confirmation_failure_keeps_quota("confirmation_before", false).await;
+    confirmation_failure_keeps_quota("confirmation_after", true).await;
+}
+
+#[tokio::test]
+async fn only_open_intent_blocks_attachment_and_retires_once_after_reopen() {
+    confirmation_failure_keeps_quota("delete_intent", true).await;
+}
+
+#[tokio::test]
+async fn committed_close_errors_update_only_their_own_quota_slot() {
+    for fault in ["save_closed_after", "delete_intent_after"] {
+        let f = OpenCleanupFixture::new("never");
+        let ctx = SecurityContext::tenant("ambiguous-close", "test").with_quota(TenantQuota {
+            max_sessions: Some(1),
+            ..Default::default()
+        });
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("a"))
+            .await
+            .unwrap();
+        f.app.check_visible(&ctx, "a").await.unwrap();
+        f.gate.failures.lock().unwrap().insert(fault);
+        assert!(f.app.close(&ctx, "a", Default::default()).await.is_err());
+        assert!(f.gate.failures_hit.lock().unwrap().contains(fault));
+        // Both durable predicates are false despite the acknowledgement error.
+        assert!(f.records.quota_session_owners().await.unwrap().is_empty());
+        f.gate.failures.lock().unwrap().clear();
+        f.app
+            .open(&ctx, OpenCleanupFixture::request("b"))
+            .await
+            .unwrap();
+        f.app.close(&ctx, "a", Default::default()).await.unwrap();
+        assert!(matches!(
+            f.app.open(&ctx, OpenCleanupFixture::request("c")).await,
+            Err(SessionDomainError::QuotaExceeded { .. })
+        ));
+        f.app.close(&ctx, "b", Default::default()).await.unwrap();
+        cleanup_evidence(
+            &format!("quota-transition-{fault}"),
+            serde_json::json!({"committed_failure_observed":true,"replacement_admitted_after_nonholding_transition":true,"repeated_close_preserves_replacement":true}),
+        );
     }
 }

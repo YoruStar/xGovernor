@@ -827,39 +827,19 @@ impl SessionRepository for SqliteSessionRepository {
         result.map_err(|error| internal_error(format!("sqlite checkpoint list failed: {error}")))
     }
 
-    async fn active_session_counts_by_tenant(
-        &self,
-    ) -> Result<HashMap<String, usize>, SessionDomainError> {
+    async fn quota_session_owners(&self) -> Result<HashMap<String, String>, SessionDomainError> {
         let conn = self.conn.clone();
-        let result =
-            tokio::task::spawn_blocking(move || -> Result<HashMap<String, usize>, String> {
-                let conn = conn
-                    .lock()
-                    .map_err(|_| "sqlite session repository lock poisoned".to_string())?;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT tenant_id, COUNT(*) FROM (SELECT tenant_id,status FROM sessions UNION ALL SELECT tenant_id,status FROM joint_sessions) \
-                 WHERE tenant_id IS NOT NULL AND status IN ('opening','idle','running','paused') \
-                 GROUP BY tenant_id",
-                    )
-                    .map_err(|error| error.to_string())?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                    })
-                    .map_err(|error| error.to_string())?;
-                let mut counts = HashMap::new();
-                for row in rows {
-                    let (tenant_id, count) = row.map_err(|error| error.to_string())?;
-                    counts.insert(tenant_id, count.max(0) as usize);
-                }
-                Ok(counts)
-            })
-            .await
-            .map_err(|error| {
-                internal_error(format!("sqlite quota restore task panicked: {error}"))
-            })?;
-        result.map_err(|error| internal_error(format!("sqlite quota restore failed: {error}")))
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| internal_error("sqlite session repository lock poisoned"))?;
+            let mut stmt = conn.prepare(
+                "SELECT runtime_id, tenant_id FROM (SELECT runtime_id,tenant_id,status FROM sessions UNION ALL SELECT runtime_id,tenant_id,status FROM joint_sessions) AS session \
+                 WHERE tenant_id IS NOT NULL AND (status NOT IN ('closed','failed') OR EXISTS \
+                 (SELECT 1 FROM snapshot_operations WHERE id = 'open:' || session.runtime_id AND json_extract(body,'$.kind') = 'open'))"
+            ).map_err(|e| internal_error(e.to_string()))?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| internal_error(e.to_string()))?;
+            rows.map(|row| row.map_err(|e| internal_error(e.to_string()))).collect()
+        }).await.map_err(|e| internal_error(e.to_string()))?
     }
 
     /// Two indexed queries (COUNT then SELECT...LIMIT) inside one
@@ -1172,6 +1152,52 @@ mod tests {
         let counts = repo.active_session_counts_by_tenant().await.unwrap();
         assert_eq!(counts.get("tenant-a"), Some(&2));
         assert!(!counts.contains_key("admin"));
+    }
+
+    #[tokio::test]
+    async fn quota_holders_include_terminal_open_intents_without_double_counting() {
+        let repo = SqliteSessionRepository::open_in_memory().unwrap();
+        for (id, status) in [
+            ("active", SessionStatus::Idle),
+            ("closed", SessionStatus::Closed),
+            ("failed", SessionStatus::Failed),
+        ] {
+            let mut record = sample_record(id);
+            record.status = status;
+            record.tenant_id = Some("quota-owner".into());
+            repo.save(record).await.unwrap();
+            repo.save_operation_intent(
+                &format!("open:{id}"),
+                serde_json::json!({"kind":"open","target":id}),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            repo.active_session_counts_by_tenant()
+                .await
+                .unwrap()
+                .get("quota-owner"),
+            Some(&3)
+        );
+        assert_eq!(repo.quota_session_owners().await.unwrap().len(), 3);
+        repo.delete_operation_intent("open:active").await.unwrap();
+        assert_eq!(
+            repo.active_session_counts_by_tenant()
+                .await
+                .unwrap()
+                .get("quota-owner"),
+            Some(&3)
+        );
+        repo.delete_operation_intent("open:closed").await.unwrap();
+        repo.delete_operation_intent("open:failed").await.unwrap();
+        assert_eq!(
+            repo.active_session_counts_by_tenant()
+                .await
+                .unwrap()
+                .get("quota-owner"),
+            Some(&1)
+        );
     }
 
     #[tokio::test]

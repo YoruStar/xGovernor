@@ -28,7 +28,7 @@ use session_protocol::{
     SessionExecRequest, SessionExecResult, SessionFileReadRequest, SessionFileReadResult,
     SessionFileWriteRequest, SessionFileWriteResult,
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 use xgovernor_manager::InstanceManager;
@@ -448,6 +448,16 @@ impl TurnGate {
     }
 }
 
+fn has_open_intent(intents: &[(String, serde_json::Value)], runtime_id: &str) -> bool {
+    intents
+        .iter()
+        .any(|(id, body)| id == &format!("open:{runtime_id}") && body["kind"] == "open")
+}
+
+fn holds_session_quota(record: &SessionRecord, open_pending: bool) -> bool {
+    !matches!(record.status, SessionStatus::Closed | SessionStatus::Failed) || open_pending
+}
+
 #[derive(Clone)]
 pub struct SessionApplication {
     runtimes: Arc<BTreeMap<String, RuntimeRegistration>>,
@@ -468,14 +478,15 @@ pub struct SessionApplication {
     snapshot_transactions: Arc<tokio::sync::Mutex<()>>,
     snapshot_publication: Arc<tokio::sync::Mutex<()>>,
     open_publications: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
-    /// tenant_id → count of sessions currently open for that tenant.
-    tenant_sessions: Arc<Mutex<HashMap<String, usize>>>,
+    /// tenant_id → runtime IDs holding quota, including in-flight admission.
+    tenant_sessions: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
 }
 
 /// Rolls back admission when an open future disappears before publication.
 struct OpenReservation {
     application: SessionApplication,
     tenant_id: Option<String>,
+    runtime_id: String,
 }
 
 impl OpenReservation {
@@ -487,7 +498,8 @@ impl OpenReservation {
 impl Drop for OpenReservation {
     fn drop(&mut self) {
         if let Some(tenant_id) = &self.tenant_id {
-            self.application.release_tenant_session(tenant_id);
+            self.application
+                .release_tenant_session(tenant_id, &self.runtime_id);
         }
     }
 }
@@ -647,11 +659,15 @@ impl SessionApplication {
     }
 
     /// Rebuild the in-memory admission counter from durable active session
-    /// rows. Assembly must call this before serving requests and fail closed
+    /// rows or open intents. Assembly must call this before serving requests and fail closed
     /// if it fails; otherwise a daemon restart would temporarily reset every
     /// tenant's `max_sessions` usage to zero.
     pub async fn restore_tenant_session_counts(&self) -> Result<(), SessionDomainError> {
-        let counts = self.records.active_session_counts_by_tenant().await?;
+        let owners = self.records.quota_session_owners().await?;
+        let mut counts: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (runtime_id, tenant_id) in owners {
+            counts.entry(tenant_id).or_default().insert(runtime_id);
+        }
         let mut current = self
             .tenant_sessions
             .lock()
@@ -665,35 +681,59 @@ impl SessionApplication {
     /// `limit` is `None`: tenant configuration can be hot-reloaded, and a
     /// later close must never decrement some other restored session merely
     /// because this session was opened while quota was unlimited.
-    fn reserve_tenant_session(&self, tenant_id: &str, limit: Option<u32>) -> Result<(), u32> {
+    fn reserve_tenant_session(
+        &self,
+        tenant_id: &str,
+        runtime_id: &str,
+        limit: Option<u32>,
+    ) -> Result<(), u32> {
         let mut counts = self
             .tenant_sessions
             .lock()
             .expect("tenant session counter lock poisoned");
-        let current = counts.get(tenant_id).copied().unwrap_or(0);
+        let current = counts.get(tenant_id).map_or(0, BTreeSet::len);
         if let Some(limit) = limit {
             if current >= limit as usize {
                 return Err(limit);
             }
         }
-        *counts.entry(tenant_id.to_string()).or_insert(0) += 1;
+        counts
+            .entry(tenant_id.to_string())
+            .or_default()
+            .insert(runtime_id.into());
         Ok(())
     }
 
-    /// Release one tracked active-session slot. A missing or already-zero
-    /// entry is a no-op, which keeps rollback and legacy-record close paths
-    /// safe.
-    fn release_tenant_session(&self, tenant_id: &str) {
+    /// Release this runtime ID's tracked slot once. An already-retired ID
+    /// never decrements another session's quota.
+    fn release_tenant_session(&self, tenant_id: &str, runtime_id: &str) {
         let mut counts = self
             .tenant_sessions
             .lock()
             .expect("tenant session counter lock poisoned");
         if let Some(count) = counts.get_mut(tenant_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+            count.remove(runtime_id);
+            if count.is_empty() {
                 counts.remove(tenant_id);
             }
         }
+    }
+
+    async fn reconcile_tenant_session_slot(
+        &self,
+        tenant_id: &str,
+        runtime_id: &str,
+    ) -> Result<(), SessionDomainError> {
+        let pending = has_open_intent(&self.records.operation_intents().await?, runtime_id);
+        let holds = self
+            .records
+            .get(runtime_id)
+            .await?
+            .map_or(pending, |record| holds_session_quota(&record, pending));
+        if !holds {
+            self.release_tenant_session(tenant_id, runtime_id);
+        }
+        Ok(())
     }
 
     /// Thin audit-logging wrapper (`docs/tenancy_design.md` §6) around
@@ -923,7 +963,7 @@ impl SessionApplication {
 
         let tenant_id_for_quota = ctx.tenant_id().map(str::to_string);
         if let Some(tenant_id) = &tenant_id_for_quota {
-            self.reserve_tenant_session(tenant_id, ctx.quota.max_sessions)
+            self.reserve_tenant_session(tenant_id, &runtime_id, ctx.quota.max_sessions)
                 .map_err(|limit| SessionDomainError::QuotaExceeded {
                     scope: "sessions".to_string(),
                     limit,
@@ -933,6 +973,7 @@ impl SessionApplication {
         let reservation = OpenReservation {
             application: self.clone(),
             tenant_id: tenant_id_for_quota,
+            runtime_id: runtime_id.clone(),
         };
 
         // LLM connectivity probe: abort the session open *before* the sandbox
@@ -1092,8 +1133,16 @@ impl SessionApplication {
         };
         // Persist ownership before allocating resources. Even an export or final
         // save failure then has an active record from which close can retry.
-        self.records.save(record.clone()).await?;
+        // Retain admission across an ambiguous first save as well. If no row
+        // was written, the shared predicate proves the slot can be rolled back.
         reservation.commit();
+        if let Err(error) = self.records.save(record.clone()).await {
+            if let Some(tenant_id) = &record.tenant_id {
+                self.reconcile_tenant_session_slot(tenant_id, &record.runtime_id)
+                    .await?;
+            }
+            return Err(error);
+        }
         let provisioned = async {
             self.records.save_operation_intent(
                 &Self::open_intent_id(&record.runtime_id),
@@ -1619,7 +1668,13 @@ impl SessionApplication {
         // legitimate `Closed`/`Failed` with a second close — treat "already
         // terminal" as a no-op success, since the desired end state (not left
         // dangling as active) already holds.
-        if matches!(record.status, SessionStatus::Closed | SessionStatus::Failed) {
+        if !holds_session_quota(
+            &record,
+            has_open_intent(&self.records.operation_intents().await?, runtime_id),
+        ) {
+            if let Some(tenant_id) = &record.tenant_id {
+                self.release_tenant_session(tenant_id, runtime_id);
+            }
             return Ok(SessionControlResponse {
                 runtime_id: runtime_id.to_string(),
                 status: crate::projection::project_status(record.status),
@@ -1643,6 +1698,25 @@ impl SessionApplication {
     /// was force-closed; `close` passes `None` and leaves any prior error
     /// untouched.
     async fn finalize_closed_session(
+        &self,
+        ctx: &SecurityContext,
+        record: SessionRecord,
+        runtime_id: &str,
+        note: Option<String>,
+    ) -> Result<SessionControlResponse, SessionDomainError> {
+        let tenant_id = record.tenant_id.clone();
+        let result = self
+            .cleanup_closed_session(ctx, record, runtime_id, note)
+            .await;
+        if let Some(tenant_id) = tenant_id {
+            // Re-read even after an error: durable writes may have committed.
+            self.reconcile_tenant_session_slot(&tenant_id, runtime_id)
+                .await?;
+        }
+        result
+    }
+
+    async fn cleanup_closed_session(
         &self,
         ctx: &SecurityContext,
         mut record: SessionRecord,
@@ -1696,7 +1770,6 @@ impl SessionApplication {
         } else if record.last_error.as_deref() == Some(OPEN_PENDING) {
             record.last_error = None;
         }
-        let tenant_id = record.tenant_id.clone();
         self.records.save(record).await?;
         self.records
             .delete_operation_intent(&Self::open_intent_id(runtime_id))
@@ -1707,12 +1780,6 @@ impl SessionApplication {
         }
         // Drop the closed session's active-turn slot and idempotency window.
         self.turn_gate.forget_session(runtime_id);
-        // `docs/tenancy_design.md` §7 step 4: release this tenant's tracked
-        // active-session slot. Tracking is unconditional for tenant
-        // sessions, even when the admission limit itself is unset.
-        if let Some(tenant_id) = &tenant_id {
-            self.release_tenant_session(tenant_id);
-        }
 
         Ok(SessionControlResponse {
             runtime_id: runtime_id.to_string(),
@@ -2631,7 +2698,7 @@ impl SessionApplication {
             .map_err(map_runtime_error)?;
         let tenant_id_for_quota = ctx.tenant_id().map(str::to_string);
         if let Some(tenant_id) = &tenant_id_for_quota {
-            self.reserve_tenant_session(tenant_id, ctx.quota.max_sessions)
+            self.reserve_tenant_session(tenant_id, &runtime_id, ctx.quota.max_sessions)
                 .map_err(|limit| SessionDomainError::QuotaExceeded {
                     scope: "sessions".into(),
                     limit,
@@ -2654,7 +2721,7 @@ impl SessionApplication {
             Ok(backend) => backend,
             Err(error) => {
                 if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
+                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
                 }
                 return Err(error);
             }
@@ -2685,7 +2752,7 @@ impl SessionApplication {
         {
             let _ = manager.stop_instance(&runtime_id).await;
             if let Some(id) = &tenant_id_for_quota {
-                self.release_tenant_session(id);
+                self.reconcile_tenant_session_slot(id, &runtime_id).await?;
             }
             return Err(error);
         }
@@ -2696,7 +2763,7 @@ impl SessionApplication {
                     let _ = runtime.stop(&runtime_id).await;
                     let _ = manager.stop_instance(&runtime_id).await;
                     if let Some(id) = &tenant_id_for_quota {
-                        self.release_tenant_session(id);
+                        self.reconcile_tenant_session_slot(id, &runtime_id).await?;
                     }
                     return Err(error);
                 }
@@ -2730,7 +2797,7 @@ impl SessionApplication {
             let _ = runtime.stop(&runtime_id).await;
             let _ = manager.stop_instance(&runtime_id).await;
             if let Some(id) = &tenant_id_for_quota {
-                self.release_tenant_session(id);
+                self.reconcile_tenant_session_slot(id, &runtime_id).await?;
             }
             return Err(error);
         }
@@ -2946,7 +3013,7 @@ impl SessionApplication {
         // the same `max_sessions` ceiling.
         let tenant_id_for_quota = ctx.tenant_id().map(str::to_string);
         if let Some(tenant_id) = &tenant_id_for_quota {
-            self.reserve_tenant_session(tenant_id, ctx.quota.max_sessions)
+            self.reserve_tenant_session(tenant_id, &runtime_id, ctx.quota.max_sessions)
                 .map_err(|limit| SessionDomainError::QuotaExceeded {
                     scope: "sessions".to_string(),
                     limit,
@@ -2972,7 +3039,7 @@ impl SessionApplication {
             Ok(state) => state,
             Err(error) => {
                 if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
+                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
                 }
                 return Err(error);
             }
@@ -2990,7 +3057,7 @@ impl SessionApplication {
             Err(error) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
                 if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
+                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
                 }
                 return Err(error);
             }
@@ -3007,7 +3074,7 @@ impl SessionApplication {
             Err(error) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
                 if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
+                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
                 }
                 return Err(error);
             }
@@ -3037,7 +3104,7 @@ impl SessionApplication {
             Err(error) => {
                 let _ = runtime.delete_checkpoint_state(&exported).await;
                 if let Some(id) = &tenant_id_for_quota {
-                    self.release_tenant_session(id);
+                    self.reconcile_tenant_session_slot(id, &runtime_id).await?;
                 }
                 return Err(error);
             }
@@ -3063,7 +3130,8 @@ impl SessionApplication {
             let _ = runtime.delete_checkpoint_state(&exported).await;
             let _ = manager.stop_instance(&runtime_id).await;
             if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
+                self.reconcile_tenant_session_slot(tenant_id, &runtime_id)
+                    .await?;
             }
             return Err(error);
         }
@@ -3076,7 +3144,7 @@ impl SessionApplication {
                     let _ = runtime.stop(&runtime_id).await;
                     let _ = manager.stop_instance(&runtime_id).await;
                     if let Some(id) = &tenant_id_for_quota {
-                        self.release_tenant_session(id);
+                        self.reconcile_tenant_session_slot(id, &runtime_id).await?;
                     }
                     return Err(error);
                 }
@@ -3129,7 +3197,8 @@ impl SessionApplication {
             let _ = runtime.stop(&record.runtime_id).await;
             let _ = manager.stop_instance(&record.runtime_id).await;
             if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
+                self.reconcile_tenant_session_slot(tenant_id, &runtime_id)
+                    .await?;
             }
             return Err(error);
         }
@@ -3242,14 +3311,7 @@ impl SessionApplication {
         if record.execution_backing.joint().is_none()
             && (record.status == SessionStatus::Opening
                 || record.last_error.as_deref() == Some(OPEN_PENDING)
-                || self
-                    .records
-                    .operation_intents()
-                    .await?
-                    .iter()
-                    .any(|(id, body)| {
-                        id == &Self::open_intent_id(&record.runtime_id) && body["kind"] == "open"
-                    }))
+                || has_open_intent(&self.records.operation_intents().await?, &record.runtime_id))
         {
             return Err(SessionDomainError::Unavailable {
                 message: "session open incomplete; close must finish cleanup before reuse".into(),
@@ -3470,6 +3532,18 @@ impl SessionApplication {
         updated.last_error = Some(error.to_string());
         updated.updated_at_ms = self.clock.now_ms();
         let _ = self.records.save(updated).await;
+        if let Some(tenant_id) = &record.tenant_id {
+            if self
+                .reconcile_tenant_session_slot(tenant_id, &record.runtime_id)
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    runtime_id = record.runtime_id,
+                    "quota transition could not be verified; slot retained"
+                );
+            }
+        }
     }
 
     /// Ownership-only check for transport-layer paths that don't otherwise
@@ -3508,13 +3582,18 @@ impl SessionApplication {
         limit: usize,
     ) -> Result<SessionListResponse, SessionDomainError> {
         let page = self.records.list_active(ctx.tenant_id(), limit).await?;
+        let counts = self.records.active_session_counts_by_tenant().await?;
+        let quota_count = ctx.tenant_id().map_or_else(
+            || counts.values().sum(),
+            |id| counts.get(id).copied().unwrap_or(0),
+        );
         let has_more = page.total_active as usize > page.sessions.len();
         Ok(SessionListResponse {
             sessions: page.sessions.iter().map(project_session_summary).collect(),
             has_more,
             quota: TenantQuotaSnapshot {
                 max_sessions: ctx.quota.max_sessions,
-                active_sessions: page.total_active,
+                active_sessions: quota_count as u32,
                 max_requests_per_minute: ctx.quota.max_requests_per_minute,
             },
         })
@@ -3933,10 +4012,44 @@ pub trait SessionRepository: Send + Sync {
             source: None,
         })
     }
+    /// Runtime IDs that own tenant quota: non-terminal record or open intent.
+    async fn quota_session_owners(&self) -> Result<HashMap<String, String>, SessionDomainError> {
+        let intents = self.operation_intents().await?;
+        let mut records: HashMap<_, _> = self
+            .list_active(None, usize::MAX)
+            .await?
+            .sessions
+            .into_iter()
+            .map(|record| (record.runtime_id.clone(), record))
+            .collect();
+        for (key, body) in &intents {
+            if body["kind"] == "open" {
+                if let Some(id) = key.strip_prefix("open:") {
+                    if let Some(record) = self.get(id).await? {
+                        records.insert(id.into(), record);
+                    }
+                }
+            }
+        }
+        Ok(records
+            .into_values()
+            .filter_map(|record| {
+                if holds_session_quota(&record, has_open_intent(&intents, &record.runtime_id)) {
+                    record.tenant_id.map(|tenant| (record.runtime_id, tenant))
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
     async fn active_session_counts_by_tenant(
         &self,
     ) -> Result<HashMap<String, usize>, SessionDomainError> {
-        Ok(HashMap::new())
+        let mut counts = HashMap::new();
+        for tenant in self.quota_session_owners().await?.into_values() {
+            *counts.entry(tenant).or_default() += 1;
+        }
+        Ok(counts)
     }
 }
 

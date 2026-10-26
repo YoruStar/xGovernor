@@ -23,8 +23,9 @@ use xgovernor_core::{
 struct EmptyRepository;
 #[async_trait]
 impl SessionRepository for EmptyRepository {
-    async fn get(&self, _runtime_id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
-        Ok(Some(test_record()))
+    async fn get(&self, runtime_id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
+        let record = test_record();
+        Ok((runtime_id == record.runtime_id).then_some(record))
     }
 
     async fn save(&self, _record: SessionRecord) -> Result<(), SessionDomainError> {
@@ -441,7 +442,9 @@ async fn fork_surfaces_unsupported_capability_when_the_adapter_cannot_export_sta
         .oneshot(
             Request::post("/api/v1/sessions/fork")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"parent_runtime_id":"runtime-1"}"#))
+                .body(Body::from(
+                    r#"{"parent_runtime_id":"runtime-1","runtime_id":"forked-runtime"}"#,
+                ))
                 .unwrap(),
         )
         .await
