@@ -469,6 +469,26 @@ pub struct SessionApplication {
     tenant_sessions: Arc<Mutex<HashMap<String, usize>>>,
 }
 
+/// Rolls back admission when an open future disappears before publication.
+struct OpenReservation {
+    application: SessionApplication,
+    tenant_id: Option<String>,
+}
+
+impl OpenReservation {
+    fn commit(&mut self) {
+        self.tenant_id = None;
+    }
+}
+
+impl Drop for OpenReservation {
+    fn drop(&mut self) {
+        if let Some(tenant_id) = &self.tenant_id {
+            self.application.release_tenant_session(tenant_id);
+        }
+    }
+}
+
 impl SessionApplication {
     pub fn new(
         runtime: Arc<dyn AgentRuntime>,
@@ -700,7 +720,13 @@ impl SessionApplication {
             .clone()
             .unwrap_or_else(|| self.runtime_ids.next_runtime_id());
         Self::require_non_empty_runtime_id(&runtime_id)?;
-        if let Some(mut record) = self.records.get(&runtime_id).await? {
+        let existing = {
+            // A saved open is not attachable until its result is consumed or
+            // its abandoned resources have been closed.
+            let _publication = self.snapshot_publication.lock().await;
+            self.records.get(&runtime_id).await?
+        };
+        if let Some(mut record) = existing {
             // Re-attach branch: an existing `runtime_id` belonging to another
             // tenant must 404, not silently attach the caller to it
             // (`docs/tenancy_design.md` §3.2 — same 404-not-403 rule as
@@ -901,6 +927,11 @@ impl SessionApplication {
                 })?;
         }
 
+        let reservation = OpenReservation {
+            application: self.clone(),
+            tenant_id: tenant_id_for_quota,
+        };
+
         // LLM connectivity probe: abort the session open *before* the sandbox
         // is provisioned so a misconfigured endpoint (wrong URL, bad key,
         // unreachable host, unknown model) surfaces as an immediate error
@@ -914,19 +945,89 @@ impl SessionApplication {
             llm: request.llm.clone(),
             ext: request.ext.clone(),
         };
-        if let Err(error) = runtime
+        runtime
             .probe_llm(&start_request)
             .await
-            .map_err(map_runtime_error)
-        {
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
-            return Err(error);
-        }
+            .map_err(map_runtime_error)?;
 
+        // Once resource creation starts, finish it even if the caller disappears.
+        // Delivery is acknowledged synchronously by the awaiting open future; a
+        // dropped response receiver (including an unread delivery) triggers close.
+        let (delivery, receiver) = tokio::sync::oneshot::channel();
+        let application = self.clone();
+        let ctx = ctx.clone();
+        let registration = registration.clone();
+        tokio::spawn(async move {
+            let mut reservation = reservation;
+            if delivery.is_closed() {
+                return;
+            }
+            let result = application
+                .provision_open(
+                    &ctx,
+                    request,
+                    runtime_id,
+                    registration,
+                    normalized,
+                    runtime_wire_capabilities,
+                    start_request,
+                )
+                .await;
+            match result {
+                Ok((record, _publication)) => {
+                    let (acknowledge, accepted) = tokio::sync::oneshot::channel();
+                    let response = project_session(&record);
+                    if delivery.send(Ok((response, acknowledge))).is_ok() && accepted.await.is_ok()
+                    {
+                        reservation.commit();
+                    } else {
+                        // The published record now owns the slot. Close releases it
+                        // only after cleanup succeeds, retaining it for recovery on error.
+                        reservation.commit();
+                        let runtime_id = record.runtime_id.clone();
+                        match application
+                            .finalize_closed_session(&ctx, record, &runtime_id, None)
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(_) => tracing::error!(
+                                runtime_id,
+                                "disconnected open cleanup failed; session requires recovery",
+                            ),
+                        }
+                    }
+                }
+                Err(error) => {
+                    drop(reservation);
+                    let _ = delivery.send(Err(error));
+                }
+            }
+        });
+        let (response, acknowledge) =
+            receiver
+                .await
+                .map_err(|_| SessionDomainError::Unavailable {
+                    message: "session open worker unavailable".into(),
+                })??;
+        let _ = acknowledge.send(());
+        Ok(response)
+    }
+
+    async fn provision_open(
+        &self,
+        ctx: &SecurityContext,
+        request: SessionOpenRequest,
+        runtime_id: String,
+        registration: RuntimeRegistration,
+        normalized: NormalizedSessionEnvironment,
+        runtime_wire_capabilities: std::collections::BTreeSet<
+            session_protocol::SessionRuntimeCapability,
+        >,
+        start_request: RuntimeStartRequest,
+    ) -> Result<(SessionRecord, tokio::sync::OwnedMutexGuard<()>), SessionDomainError> {
+        let runtime = registration.runtime.clone();
         let now = self.clock.now_ms();
-        let (provider_id, manager) = provider_for_request(registration, &request)?;
+        let (provider_id, manager) = provider_for_request(&registration, &request)?;
         let backend = match manager
             .start_instance(
                 runtime_id.clone(),
@@ -939,9 +1040,6 @@ impl SessionApplication {
         {
             Ok(backend) => backend,
             Err(error) => {
-                if let Some(tenant_id) = &tenant_id_for_quota {
-                    self.release_tenant_session(tenant_id);
-                }
                 return Err(error);
             }
         };
@@ -956,9 +1054,6 @@ impl SessionApplication {
             .map_err(map_runtime_error)
         {
             let _ = manager.stop_instance(&runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
             return Err(error);
         }
 
@@ -977,9 +1072,6 @@ impl SessionApplication {
                 Err(error) => {
                     let _ = runtime.stop(&runtime_id).await;
                     let _ = manager.stop_instance(&runtime_id).await;
-                    if let Some(tenant_id) = &tenant_id_for_quota {
-                        self.release_tenant_session(tenant_id);
-                    }
                     return Err(error);
                 }
             };
@@ -1009,15 +1101,13 @@ impl SessionApplication {
             tenant_id: ctx.tenant_id().map(str::to_string),
             created_by: ctx.principal.clone(),
         };
+        let publication = self.snapshot_publication.clone().lock_owned().await;
         if let Err(error) = self.records.save(record.clone()).await {
             let _ = runtime.stop(&record.runtime_id).await;
             let _ = manager.stop_instance(&record.runtime_id).await;
-            if let Some(tenant_id) = &tenant_id_for_quota {
-                self.release_tenant_session(tenant_id);
-            }
             return Err(error);
         }
-        Ok(project_session(&record))
+        Ok((record, publication))
     }
 
     /// Thin audit-logging wrapper (`docs/tenancy_design.md` §6) around

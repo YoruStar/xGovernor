@@ -154,7 +154,7 @@ impl AgentRuntime for XiaooRuntime {
     }
 
     async fn probe_llm(&self, request: &RuntimeStartRequest) -> Result<(), RuntimeError> {
-        crate::retry::RetryConfig::from_env()
+        let retry_config = crate::retry::RetryConfig::from_env()
             .map_err(crate::policy::invalid)
             .map_err(to_runtime_error)?;
         self.validate_llm_config(request.llm.as_ref())?;
@@ -168,7 +168,9 @@ impl AgentRuntime for XiaooRuntime {
             let ext = read_ext(&request.ext).map_err(to_runtime_error)?;
             crate::model::initial_llm(&ext, request.llm.as_ref()).map_err(to_runtime_error)?
         };
-        crate::model::probe(&llm).await.map_err(to_runtime_error)
+        crate::model::probe(&llm, retry_config)
+            .await
+            .map_err(to_runtime_error)
     }
 
     fn validate_llm_config(

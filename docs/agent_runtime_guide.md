@@ -72,3 +72,7 @@ runtime state 是带 `runtime_kind` 与 `schema_version` 的 opaque snapshot。r
 限流重试逻辑仅在等待阶段响应取消；进行中的模型请求沿用运行时和 SDK 的取消行为。若一次流式尝试已经调用过输出回调，随后遇到限流则直接以可重试失败结束，不在 turn 内重发该请求，避免拼接重复或作废输出。限流重试用尽后，终态失败的 `retryable` 为 `true`，`details.retry_after_ms` 给出建议等待；额度耗尽（`error.code` 或 `error.type` 为 `insufficient_quota`）、认证等其他错误不重试。被拒请求不计 usage。
 
 每次完成等待后，turn 发送 `xiaoo` Extension：`kind=model_rate_limit_retry`，字段为 `attempt`（本请求的重试次数）、`wait_ms`（本次等待毫秒）、`total_wait_ms`（整个 turn 的累计等待毫秒）和 `reason=rate_limited`。诊断不包含服务 URL、密钥或响应正文。
+
+新 session 的模型预检使用相同的部署配置和等待规则，每次 open 独立计算重试次数与累计等待，不消耗后续 turn 的预算。10 秒超时只限制每次预检请求，限流等待不占用这 10 秒。预检限流用尽或下一次等待超出累计预算，以及单次请求超时，均返回 `Unavailable`（HTTP 503）；认证失败、模型不存在和额度耗尽仍返回 `InvalidRequest`（HTTP 400），不重试。503 的 message 可包含可读的建议等待毫秒数，但既有 open 错误结构没有机器可读的等待字段，客户端不得依赖解析 message。预检不产生 turn 事件，也不计入 turn usage。
+
+预检 future 被丢弃时，等待和在途请求随之停止，tenant 配额预留被释放。资源启动阶段由应用层完成在途操作；调用方未接收 open 结果时，应用层通过既有 close 路径清理资源。已发布记录按原有规则保留为 Closed；清理失败时保留记录与占额供恢复处理。SessionApplication 不另设 open 总期限，HTTP 入口既有的 900 秒传输时限仍生效。重复 open、checkpoint load、fork 和重启恢复不新增模型预检。

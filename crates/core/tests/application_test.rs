@@ -3046,3 +3046,386 @@ async fn joint_terminal_projection_survives_subscriber_loss_and_never_invents_us
         assert!(!*runtime.stopped.lock().await);
     }
 }
+
+struct OpenDisconnectGate {
+    stage: &'static str,
+    used: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Semaphore,
+    proceed: tokio::sync::Semaphore,
+}
+impl OpenDisconnectGate {
+    fn new(stage: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            stage,
+            used: false.into(),
+            entered: tokio::sync::Semaphore::new(0),
+            proceed: tokio::sync::Semaphore::new(0),
+        })
+    }
+    async fn hit(&self, stage: &str) {
+        if self.stage == stage && !self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.proceed.acquire().await.unwrap().forget();
+        }
+    }
+}
+struct DisconnectRuntime {
+    inner: CompletingRuntime,
+    gate: Arc<OpenDisconnectGate>,
+}
+#[async_trait]
+impl AgentRuntime for DisconnectRuntime {
+    fn runtime_kind(&self) -> &str {
+        "test"
+    }
+    fn capabilities(&self) -> BTreeSet<agent_runtime_protocol::RuntimeCapability> {
+        BTreeSet::new()
+    }
+    async fn probe_llm(&self, _: &RuntimeStartRequest) -> Result<(), RuntimeError> {
+        self.gate.hit("probe").await;
+        Ok(())
+    }
+    async fn start(
+        &self,
+        request: RuntimeStartRequest,
+        context: RuntimeExecutionContext,
+    ) -> Result<(), RuntimeError> {
+        self.inner.start(request, context).await?;
+        *self.inner.stopped.lock().await = false;
+        self.gate.hit("runtime_start").await;
+        Ok(())
+    }
+    async fn stop(&self, id: &str) -> Result<(), RuntimeError> {
+        self.inner.stop(id).await
+    }
+    async fn attach(&self, id: &str, context: RuntimeExecutionContext) -> Result<(), RuntimeError> {
+        self.inner.attach(id, context).await
+    }
+    async fn check_alive(&self, _: &str) -> Result<bool, RuntimeError> {
+        Ok(self.inner.started.lock().await.is_some() && !*self.inner.stopped.lock().await)
+    }
+    async fn export_state(&self, _: &str) -> Result<OpaqueRuntimeState, RuntimeError> {
+        self.gate.hit("export").await;
+        Ok(OpaqueRuntimeState {
+            runtime_kind: "test".into(),
+            schema_version: 1,
+            state: serde_json::Value::Null,
+        })
+    }
+    async fn describe_llm(&self, _: &str) -> Result<Option<ResolvedLlmDescriptor>, RuntimeError> {
+        self.gate.hit("describe").await;
+        Ok(None)
+    }
+    async fn submit_turn(
+        &self,
+        request: RuntimeTurnInput,
+    ) -> Result<RuntimeEventReceiver, RuntimeError> {
+        self.inner.submit_turn(request).await
+    }
+    async fn answer_interaction(
+        &self,
+        request: RuntimeInteractionInput,
+    ) -> Result<(), RuntimeError> {
+        self.inner.answer_interaction(request).await
+    }
+    async fn cancel(&self, request: RuntimeCancelRequest) -> Result<(), RuntimeError> {
+        self.inner.cancel(request).await
+    }
+}
+struct DisconnectRepository {
+    inner: MapRepository,
+    gate: Arc<OpenDisconnectGate>,
+}
+#[async_trait]
+impl SessionRepository for DisconnectRepository {
+    async fn get(&self, id: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
+        self.inner.get(id).await
+    }
+    async fn save(&self, record: SessionRecord) -> Result<(), SessionDomainError> {
+        self.gate.hit("save_before").await;
+        self.inner.save(record).await?;
+        self.gate.hit("save_after").await;
+        Ok(())
+    }
+    async fn list_active(
+        &self,
+        tenant: Option<&str>,
+        limit: usize,
+    ) -> Result<SessionListPage, SessionDomainError> {
+        self.inner.list_active(tenant, limit).await
+    }
+}
+struct DisconnectProvider {
+    local: backend::local::LocalProvider,
+    gate: Arc<OpenDisconnectGate>,
+}
+#[async_trait]
+impl provider_protocol::ProviderLifecycle for DisconnectProvider {
+    async fn create(
+        &self,
+        request: provider_protocol::ProviderCreateRequest,
+    ) -> Result<provider_protocol::ProviderInstance, provider_protocol::ProviderControlError> {
+        let instance = self.local.create(request).await?;
+        self.gate.hit("provider_create").await;
+        Ok(instance)
+    }
+    async fn load(
+        &self,
+        request: provider_protocol::ProviderLoadRequest,
+    ) -> Result<provider_protocol::ProviderInstance, provider_protocol::ProviderControlError> {
+        self.local.load(request).await
+    }
+    async fn pause(
+        &self,
+        request: provider_protocol::ProviderPauseRequest,
+    ) -> Result<provider_protocol::ProviderSnapshot, provider_protocol::ProviderControlError> {
+        self.local.pause(request).await
+    }
+    async fn checkpoint(
+        &self,
+        request: provider_protocol::ProviderCheckpointRequest,
+    ) -> Result<provider_protocol::ProviderSnapshot, provider_protocol::ProviderControlError> {
+        self.local.checkpoint(request).await
+    }
+    async fn delete(
+        &self,
+        request: provider_protocol::ProviderDeleteRequest,
+    ) -> Result<provider_protocol::ProviderDeleteOutcome, provider_protocol::ProviderControlError>
+    {
+        self.local.delete(request).await
+    }
+    async fn inspect(
+        &self,
+        request: provider_protocol::ProviderInspectRequest,
+    ) -> Result<provider_protocol::ProviderInstanceStatus, provider_protocol::ProviderControlError>
+    {
+        self.local.inspect(request).await
+    }
+    async fn list_instances(
+        &self,
+    ) -> Result<Vec<provider_protocol::ProviderInstance>, provider_protocol::ProviderControlError>
+    {
+        self.local.list_instances().await
+    }
+}
+#[async_trait]
+impl backend::OperationAttach for DisconnectProvider {
+    async fn attach(
+        &self,
+        instance: &provider_protocol::ProviderInstance,
+    ) -> Result<
+        Arc<dyn operation_protocol::OperationBackend>,
+        provider_protocol::ProviderControlError,
+    > {
+        let backend = backend::OperationAttach::attach(&self.local, instance).await?;
+        self.gate.hit("provider_attach").await;
+        Ok(backend)
+    }
+}
+
+#[tokio::test]
+async fn disconnected_open_cleans_every_resource_and_publication_window() {
+    use provider_protocol::ProviderLifecycle;
+    use std::time::Duration;
+    for stage in [
+        "probe",
+        "provider_create",
+        "provider_attach",
+        "runtime_start",
+        "export",
+        "describe",
+        "save_before",
+        "save_after",
+        "unread_delivery",
+    ] {
+        let gate = OpenDisconnectGate::new(if stage == "unread_delivery" {
+            "save_after"
+        } else {
+            stage
+        });
+        let runtime = Arc::new(DisconnectRuntime {
+            inner: CompletingRuntime::default(),
+            gate: gate.clone(),
+        });
+        let records = Arc::new(DisconnectRepository {
+            inner: MapRepository::default(),
+            gate: gate.clone(),
+        });
+        let provider = Arc::new(DisconnectProvider {
+            local: backend::local::LocalProvider::new(),
+            gate: gate.clone(),
+        });
+        let manager = Arc::new(InstanceManager::new(
+            provider.clone(),
+            provider.clone(),
+            Arc::new(backend::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
+            provider_protocol::ProviderKind("local".into()),
+            xgovernor_manager::InstanceManagerConfig::new(20, 1024),
+        ));
+        let app = SessionApplication::new(
+            runtime.clone(),
+            [("local".into(), manager.clone())].into_iter().collect(),
+            records.clone(),
+            Arc::new(FixedTurnId),
+            Arc::new(FixedTurnId),
+            Arc::new(TestEnvironment),
+            Arc::new(FixedTurnId),
+        );
+        let ctx = SecurityContext::tenant("disconnect", "test").with_quota(TenantQuota {
+            max_sessions: Some(1),
+            ..Default::default()
+        });
+        let request: SessionOpenRequest = serde_json::from_value(serde_json::json!({"runtime_id":"abandoned","conversation_id":"test","sender_id":"test","workspace":{"kind":"git","url":"https://example.invalid/test.git"}})).unwrap();
+        let mut opening = Box::pin(app.open(&ctx, request.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = gate.entered.acquire() => {}
+                result = &mut opening => panic!("{stage}: completed before pause: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        if stage == "unread_delivery" {
+            gate.proceed.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(opening);
+        gate.proceed.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let record = records.get("abandoned").await.unwrap();
+                if manager.global_active_count() == 0
+                    && !runtime.check_alive("abandoned").await.unwrap()
+                    && record
+                        .as_ref()
+                        .is_none_or(|r| r.status == SessionStatus::Closed)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            provider.list_instances().await.unwrap().is_empty(),
+            "{stage}"
+        );
+        let mut replacement = request.clone();
+        replacement.runtime_id = Some("replacement".into());
+        app.open(&ctx, replacement.clone()).await.unwrap();
+        let mut over_limit = request;
+        over_limit.runtime_id = Some("over-limit".into());
+        assert!(
+            matches!(
+                app.open(&ctx, over_limit).await,
+                Err(SessionDomainError::QuotaExceeded { .. })
+            ),
+            "{stage}: successful admission must still count"
+        );
+        app.close(&ctx, "replacement", Default::default())
+            .await
+            .unwrap();
+        assert_eq!(manager.global_active_count(), 0);
+        if let Ok(dir) = std::env::var("XGOVERNOR_TEST_EVIDENCE_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join(format!("disconnect-window-{stage}.json")), serde_json::json!({"window":stage,"no_provider_instances":true,"no_running_runtime":true,"record":records.get("abandoned").await.unwrap().map(|r|format!("{:?}",r.status)),"replacement_admitted":true,"successful_open_counts":true,"quota_after_close":0}).to_string()).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_open_waits_for_abandoned_publication_cleanup() {
+    use provider_protocol::ProviderLifecycle;
+    use std::time::Duration;
+    let gate = OpenDisconnectGate::new("save_after");
+    let runtime = Arc::new(DisconnectRuntime {
+        inner: CompletingRuntime::default(),
+        gate: gate.clone(),
+    });
+    let records = Arc::new(DisconnectRepository {
+        inner: MapRepository::default(),
+        gate: gate.clone(),
+    });
+    let provider = Arc::new(DisconnectProvider {
+        local: backend::local::LocalProvider::new(),
+        gate: gate.clone(),
+    });
+    let manager = Arc::new(InstanceManager::new(
+        provider.clone(),
+        provider.clone(),
+        Arc::new(backend::SqliteProviderInstanceLedger::open_in_memory().unwrap()),
+        provider_protocol::ProviderKind("local".into()),
+        xgovernor_manager::InstanceManagerConfig::new(20, 1024),
+    ));
+    let app = SessionApplication::new(
+        runtime.clone(),
+        [("local".into(), manager.clone())].into_iter().collect(),
+        records.clone(),
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(TestEnvironment),
+        Arc::new(FixedTurnId),
+    );
+    let ctx = SecurityContext::tenant("disconnect", "test").with_quota(TenantQuota {
+        max_sessions: Some(1),
+        ..Default::default()
+    });
+    let request: SessionOpenRequest = serde_json::from_value(serde_json::json!({"runtime_id":"unacknowledged","conversation_id":"test","sender_id":"test","workspace":{"kind":"git","url":"https://example.invalid/test.git"}})).unwrap();
+    let mut opening = Box::pin(app.open(&ctx, request.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = gate.entered.acquire() => {}
+            result = &mut opening => panic!("open completed before publication pause: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    gate.proceed.add_permits(1);
+    // Keep the first open future unpolled: its response has not been consumed.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        records.get("unacknowledged").await.unwrap().unwrap().status,
+        SessionStatus::Idle
+    );
+    let retry_app = app.clone();
+    let retry_ctx = ctx.clone();
+    let retry = tokio::spawn(async move { retry_app.open(&retry_ctx, request).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let attached_before_acknowledgement = retry.is_finished();
+    drop(opening);
+    let retry_result = tokio::time::timeout(Duration::from_secs(5), retry)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if records
+                .get("unacknowledged")
+                .await
+                .unwrap()
+                .is_some_and(|r| matches!(r.status, SessionStatus::Closed | SessionStatus::Failed))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if let Ok(dir) = std::env::var("XGOVERNOR_TEST_EVIDENCE_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("duplicate-open-publication.json"), serde_json::json!({"attached_before_acknowledgement":attached_before_acknowledgement,"retry_succeeded":retry_result.is_ok(),"record_status":format!("{:?}",records.get("unacknowledged").await.unwrap().unwrap().status),"active_record":false,"provider_active":manager.global_active_count(),"provider_instances":provider.list_instances().await.unwrap().len(),"runtime_alive":runtime.check_alive("unacknowledged").await.unwrap()}).to_string()).unwrap();
+    }
+    assert!(
+        !attached_before_acknowledgement,
+        "duplicate open must wait for publication acknowledgement"
+    );
+    assert!(
+        matches!(retry_result, Err(SessionDomainError::NotFound { .. })),
+        "abandoned published session cannot be attached"
+    );
+    assert!(provider.list_instances().await.unwrap().is_empty());
+    assert_eq!(manager.global_active_count(), 0);
+    assert!(!runtime.check_alive("unacknowledged").await.unwrap());
+}

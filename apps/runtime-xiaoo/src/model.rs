@@ -211,25 +211,19 @@ impl PersistedLlm {
     }
 }
 
-pub(crate) fn provider(
-    llm: &PersistedLlm,
-    state: Arc<Mutex<ResponsesState>>,
-) -> Result<Arc<dyn LlmProvider>, SessionDomainError> {
-    configured_provider(llm, state, None)
-}
-
 pub(crate) fn provider_for_turn(
     llm: &PersistedLlm,
     state: Arc<Mutex<ResponsesState>>,
     retry: Arc<crate::retry::TurnRetry>,
 ) -> Result<Arc<dyn LlmProvider>, SessionDomainError> {
-    configured_provider(llm, state, Some(retry))
+    configured_provider(llm, state, Some(retry), None)
 }
 
 fn configured_provider(
     llm: &PersistedLlm,
     state: Arc<Mutex<ResponsesState>>,
     retry: Option<Arc<crate::retry::TurnRetry>>,
+    request_timeout: Option<std::time::Duration>,
 ) -> Result<Arc<dyn LlmProvider>, SessionDomainError> {
     let mut resolved = llm.resolve()?;
     // An explicit protocol uses its canonical endpoint instead of the SDK's
@@ -255,6 +249,7 @@ fn configured_provider(
         declared,
         anthropic: resolved.protocol == ProtocolFamily::Anthropic,
         retry,
+        request_timeout,
         responses: llm.api == Some(LlmApi::OpenaiResponses),
     }))
 }
@@ -266,6 +261,7 @@ struct ConfiguredProvider {
     anthropic: bool,
     responses: bool,
     retry: Option<Arc<crate::retry::TurnRetry>>,
+    request_timeout: Option<std::time::Duration>,
 }
 impl ConfiguredProvider {
     fn request(&self, request: &LlmRequest) -> Result<LlmRequest, LlmError> {
@@ -303,7 +299,7 @@ impl ConfiguredProvider {
         let mut retries = 0;
         loop {
             let output_started = AtomicBool::new(false);
-            let result = async {
+            let attempt = async {
                 match callback {
                     Some(callback) => {
                         let observed = |chunk| {
@@ -315,8 +311,13 @@ impl ConfiguredProvider {
                     None => self.inner.complete(&request).await,
                 }
             }
-            .with_subscriber(tracing::subscriber::NoSubscriber::default())
-            .await;
+            .with_subscriber(tracing::subscriber::NoSubscriber::default());
+            let result = match self.request_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, attempt)
+                    .await
+                    .unwrap_or(Err(LlmError::Timeout)),
+                None => attempt.await,
+            };
             match result.and_then(validate_response) {
                 Err(LlmError::RateLimited {
                     retry_after_ms,
@@ -338,6 +339,9 @@ impl ConfiguredProvider {
                         retry_after_ms,
                         message,
                     }));
+                }
+                Err(LlmError::Timeout) if self.request_timeout.is_some() => {
+                    return Err(LlmError::Timeout);
                 }
                 result => return result.map_err(sanitize),
             }
@@ -421,18 +425,37 @@ fn classify_sdk_api_error(message: &str) -> &'static str {
     }
 }
 
-pub(crate) async fn probe(llm: &PersistedLlm) -> Result<(), SessionDomainError> {
-    let provider = provider(llm, Arc::new(Mutex::new(Default::default())))?;
+pub(crate) async fn probe(
+    llm: &PersistedLlm,
+    config: crate::retry::RetryConfig,
+) -> Result<(), SessionDomainError> {
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let retry = Arc::new(crate::retry::TurnRetry::new(
+        config,
+        tokio_util::sync::CancellationToken::new(),
+        events,
+    ));
+    let provider = configured_provider(
+        llm,
+        Arc::new(Mutex::new(Default::default())),
+        Some(retry.clone()),
+        Some(std::time::Duration::from_secs(10)),
+    )?;
     let request: LlmRequest = serde_json::from_value(serde_json::json!({
         "messages":[{"role":"user","blocks":[{"type":"text","text":"Hi"}],"message_id":null,"timestamp_ms":0,"api_usage_tokens":null}],
         "tools":[],"tool_choice":"none","max_tokens":16,"temperature":null,"response_format":"text"
     })).expect("static probe request");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        provider.complete(&request),
-    )
-    .await
-    .map_err(|_| invalid("model preflight timed out"))?
-    .map(|_| ())
-    .map_err(|error| invalid(format!("model preflight: {error}")))
+    match provider.complete(&request).await {
+        Ok(_) => Ok(()),
+        Err(_) if retry.failure().is_some() => Err(SessionDomainError::Unavailable {
+            message: format!(
+                "model preflight rate limited; retry after {} ms",
+                retry.failure().expect("preflight retry hint"),
+            ),
+        }),
+        Err(LlmError::Timeout) => Err(SessionDomainError::Unavailable {
+            message: "model preflight timed out".into(),
+        }),
+        Err(error) => Err(invalid(format!("model preflight: {error}"))),
+    }
 }
