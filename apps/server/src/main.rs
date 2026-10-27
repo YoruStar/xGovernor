@@ -23,6 +23,8 @@ use xgovernor_server::{
     TokenTable,
 };
 
+mod thinkthread;
+
 const FORCED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DEFAULT_MAX_SANDBOXES_PER_OWNER: usize = 20;
@@ -478,15 +480,31 @@ async fn main() {
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
 
     let db_path = xgovernor_db_path();
-    let session_repository = SqliteSessionRepository::open(&db_path).unwrap_or_else(|error| {
-        eprintln!(
-            "refusing to start: failed to open session repository at {}: {error}",
-            db_path.display()
-        );
-        std::process::exit(1);
-    });
+    let tt_assembly = thinkthread::from_env(&db_path, Arc::new(SystemClockAndUuidIds))
+        .unwrap_or_else(|field| {
+            eprintln!("refusing to start: invalid or missing TT deployment field: {field}");
+            std::process::exit(1);
+        });
+    let provider_db_path = tt_assembly
+        .as_ref()
+        .map(|a| a.provider_ledger_path.as_path())
+        .unwrap_or(&db_path);
+    let session_repository: Arc<dyn xgovernor_core::SessionRepository> =
+        if let Some(assembly) = &tt_assembly {
+            assembly.router.repository()
+        } else {
+            Arc::new(
+                SqliteSessionRepository::open(&db_path).unwrap_or_else(|error| {
+                    eprintln!(
+                        "refusing to start: failed to open session repository at {}: {error}",
+                        db_path.display()
+                    );
+                    std::process::exit(1);
+                }),
+            )
+        };
 
-    let local_manager = build_instance_manager(&db_path, "local");
+    let local_manager = build_instance_manager(provider_db_path, "local");
     let _local_retry_loop = reconcile_and_spawn_retry_loop("local", &local_manager).await;
 
     let mut runtime_managers: HashMap<String, Arc<InstanceManager>> = HashMap::new();
@@ -497,7 +515,7 @@ async fn main() {
         .filter(|value| !value.trim().is_empty())
         .is_some();
     let _e2b_retry_loop = if e2b_configured {
-        let e2b_manager = build_instance_manager(&db_path, "e2b");
+        let e2b_manager = build_instance_manager(provider_db_path, "e2b");
         let retry_loop = reconcile_and_spawn_retry_loop("e2b", &e2b_manager).await;
         runtime_managers.insert("e2b".to_string(), e2b_manager);
         Some(retry_loop)
@@ -529,7 +547,7 @@ async fn main() {
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider.clone(),
-            open_provider_ledger(&db_path, "docker"),
+            open_provider_ledger(provider_db_path, "docker"),
             ProviderKind("docker".into()),
             InstanceManagerConfig::new(max, max),
         ));
@@ -599,30 +617,41 @@ async fn main() {
     let lease_table = Arc::new(SessionLeaseTable::with_stale_threshold_ms(
         lease_stale.as_millis().min(u64::MAX as u128) as u64,
     ));
+    let mut registrations = vec![
+        RuntimeRegistration::with_providers(
+            pi_runtime.clone(),
+            runtime_managers.clone(),
+            Arc::new(
+                PiSessionEnvironment::new(
+                    default_workspace_root.clone(),
+                    configured_backend_ids.clone(),
+                )
+                .with_docker_snapshots(docker_snapshots),
+            ),
+        ),
+        RuntimeRegistration::with_providers(
+            xiaoo_runtime.clone(),
+            runtime_managers.clone(),
+            Arc::new(
+                XiaooSessionEnvironment::new(default_workspace_root, configured_backend_ids)
+                    .with_docker_snapshots(docker_snapshots),
+            ),
+        ),
+    ];
+    if let Some(assembly) = &tt_assembly {
+        registrations.push(
+            RuntimeRegistration::new(
+                Arc::new(thinkthread::JointRuntime),
+                HashMap::new(),
+                assembly.router.clone(),
+            )
+            .with_joint_lifecycle(assembly.router.clone()),
+        );
+    }
     let application = SessionApplication::with_runtime_registry(
         "pi",
-        [
-            RuntimeRegistration::with_providers(
-                pi_runtime.clone(),
-                runtime_managers.clone(),
-                Arc::new(
-                    PiSessionEnvironment::new(
-                        default_workspace_root.clone(),
-                        configured_backend_ids.clone(),
-                    )
-                    .with_docker_snapshots(docker_snapshots),
-                ),
-            ),
-            RuntimeRegistration::with_providers(
-                xiaoo_runtime.clone(),
-                runtime_managers.clone(),
-                Arc::new(
-                    XiaooSessionEnvironment::new(default_workspace_root, configured_backend_ids)
-                        .with_docker_snapshots(docker_snapshots),
-                ),
-            ),
-        ],
-        Arc::new(session_repository),
+        registrations,
+        session_repository,
         Arc::new(SystemClockAndUuidIds),
         Arc::new(SystemClockAndUuidIds),
         Arc::new(SystemClockAndUuidIds),

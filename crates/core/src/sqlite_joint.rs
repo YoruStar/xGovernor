@@ -138,9 +138,17 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn validate_request(request: &JointPrepareRequest) -> Result<()> {
+    let root_host = request.context.operation == "open"
+        && request.binding.owner_kind == "thinkthread_root_v1"
+        && request.context.runtime_kind == "thinkthread-root"
+        && request.context.actor_role == crate::Role::Admin
+        && request.context.tenant_id.is_none()
+        && request.candidate.is_none()
+        && request.candidate_load.is_none();
     if (request.candidate_load.is_some()
         && (request.candidate.is_some() || request.context.operation != "load"))
-        || request.candidate_load.is_some() != request.load_host_policy.is_some()
+        || (request.candidate_load.is_some() && request.load_host_policy.is_none())
+        || (request.load_host_policy.is_some() && request.candidate_load.is_none() && !root_host)
     {
         return Err(conflict(
             "candidate load marker or frozen Host policy invalid",
@@ -461,7 +469,7 @@ impl SqliteSessionRepository {
                 let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_refs WHERE kind=?1 AND public_id=?2 AND binding_id=?3)",
                     params![kind,public_id,binding.binding_id],|r|r.get(0))?;
                 if !owned {return Err(conflict("joint release does not own public reference"));}
-                let count = if request.context.operation=="turn" { crate::sqlite_candidate::unprotected_refs(tx,&binding.binding_id)? } else { tx.query_row("SELECT count(*) FROM joint_refs WHERE binding_id=?1",[&binding.binding_id],|r|r.get::<_,u64>(0))? };
+                let count = if request.context.operation=="turn" { crate::sqlite_host::turn_reference_count(tx,&request)? } else { tx.query_row("SELECT count(*) FROM joint_refs WHERE binding_id=?1",[&binding.binding_id],|r|r.get::<_,u64>(0))? };
                 if count>1 && !(request.context.operation=="close" && crate::sqlite_candidate::unprotected_refs(tx,&binding.binding_id)?<=1) {return Err(conflict("joint binding is referenced"));}
                 if request.context.operation=="close" {
                     let suspended:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_host_cleanup c JOIN joint_operations o ON o.id=c.parent_id WHERE o.binding_id=?1 AND c.state='waiting_dependency')",[&binding.binding_id],|r|r.get(0))?;
@@ -902,6 +910,9 @@ impl SqliteSessionRepository {
                 }
                 if request.candidate_load.is_some() {
                     crate::sqlite_candidate_load::validate_published_host(tx, &admission, &request, &record)?;
+                } else if let Some(policy) = &request.load_host_policy {
+                    let target = crate::sqlite_host::root_publication_target(tx, &admission, &request, &record)?;
+                    crate::sqlite_host::validate_registered_target_tx(tx, &target, policy)?;
                 }
                 return Ok(record);
             }
@@ -946,6 +957,10 @@ impl SqliteSessionRepository {
             )?;
             publish(tx, &admission, &publication)?;
             if request.candidate_load.is_some() { crate::sqlite_candidate_load::publish(tx, &admission, &request, &record)?; }
+            else if let Some(policy) = &request.load_host_policy {
+                let target = crate::sqlite_host::root_publication_target(tx, &admission, &request, &record)?;
+                crate::sqlite_host::register_host_target_tx(tx, &target, policy)?;
+            }
             release_fences(tx,&admission.intent_id)?;
             Ok(record)
         })

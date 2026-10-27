@@ -215,9 +215,13 @@ and backend storage guarantees remain unsupported.
 The router preserves the original revision for existing Sessions and pending
 intents. A changed default affects new opens; disabling a revision preserves its
 readers. Missing original dependencies fail without selecting another revision.
-The Root adapter supports only its existing administrator Message subset and
-terminal-only unknown metering. The Host adapter supports only the existing
-private-candidate read, overwrite and exec mapping with its original limits.
+The Root adapter supports administrator Messages with terminal-only unknown
+metering. Explicit `root_with_host` revisions also project the permitted read,
+overwrite and exec capabilities, freeze their policy into Root publication, and
+register the exact direct Root target in the same transaction. Legacy Root
+revisions retain their empty capabilities and original digests. Private Child
+mapping and execution limits remain unchanged. The independent Host observation
+budget belongs to its original revision and also applies during Host recovery.
 Ordinary cancel requires the supplier evidence, checkpoint requirement and
 matching caller permission before delegating to the original owner. Candidate
 capture/load require explicit experimental permission. Session close preserves
@@ -232,8 +236,10 @@ The SQLite provider ledger has no deployment-holder binding and therefore
 refuses schema initialization and all writes to an enrolled database; existing
 ledger rows remain readable. Ordinary databases without deployment registration
 retain their legacy session and provider-ledger behavior. The default server
-uses one database file for session records and all provider ledgers. No separate
-provider-ledger file is selected by the explicit joint profile implementation.
+uses one database file for session records and all provider ledgers. The opt-in
+[research server deployment](../../docs/thinkthread_deployment.md) requires a
+separate persistent provider ledger, refuses existing shared provider data, and
+reopens the original ledger path after restart.
 
 ## Ordinary Message cancellation
 

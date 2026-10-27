@@ -58,7 +58,7 @@ impl RootSessionOwner {
             return Err(unavailable("Message execution requires recovery"));
         }
         let target = self.bound_target(&session, repository.clone()).await?;
-        if target.branch.is_none() && !session.capabilities.sandbox.is_empty() {
+        if target.branch.is_none() && session.capabilities.sandbox != self.host_capabilities() {
             return Err(unsupported_joint("message_profile"));
         }
         let root = target.id;

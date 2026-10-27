@@ -21,8 +21,23 @@ pub(crate) struct RootSessionOwner {
     pub(crate) revision: String,
     pub(crate) timeout_ms: u64,
     pub(crate) candidate_startup: Option<crate::profile::CandidateStartupV1>,
+    pub(crate) host_policy: Option<HostCapabilityPolicyV1>,
+    pub(crate) host_observation_ms: u64,
 }
 impl RootSessionOwner {
+    pub(crate) fn host_capabilities(&self) -> std::collections::BTreeSet<SandboxCapability> {
+        let Some(p) = &self.host_policy else {
+            return Default::default();
+        };
+        [
+            (p.exec, SandboxCapability::Exec),
+            (p.read, SandboxCapability::FileRead),
+            (p.overwrite, SandboxCapability::FileWrite),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, capability)| enabled.then_some(capability))
+        .collect()
+    }
     /// The legacy limit arguments are ignored; repository assembly owns resource budgets.
     pub(crate) fn new(
         config: ManagementConfig,
@@ -48,6 +63,8 @@ impl RootSessionOwner {
             revision,
             timeout_ms,
             candidate_startup: None,
+            host_policy: None,
+            host_observation_ms: timeout_ms,
         })
     }
 
@@ -83,7 +100,8 @@ impl RootSessionOwner {
             || record.execution_backing.joint() != Some(&p.admission.binding)
             || record.tenant_id.is_some()
             || !record.capabilities.runtime.is_empty()
-            || !record.capabilities.sandbox.is_empty()
+            || record.capabilities.sandbox != self.host_capabilities()
+            || p.request.load_host_policy != self.host_policy
             || record.isolation.boundary != IsolationBoundary::Host
         {
             return Err(unavailable("persisted Root publication input mismatch"));
@@ -756,6 +774,26 @@ impl JointSessionLifecycle for RootSessionOwner {
     fn configuration_revision(&self) -> &str {
         &self.revision
     }
+    async fn prepare_host_operation(
+        &self,
+        context: JointOperationContext,
+        session: SessionRecord,
+        request: JointHostRequest,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<JointHostAccess, SessionDomainError> {
+        if self.host_policy.is_none() {
+            return Err(unsupported_joint("host_operation"));
+        }
+        self.ensure_attached(&session, repository.clone()).await?;
+        crate::host::CandidateHostOwner::new(
+            self.config.clone(),
+            ROOT_OWNER_KIND.into(),
+            self.revision.clone(),
+            Duration::from_millis(self.host_observation_ms),
+        )?
+        .prepare_host_operation(context, session, request, repository)
+        .await
+    }
     async fn open(
         &self,
         context: JointOperationContext,
@@ -764,7 +802,7 @@ impl JointSessionLifecycle for RootSessionOwner {
     ) -> Result<SessionRecord, SessionDomainError> {
         self.validate_context(&context)?;
         if !input.capabilities.runtime.is_empty()
-            || !input.capabilities.sandbox.is_empty()
+            || input.capabilities.sandbox != self.host_capabilities()
             || input.normalized.isolation.boundary != IsolationBoundary::Host
             || input.normalized.workspace.root != self.config.fs_root.to_string_lossy()
             || !input.request.ext.is_empty()
@@ -827,6 +865,12 @@ impl JointSessionLifecycle for RootSessionOwner {
             {
                 return Err(unavailable("open replay changed identity or input"));
             }
+            if self.host_policy.is_some() {
+                let admission = repository.prepare_joint_operation(state.creation).await?;
+                repository
+                    .publish_joint_session(admission, old.clone())
+                    .await?;
+            }
             return Ok(old);
         }
         let pending = repository
@@ -861,7 +905,7 @@ impl JointSessionLifecycle for RootSessionOwner {
                 .map_err(|_| unavailable("Management preflight close failed"))?;
             let mut request = JointPrepareRequest {
                 candidate_load: None,
-                load_host_policy: None,
+                load_host_policy: self.host_policy.clone(),
                 candidate: None,
                 turn: None,
                 context,

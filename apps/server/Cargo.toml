@@ -32,6 +32,8 @@ agent-runtime-protocol = { path = "../../crates/protocol/runtime" }
 provider-protocol = { path = "../../crates/protocol/provider" }
 backend = { path = "../../crates/backend" }
 xgovernor-core = { path = "../../crates/core" }
+xgovernor-thinkthread-client = { path = "../../crates/thinkthread-client" }
+rusqlite.workspace = true
 xgovernor-manager = { path = "../../crates/manager" }
 xgovernor-runtime-pi = { path = "../runtime-pi" }
 xgovernor-runtime-xiaoo = { path = "../runtime-xiaoo" }

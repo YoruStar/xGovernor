@@ -54,6 +54,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_budget(budget())
+    }
+    fn with_budget(resource_budget: JointBudgetPolicy) -> Self {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
         let host = p.join("host");
@@ -118,9 +121,14 @@ impl Fixture {
                 },
             );
         }
-        let guard =
-            DeploymentGuard::acquire(&database, "deployment", &namespace, &resources, &budget())
-                .unwrap();
+        let guard = DeploymentGuard::acquire(
+            &database,
+            "deployment",
+            &namespace,
+            &resources,
+            &resource_budget,
+        )
+        .unwrap();
         guard
             .protect_server_values([
                 "synthetic-admin-bearer".into(),
@@ -4852,3 +4860,5 @@ async fn failed_joint_message_reactivates_through_joint_transactions_after_resta
         }
     }
 }
+#[path = "root_host.rs"]
+mod root_host;

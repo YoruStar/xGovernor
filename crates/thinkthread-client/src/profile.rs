@@ -451,6 +451,7 @@ pub struct ProfileRevision {
     can_open: bool,
     recovery_only: bool,
     host_sha256: String,
+    host_observation_ms: Option<u64>,
 }
 impl ProfileRevision {
     pub fn root(
@@ -460,7 +461,31 @@ impl ProfileRevision {
         create: sdk::ThinkThreadCreateRequest,
         timeout_ms: u64,
     ) -> Result<Self, SessionDomainError> {
-        Self::root_mode(profile, manifest, management, create, timeout_ms, false)
+        Self::root_mode(
+            profile, manifest, management, create, timeout_ms, false, None,
+        )
+    }
+    /// Enables request-bound Host operations for a newly provisioned Root revision.
+    pub fn root_with_host(
+        profile: ExecutionProfile,
+        manifest: &DeploymentManifest,
+        management: ManagementConfig,
+        create: sdk::ThinkThreadCreateRequest,
+        timeout_ms: u64,
+        host_observation_ms: u64,
+    ) -> Result<Self, SessionDomainError> {
+        if host_observation_ms == 0 || host_observation_ms > 86_400_000 {
+            return Err(denied());
+        }
+        Self::root_mode(
+            profile,
+            manifest,
+            management,
+            create,
+            timeout_ms,
+            false,
+            Some(host_observation_ms),
+        )
     }
     /// Reconstitutes an existing candidate revision for reconciliation only.
     pub fn recover_root(
@@ -470,7 +495,9 @@ impl ProfileRevision {
         create: sdk::ThinkThreadCreateRequest,
         timeout_ms: u64,
     ) -> Result<Self, SessionDomainError> {
-        Self::root_mode(profile, manifest, management, create, timeout_ms, true)
+        Self::root_mode(
+            profile, manifest, management, create, timeout_ms, true, None,
+        )
     }
     fn root_mode(
         profile: ExecutionProfile,
@@ -479,6 +506,7 @@ impl ProfileRevision {
         create: sdk::ThinkThreadCreateRequest,
         timeout_ms: u64,
         recovery_only: bool,
+        host_observation_ms: Option<u64>,
     ) -> Result<Self, SessionDomainError> {
         if recovery_only && profile.candidate_startup.is_none() {
             return Err(denied());
@@ -499,7 +527,27 @@ impl ProfileRevision {
             }
         }
         let template = serde_json::to_value(&create).map_err(|_| denied())?;
-        if template["agent"] != serde_json::json!({"kind":"profile","name":profile.tt_profile_ref})
+        let mut selector = template["agent"].clone();
+        if host_observation_ms.is_some() && profile.candidate_startup.is_none() {
+            if let Some(executable) = selector.get("executableOverride") {
+                let path = executable
+                    .as_str()
+                    .map(std::path::Path::new)
+                    .ok_or_else(denied)?;
+                if !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(denied());
+                }
+                selector
+                    .as_object_mut()
+                    .ok_or_else(denied)?
+                    .remove("executableOverride");
+            }
+        }
+        if selector != serde_json::json!({"kind":"profile","name":profile.tt_profile_ref})
             || create
                 .models
                 .as_ref()
@@ -511,7 +559,11 @@ impl ProfileRevision {
         }
         let mut frozen = profile.clone();
         frozen.enabled = false;
-        let digest = host_digest(&serde_json::json!({"profile":frozen,"create":template}));
+        let mut identity = serde_json::json!({"profile":frozen,"create":template});
+        if let Some(ms) = host_observation_ms {
+            identity["root_host"] = serde_json::json!({"observation_timeout_ms":ms});
+        }
+        let digest = host_digest(&identity);
         let mut owner = RootSessionOwner::new(
             management.clone(),
             create,
@@ -521,6 +573,14 @@ impl ProfileRevision {
             timeout_ms,
         )?;
         owner.candidate_startup = profile.candidate_startup.clone();
+        if let Some(ms) = host_observation_ms {
+            owner.host_policy = Some(host_policy(
+                &profile,
+                &management,
+                management.fs_root.to_string_lossy().into(),
+            ));
+            owner.host_observation_ms = ms;
+        }
         Ok(Self {
             profile,
             digest,
@@ -529,6 +589,7 @@ impl ProfileRevision {
             can_open: true,
             recovery_only,
             host_sha256: manifest.host_sha256.clone(),
+            host_observation_ms,
         })
     }
     pub fn host(
@@ -555,6 +616,7 @@ impl ProfileRevision {
             can_open: false,
             recovery_only: false,
             host_sha256: manifest.host_sha256.clone(),
+            host_observation_ms: None,
         })
     }
     fn context(
@@ -665,6 +727,9 @@ impl ProfileRouter {
             if let Some(startup) = &profile.candidate_startup {
                 references["candidate_startup"] =
                     serde_json::to_value(startup).map_err(|_| denied())?;
+            }
+            if let Some(ms) = revision.host_observation_ms {
+                references["root_host"] = serde_json::json!({"observation_timeout_ms":ms});
             }
             if let Some(permit) = &profile.experimental_candidate_save {
                 references["experimental_candidate_save"] =
@@ -891,7 +956,16 @@ impl SessionEnvironmentNormalizer for ProfileRouter {
                 network: NetworkIsolation::None,
                 metadata: serde_json::json!({}),
             },
-            sandbox_capabilities: BTreeSet::new(),
+            sandbox_capabilities: if selected.host_observation_ms.is_some() {
+                host_capabilities(
+                    &selected.profile,
+                    &context.principal,
+                    &context.owner_ref(),
+                    self.clock.now_ms(),
+                )?
+            } else {
+                BTreeSet::new()
+            },
             llm: None,
             lease: None,
         })
@@ -1190,7 +1264,11 @@ impl JointSessionLifecycle for ProfileRouter {
                 selected.management.clone(),
                 selected.profile.owner_kind.clone(),
                 selected.profile.revision.clone(),
-                std::time::Duration::from_millis(selected.profile.research_limits.wall_timeout_ms),
+                std::time::Duration::from_millis(
+                    selected
+                        .host_observation_ms
+                        .unwrap_or(selected.profile.research_limits.wall_timeout_ms),
+                ),
             )?
             .prepare_host_operation(context, session, request, repository)
             .await;
@@ -1312,7 +1390,11 @@ impl JointSessionLifecycle for ProfileRouter {
                 selected.management.clone(),
                 selected.profile.owner_kind.clone(),
                 selected.profile.revision.clone(),
-                std::time::Duration::from_millis(selected.profile.research_limits.wall_timeout_ms),
+                std::time::Duration::from_millis(
+                    selected
+                        .host_observation_ms
+                        .unwrap_or(selected.profile.research_limits.wall_timeout_ms),
+                ),
             )?
             .recover_host(pending.admission.intent_id, repository)
             .await
@@ -1354,5 +1436,69 @@ impl JointSessionLifecycle for ProfileRouter {
             .owner
             .close(context, session, note, repository)
             .await
+    }
+}
+
+fn host_capabilities(
+    p: &ExecutionProfile,
+    principal: &str,
+    owner: &str,
+    now: u64,
+) -> Result<BTreeSet<SandboxCapability>, SessionDomainError> {
+    let mut capabilities = BTreeSet::new();
+    for (operation, capability) in [
+        (Capability::HostRead, SandboxCapability::FileRead),
+        (Capability::HostWrite, SandboxCapability::FileWrite),
+        (Capability::HostExec, SandboxCapability::Exec),
+    ] {
+        if p.declaration.operation_subset.contains(&operation) {
+            p.admit(principal, owner, now, false, &operation)?;
+            capabilities.insert(capability);
+        }
+    }
+    Ok(capabilities)
+}
+
+fn host_policy(
+    p: &ExecutionProfile,
+    management: &ManagementConfig,
+    workspace: String,
+) -> HostCapabilityPolicyV1 {
+    HostCapabilityPolicyV1 {
+        schema_version: 1,
+        configuration_revision: p.revision.clone(),
+        deployment_id: p.deployment_id.clone(),
+        backend_release_ref: p.release.release_version.clone(),
+        sdk_fingerprint: EXPECTED_CONTRACT_FINGERPRINT.into(),
+        frozen_host_config_digest: management_config_digest(management),
+        evidence_refs: p.declaration.evidence_refs.values().cloned().collect(),
+        paths: HostPathPolicyV1 {
+            workspace_backend_root: workspace,
+            fs_relative_workspace: ".".into(),
+            home_relative: None,
+            mapping_version: 1,
+        },
+        exec: p
+            .declaration
+            .operation_subset
+            .contains(&Capability::HostExec),
+        read: p
+            .declaration
+            .operation_subset
+            .contains(&Capability::HostRead),
+        overwrite: p
+            .declaration
+            .operation_subset
+            .contains(&Capability::HostWrite),
+        max_timeout_ms: p.research_limits.wall_timeout_ms,
+        max_output_bytes: 65536,
+        max_argv_items: 256,
+        max_argv_bytes: 32768,
+        max_file_bytes: 1048576,
+        max_inflight: 16,
+        max_reserved_bytes: 16777216,
+        mkdir_timeout_ms: 30000,
+        exited_settlement_declared: true,
+        timeout_settlement_declared: false,
     }
 }
