@@ -182,6 +182,7 @@ while True:
         if cancellation:
             result["state"]=control.get("states",{}).get(params["messageId"],msg["state"])
             if result["state"]!="completed":result.pop("replyText",None)
+            result["replyTruncated"] = control.get("reply_truncated", False)
             if control.get("wait_fault")=="messageId":result["messageId"]="foreign-message"
             if control.get("wait_fault")=="recipientThinkthreadId":result["recipientThinkthreadId"]="foreign-root"
             if control.get("wait_fault")=="text":result["text"]="foreign-input"

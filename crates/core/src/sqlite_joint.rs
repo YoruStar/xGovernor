@@ -563,6 +563,44 @@ impl SqliteSessionRepository {
         }).await
     }
 
+    pub async fn reactivate_joint_session(
+        &self,
+        expected: SessionRecord,
+        now_ms: u64,
+    ) -> std::result::Result<SessionRecord, SessionDomainError> {
+        self.joint_transaction(move |tx| {
+            let binding = expected.execution_backing.joint().ok_or_else(|| conflict("not a joint Session"))?;
+            if expected.status != SessionStatus::Failed
+                || expected.last_error.as_deref() == Some("message_execution_invalidated")
+            {
+                return Err(conflict("joint Session cannot reactivate"));
+            }
+            let body: String = tx.query_row(
+                "SELECT s.body FROM joint_sessions s JOIN joint_bindings b ON b.id=s.binding_id JOIN joint_refs r ON r.kind='session' AND r.public_id=s.runtime_id AND r.binding_id=b.id WHERE s.runtime_id=?1 AND b.id=?2 AND b.owner_kind=?3 AND b.revision=?4 AND b.runtime_kind=?5 AND b.tenant_key=?6 AND b.state='active'",
+                params![expected.runtime_id, binding.binding_id, binding.owner_kind, binding.configuration_revision, expected.runtime.runtime_kind, tenant_key(expected.tenant_id.as_deref())],
+                |r| r.get(0),
+            )?;
+            if decode::<SessionRecord>(&body)? != expected {
+                return Err(conflict("joint Session changed during attachment"));
+            }
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM joint_fences f JOIN joint_bindings b ON b.id=?1 WHERE f.holder IS NOT NULL AND ((f.kind='source' AND f.id=?2) OR (f.kind='root' AND f.id=b.root_id)))",
+                params![binding.binding_id, expected.runtime_id], |r| r.get(0),
+            )?;
+            if busy {
+                return Err(conflict("joint Session has an unsettled operation"));
+            }
+            let mut record = expected;
+            record.status = SessionStatus::Idle;
+            record.updated_at_ms = now_ms;
+            tx.execute(
+                "UPDATE joint_sessions SET status='idle',updated_at_ms=?1,body=?2 WHERE runtime_id=?3",
+                params![now_ms, encode(&record)?, record.runtime_id],
+            )?;
+            Ok(record)
+        }).await
+    }
+
     pub async fn get_joint_turn(
         &self,
         runtime_id: String,

@@ -4725,3 +4725,130 @@ mod executable_fixture {
         "/../../tests/support/executable_fixture.rs"
     ));
 }
+
+#[tokio::test]
+async fn failed_joint_message_reactivates_through_joint_transactions_after_restart() {
+    for restart in [false, true] {
+        for truncated in [false, true] {
+            let f = cancel_fixture();
+            let router = f.stored().await;
+            let app = application(&f, &router);
+            cancel_control(
+                &f,
+                "A",
+                if truncated {
+                    json!({"reply_truncated":true})
+                } else {
+                    json!({"failed_text":"fails"})
+                },
+            );
+            let events =
+                cancel_events(cancel_submit(&app, "existing", "natural-fails", "first").await)
+                    .await;
+            assert_eq!(events.last().unwrap()["error"]["code"], "message_failed");
+            let original = router
+                .repository()
+                .get_joint_turn("existing".into(), "first".into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                original.terminal.as_ref().unwrap().failure.as_deref(),
+                Some(if truncated {
+                    "message_reply_truncated"
+                } else {
+                    "message_failed"
+                })
+            );
+            assert_eq!(
+                router
+                    .repository()
+                    .get("existing")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                SessionStatus::Failed
+            );
+            drop(app);
+            let router = if restart {
+                drop(router);
+                f.router(f.profile("A"), true).unwrap()
+            } else {
+                router
+            };
+            let app = application_with_ids(&f, &router, 100);
+            app.restore_tenant_session_counts().await.unwrap();
+            cancel_control(&f, "A", json!({}));
+            // Exercise both public reattachment and direct new-turn entry paths.
+            if truncated {
+                let request = serde_json::from_value(json!({"runtime_id":"existing","conversation_id":"conversation","sender_id":"sender"})).unwrap();
+                app.open(&SecurityContext::admin("operator"), request)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    router
+                        .repository()
+                        .get("existing")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    SessionStatus::Idle
+                );
+            }
+            let next = cancel_events(
+                cancel_submit(&app, "existing", "return exactly natural-result.", "next").await,
+            )
+            .await;
+            assert_eq!(next.last().unwrap()["outcome"], "complete");
+            assert_eq!(
+                router
+                    .repository()
+                    .get("existing")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                SessionStatus::Idle
+            );
+            assert_eq!(
+                router
+                    .repository()
+                    .get_joint_turn("existing".into(), "first".into())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                original
+            );
+            let trace = f.trace();
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|v| v["method"] == "message.send")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|v| v["method"] == "thinkthread.create")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|v| v["method"] == "thinkthread.start")
+                    .count(),
+                1
+            );
+            assert!(router
+                .repository()
+                .pending_joint_operations()
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+}

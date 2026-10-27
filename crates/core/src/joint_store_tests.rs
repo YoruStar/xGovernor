@@ -1237,3 +1237,94 @@ async fn unused_joint_reservation_kinds_reject_without_writes() {
         assert_eq!(before, after, "{kind}");
     }
 }
+
+#[tokio::test]
+async fn joint_reactivation_checks_durable_record_owner_and_fences() {
+    for blocker in [
+        "none",
+        "stale",
+        "invalidated",
+        "source",
+        "root",
+        "releasing",
+    ] {
+        let repo = SqliteSessionRepository::open_in_memory()
+            .unwrap()
+            .with_joint_budget_policy(budgets(3, 0))
+            .unwrap();
+        let (req, mut record) = open(&repo, "source", "live", "root").await;
+        record.status = SessionStatus::Failed;
+        record.last_error = Some("message_failed".into());
+        if blocker == "invalidated" {
+            record.last_error = Some("message_execution_invalidated".into());
+        }
+        repo.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE joint_sessions SET status='failed',body=?1 WHERE runtime_id='live'",
+                [serde_json::to_string(&record).unwrap()],
+            )
+            .unwrap();
+        match blocker {
+            "stale" => {
+                record.updated_at_ms += 1;
+            }
+            "source" | "root" => {
+                let id = if blocker == "source" { "live" } else { "root" };
+                repo.conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE joint_fences SET holder='in-flight' WHERE kind=?1 AND id=?2",
+                        rusqlite::params![blocker, id],
+                    )
+                    .unwrap();
+            }
+            "releasing" => {
+                repo.conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE joint_bindings SET state='releasing' WHERE id=?1",
+                        [&req.binding.binding_id],
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let before = repo.get("live").await.unwrap().unwrap();
+        let binding = repo.get_joint_binding(req.binding.clone()).await.unwrap();
+        let owners = repo.quota_session_owners().await.unwrap();
+        assert!(owners.is_empty());
+        let result = repo.reactivate_joint_session(record, 99).await;
+        if blocker == "none" {
+            let mut expected = before;
+            expected.status = SessionStatus::Idle;
+            expected.updated_at_ms = 99;
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(repo.get("live").await.unwrap().unwrap(), expected);
+            assert_eq!(repo.quota_session_owners().await.unwrap().len(), 1);
+        } else {
+            assert!(result.is_err(), "accepted {blocker}");
+            assert_eq!(repo.get("live").await.unwrap().unwrap(), before);
+            assert_eq!(repo.quota_session_owners().await.unwrap(), owners);
+        }
+        assert_eq!(
+            serde_json::to_value(repo.get_joint_binding(req.binding).await.unwrap()).unwrap(),
+            serde_json::to_value(binding).unwrap()
+        );
+        assert_eq!(
+            repo.conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM joint_refs WHERE kind='session'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+    }
+}

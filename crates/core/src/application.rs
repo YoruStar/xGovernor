@@ -478,6 +478,7 @@ pub struct SessionApplication {
     snapshot_transactions: Arc<tokio::sync::Mutex<()>>,
     snapshot_publication: Arc<tokio::sync::Mutex<()>>,
     open_publications: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    session_transitions: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     /// tenant_id → runtime IDs holding quota, including in-flight admission.
     tenant_sessions: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
     unpublished_admissions: Arc<Mutex<HashMap<String, UnpublishedAdmission>>>,
@@ -513,6 +514,49 @@ impl Drop for OpenReservation {
         if let Some(tenant_id) = &self.tenant_id {
             self.application
                 .release_tenant_session(tenant_id, &self.runtime_id);
+        }
+    }
+}
+
+/// Owns the admission slot until all durable writes and their readback finish.
+struct SessionTransition {
+    application: SessionApplication,
+    tenant_id: Option<String>,
+    runtime_id: String,
+    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl SessionTransition {
+    async fn finish(mut self) -> Result<(), SessionDomainError> {
+        let result = if let Some(tenant) = &self.tenant_id {
+            self.application
+                .reconcile_tenant_session_slot_locked(tenant, &self.runtime_id)
+                .await
+        } else {
+            Ok(())
+        };
+        // A failed readback retains the slot, rather than guessing about a write.
+        self.tenant_id = None;
+        result
+    }
+}
+
+impl Drop for SessionTransition {
+    fn drop(&mut self) {
+        if let Some(tenant) = self.tenant_id.take() {
+            let application = self.application.clone();
+            let runtime_id = self.runtime_id.clone();
+            let lock = self.lock.take();
+            tokio::spawn(async move {
+                let _lock = lock;
+                if application
+                    .reconcile_tenant_session_slot_locked(&tenant, &runtime_id)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(runtime_id, "quota readback failed; slot retained");
+                }
+            });
         }
     }
 }
@@ -583,6 +627,7 @@ impl SessionApplication {
             snapshot_transactions: Default::default(),
             snapshot_publication: Default::default(),
             open_publications: Default::default(),
+            session_transitions: Default::default(),
             tenant_sessions: Arc::new(Mutex::new(HashMap::new())),
             unpublished_admissions: Default::default(),
         })
@@ -764,6 +809,16 @@ impl SessionApplication {
     }
 
     async fn reconcile_tenant_session_slot(
+        &self,
+        tenant_id: &str,
+        runtime_id: &str,
+    ) -> Result<(), SessionDomainError> {
+        let _transition = self.lock_session_transition(runtime_id).await;
+        self.reconcile_tenant_session_slot_locked(tenant_id, runtime_id)
+            .await
+    }
+
+    async fn reconcile_tenant_session_slot_locked(
         &self,
         tenant_id: &str,
         runtime_id: &str,
@@ -1629,6 +1684,8 @@ impl SessionApplication {
                 // implements state export.
                 if terminal {
                     let persisted = async {
+                        let _transition =
+                            application.lock_session_transition(&event_runtime_id).await;
                         let state = match state_runtime
                             .export_state(&event_runtime_id)
                             .await
@@ -1663,7 +1720,7 @@ impl SessionApplication {
                         records.save(record).await?;
                         if let Some(tenant) = &tenant_id {
                             application
-                                .reconcile_tenant_session_slot(tenant, &event_runtime_id)
+                                .reconcile_tenant_session_slot_locked(tenant, &event_runtime_id)
                                 .await?;
                         }
                         Ok::<(), SessionDomainError>(())
@@ -2008,7 +2065,8 @@ impl SessionApplication {
             has_open_intent(&self.records.operation_intents().await?, runtime_id),
         ) {
             if let Some(tenant_id) = &record.tenant_id {
-                self.release_tenant_session(tenant_id, runtime_id);
+                self.reconcile_tenant_session_slot(tenant_id, runtime_id)
+                    .await?;
             }
             return Ok(SessionControlResponse {
                 runtime_id: runtime_id.to_string(),
@@ -3627,6 +3685,26 @@ impl SessionApplication {
         lock.lock_owned().await
     }
 
+    async fn lock_session_transition(&self, runtime_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut transitions = self
+                .session_transitions
+                .lock()
+                .expect("session transition lock poisoned");
+            transitions.retain(|_, lock| lock.strong_count() > 0);
+            transitions
+                .entry(runtime_id.into())
+                .or_default()
+                .upgrade()
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    transitions.insert(runtime_id.into(), Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        lock.lock_owned().await
+    }
+
     async fn lock_runtime_ids<const N: usize>(
         &self,
         mut ids: [&str; N],
@@ -3795,36 +3873,68 @@ impl SessionApplication {
         ctx: &SecurityContext,
         record: &SessionRecord,
     ) -> Result<(), SessionDomainError> {
-        let reactivating = record.status == SessionStatus::Failed;
-        if reactivating {
-            if let Some(tenant) = &record.tenant_id {
-                self.reserve_tenant_session(tenant, &record.runtime_id, ctx.quota.max_sessions)
-                    .map_err(|limit| SessionDomainError::QuotaExceeded {
-                        scope: "sessions".into(),
-                        limit,
-                    })?;
-            }
-        }
-        let result = self.ensure_runtime_attached_impl(ctx, record).await;
-        if result.is_ok() && reactivating {
-            let mut updated = self.records.get(&record.runtime_id).await?.ok_or_else(|| {
-                SessionDomainError::NotFound {
-                    runtime_id: record.runtime_id.clone(),
+        let lock = self.lock_session_transition(&record.runtime_id).await;
+        let transition = SessionTransition {
+            application: self.clone(),
+            tenant_id: record.tenant_id.clone(),
+            runtime_id: record.runtime_id.clone(),
+            lock: Some(lock),
+        };
+        let application = self.clone();
+        let ctx = ctx.clone();
+        let runtime_id = record.runtime_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Dropping the caller must not cancel a SQLite write whose commit can
+        // outlive its future. The worker owns both the slot and the serial lock.
+        tokio::spawn(async move {
+            let result = async {
+                let record = application.lookup_session(&ctx, &runtime_id).await?;
+                application.require_completed_open(&record).await?;
+                let reactivating = record.status == SessionStatus::Failed;
+                if reactivating {
+                    if let Some(tenant) = &record.tenant_id {
+                        application
+                            .reserve_tenant_session(tenant, &runtime_id, ctx.quota.max_sessions)
+                            .map_err(|limit| SessionDomainError::QuotaExceeded {
+                                scope: "sessions".into(),
+                                limit,
+                            })?;
+                    }
                 }
-            })?;
-            if updated.status == SessionStatus::Failed {
-                updated.status = SessionStatus::Idle;
-                updated.updated_at_ms = self.clock.now_ms();
-                self.records.save(updated).await?;
-            }
-        }
-        if result.is_err() {
-            if let Some(tenant) = &record.tenant_id {
-                self.reconcile_tenant_session_slot(tenant, &record.runtime_id)
+                application
+                    .ensure_runtime_attached_impl(&ctx, &record)
                     .await?;
+                // A disconnected caller does not request a new Idle transition.
+                // Its durable attachment outcome still determines slot ownership.
+                if reactivating && !tx.is_closed() {
+                    let mut updated =
+                        application.records.get(&runtime_id).await?.ok_or_else(|| {
+                            SessionDomainError::NotFound {
+                                runtime_id: runtime_id.clone(),
+                            }
+                        })?;
+                    if updated.status == SessionStatus::Failed {
+                        if updated.execution_backing.joint().is_some() {
+                            application
+                                .records
+                                .reactivate_joint_session(updated, application.clock.now_ms())
+                                .await?;
+                        } else {
+                            updated.status = SessionStatus::Idle;
+                            updated.updated_at_ms = application.clock.now_ms();
+                            application.records.save(updated).await?;
+                        }
+                    }
+                }
+                Ok(())
             }
-        }
-        result
+            .await;
+            let reconciled = transition.finish().await;
+            let _ = tx.send(reconciled.and(result));
+        });
+        rx.await.map_err(|_| SessionDomainError::Unavailable {
+            message: "session attachment task failed".into(),
+        })?
     }
     async fn ensure_runtime_attached_impl(
         &self,
@@ -3936,7 +4046,7 @@ impl SessionApplication {
         let _ = self.records.save(updated).await;
         if let Some(tenant_id) = &record.tenant_id {
             if self
-                .reconcile_tenant_session_slot(tenant_id, &record.runtime_id)
+                .reconcile_tenant_session_slot_locked(tenant_id, &record.runtime_id)
                 .await
                 .is_err()
             {
@@ -4217,6 +4327,14 @@ pub trait SessionRepository: Send + Sync {
         _request: crate::JointPrepareRequest,
     ) -> Result<crate::JointAdmission, SessionDomainError> {
         Err(crate::unsupported_joint("prepare_joint_operation"))
+    }
+    /// Reactivates only this unchanged, recoverable failed joint record.
+    async fn reactivate_joint_session(
+        &self,
+        _expected: SessionRecord,
+        _now_ms: u64,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        Err(crate::unsupported_joint("reactivate"))
     }
     async fn get_joint_turn(
         &self,

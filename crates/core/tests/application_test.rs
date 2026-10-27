@@ -5091,3 +5091,6 @@ async fn failed_turn_releases_quota_before_terminal_delivery() {
         Err(SessionDomainError::QuotaExceeded { .. })
     ));
 }
+
+#[path = "support/session_reactivation.rs"]
+mod session_reactivation;

@@ -410,6 +410,13 @@ impl SessionRepository for SqliteSessionRepository {
     ) -> Result<crate::JointAdmission, SessionDomainError> {
         SqliteSessionRepository::prepare_joint_operation(self, request).await
     }
+    async fn reactivate_joint_session(
+        &self,
+        expected: SessionRecord,
+        now_ms: u64,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        SqliteSessionRepository::reactivate_joint_session(self, expected, now_ms).await
+    }
     async fn get_joint_turn(
         &self,
         runtime_id: String,
