@@ -343,6 +343,40 @@ fn read_session(conn: &Connection, id: &str) -> Result<Option<SessionRecord>, St
 
 #[async_trait]
 impl SessionRepository for SqliteSessionRepository {
+    async fn lease_recovery_sessions(&self) -> Result<Vec<SessionRecord>, SessionDomainError> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| SessionDomainError::Unavailable {
+                message: "repository lock poisoned".into(),
+            })?;
+            let mut statement = conn
+                .prepare("SELECT body FROM joint_sessions WHERE status!='closed'")
+                .map_err(|e| SessionDomainError::Unavailable {
+                    message: e.to_string(),
+                })?;
+            let rows = statement
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| SessionDomainError::Unavailable {
+                    message: e.to_string(),
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| SessionDomainError::Unavailable {
+                    message: e.to_string(),
+                })?;
+            rows.into_iter()
+                .map(|s| {
+                    serde_json::from_str(&s).map_err(|_| SessionDomainError::Unavailable {
+                        message: "invalid recovered Session".into(),
+                    })
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| SessionDomainError::Unavailable {
+            message: "lease recovery unavailable".into(),
+        })?
+    }
+
     fn host_repository(&self) -> Option<&dyn crate::HostRepository> {
         Some(self)
     }

@@ -124,7 +124,7 @@ impl RootSessionOwner {
             compensation: step.starts_with("compensate_"),
         })
     }
-    async fn step(
+    pub(crate) async fn step(
         &self,
         client: &sdk::ThinkThreadClient,
         repository: &Arc<dyn SessionRepository>,
@@ -983,6 +983,9 @@ impl JointSessionLifecycle for RootSessionOwner {
         pending: JointPendingOperation,
         repository: Arc<dyn SessionRepository>,
     ) -> Result<(), SessionDomainError> {
+        if pending.request.context.operation == "close" {
+            return crate::close::resume(self, pending, repository).await;
+        }
         if pending.request.context.operation == "turn" {
             Box::pin(self.resume_message(pending, repository)).await?;
             return Ok(());
@@ -1003,6 +1006,24 @@ impl JointSessionLifecycle for RootSessionOwner {
         }
         self.resume(pending, repository).await?;
         Ok(())
+    }
+    async fn close(
+        &self,
+        context: JointOperationContext,
+        session: SessionRecord,
+        note: Option<String>,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        if session.status == SessionStatus::Closed {
+            return Ok(session);
+        }
+        let id = session.runtime_id.clone();
+        let pending = crate::close::prepare(context, session, repository.clone(), note).await?;
+        Box::pin(crate::close::resume(self, pending, repository.clone())).await?;
+        repository
+            .get(&id)
+            .await?
+            .ok_or_else(|| unavailable("closed Session absent"))
     }
     async fn check_alive(
         &self,

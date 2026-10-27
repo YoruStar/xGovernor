@@ -1620,10 +1620,10 @@ async fn authenticated_http_rejects_forged_identity_and_preserves_original_queri
             json!({"runtime_id":"existing"}),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["code"],
-            "unsupported_capability"
+            "conflict"
         );
         assert_safe(&body);
     }

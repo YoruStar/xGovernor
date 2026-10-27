@@ -124,8 +124,8 @@ Unpublished compensation atomically fences ordinary execution and publication
 before stop/remove. It uses only the binding's exact known Root, never force or
 resource discovery, and requires a separate public absence observation before
 releasing ownership. Failed create without a trustworthy residual identity stays
-pending. Public close, lease/reaper cleanup and retained checkpoints remain
-unsupported.
+pending. Session close and lease/reaper cleanup use the persistent release path
+below. Retained checkpoints remain unsupported on the direct owner.
 
 `SqliteSessionRepository::with_joint_transactions()` explicitly enables the
 storage seam for assembly with a verified owner. Its default remains disabled;
@@ -151,7 +151,7 @@ Terminal state and source-fence release commit together. The application emits
 one full reply delta and one terminal, with explicit unknown metering. Replaying
 an idempotency key returns the original receipt; changed input conflicts. These
 operations provide ordinary cancellation as described below; streaming, policy
-enforcement, public checkpoints and public close remain unsupported.
+enforcement and public checkpoints remain unsupported on the direct owner.
 
 ## Server-side execution profiles
 
@@ -220,7 +220,8 @@ terminal-only unknown metering. The Host adapter supports only the existing
 private-candidate read, overwrite and exec mapping with its original limits.
 Ordinary cancel requires the supplier evidence, checkpoint requirement and
 matching caller permission before delegating to the original owner. Candidate
-capture/load and public close retain their existing unsupported behavior.
+capture/load require explicit experimental permission. Session close preserves
+independent candidate ownership as described below.
 No production backend registration is added.
 
 An enrolled database retains its deployment protection across connection and
@@ -307,3 +308,29 @@ is irreversible, including after another process restart or restoration of the
 original configuration. Unknown effects retain their ownership and reservations
 until reconciliation proves compensation complete. Ordinary strict assembly can
 then load the same candidate again.
+
+## Session close and retained ownership
+
+Explicit close, orphan reaping and reclaim use the same persistent close intent.
+Each stop/remove is claimed once; lost responses are recovered only through the
+original operation UUID. Fresh identity checks precede deletion. Successful
+per-target receipts and a public absence observation precede release. Sixteen
+unsuccessful reconciliation attempts produce a persistent blocker; automatic
+native observations then stop. Configuration drift also blocks cleanup without
+replacing the original revision or operation identity.
+
+Closing a Root Session with candidate or proof references retires only its public
+Session reference, Session reservation and lease. The Root binding, creation
+journal, generation, startup evidence and Root reservation remain available for
+candidate loading. Candidate holds and cleanup-only holds have separate retained
+reasons. Without those holds, close stops/removes the owned Root and records its
+absence before releasing the binding.
+
+Closing a loaded Session removes only its live Child and private branch. It
+releases the live candidate reference and live allocation, retaining independent
+proof checkpoints, cleanup items and proof allocations. Candidate deletion,
+proof cleanup consumption and Root-wide recovery remain unavailable. Retained
+resources count against deployment budgets; closing public Sessions does not
+recover those units. Closed public Sessions reject execution, attachment and
+Host access. A restart watches every unclosed joint Session for orphan reaping,
+including Sessions that never established a client heartbeat.

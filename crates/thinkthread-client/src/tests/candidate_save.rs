@@ -161,7 +161,6 @@ async fn experimental_candidate_public_save_preserves_declarations_and_continues
         .await
         .is_err());
     for id in [
-        "source",
         k.backing_id.as_deref().unwrap(),
         k.paired_checkpoint_id.as_deref().unwrap(),
     ] {
@@ -214,6 +213,20 @@ async fn experimental_candidate_public_save_preserves_declarations_and_continues
             .count(),
         2
     );
+    let before_close = mutations(&f).len();
+    let closed = application
+        .close(
+            &SecurityContext::admin("operator"),
+            "source",
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        closed.status,
+        session_protocol::SessionLifecycleStatus::Closed
+    );
+    assert_eq!(mutations(&f).len(), before_close);
 }
 #[tokio::test]
 async fn experimental_candidate_default_switch_refuses_without_persistent_changes() {
@@ -851,6 +864,54 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
     .unwrap();
     let ctx = SecurityContext::admin("operator");
     let source_id = input["source_id"].as_str().unwrap();
+    if mode == "lease-reap" {
+        let leases = Arc::new(SessionLeaseTable::new());
+        let application = application.with_lease_table(leases.clone());
+        application.restore_tenant_session_counts().await.unwrap();
+        let reaper = spawn_orphan_reaper_with_config(
+            application,
+            leases.clone(),
+            OrphanReaperConfig {
+                threshold: Duration::from_millis(10),
+                interval: Duration::from_millis(50),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let record = router.repository().get(source_id).await.unwrap().unwrap();
+                if record.status == SessionStatus::Closed && leases.snapshot().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        reaper.abort();
+        emit(
+            "lease-reap-result",
+            json!({"status":"closed","lease_count":leases.snapshot().await.len()}),
+        );
+        return;
+    }
+    if mode == "close" {
+        let result = application
+            .close(
+                &ctx,
+                input["close_runtime"].as_str().unwrap_or(source_id),
+                Default::default(),
+            )
+            .await;
+        emit(
+            "close-result",
+            match &result {
+                Ok(v) => serde_json::to_value(v).unwrap(),
+                Err(e) => json!({"error":e.to_string()}),
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        return;
+    }
     if mode == "loaded-host-write" {
         let id = input["load_runtime"].as_str().unwrap_or("loaded");
         let record = router.repository().get(id).await.unwrap().unwrap();
@@ -980,7 +1041,11 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         }
         return;
     }
-    if mode == "open-save" || mode == "open-blocked" || mode == "open-diagnostic" {
+    if mode == "open-save"
+        || mode == "open-blocked"
+        || mode == "open-diagnostic"
+        || mode == "open-only"
+    {
         let request: session_protocol::SessionOpenRequest =
             serde_json::from_value(json!({"conversation_id":"native-save","sender_id":"operator"}))
                 .unwrap();
@@ -1015,6 +1080,9 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
             .await
             .unwrap();
         emit("opened", json!({"source":source_id}));
+        if mode == "open-only" {
+            return;
+        }
         let record = router.repository().get(source_id).await.unwrap().unwrap();
         let context = JointOperationContext {
             intent_id: "native-initial-message".into(),
@@ -1303,6 +1371,7 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
         let root_id = binding
             .objects
             .iter()
+            .chain(binding.absent_objects.iter())
             .find(|o| o.kind == "root")
             .unwrap()
             .id
@@ -1330,6 +1399,14 @@ print(json.dumps(sorted(out,key=lambda x:x['path']),sort_keys=True))"#;
                 thinkthread_id: root_id.clone(),
             })
             .await;
+        if matches!(&view,Err(sdk::ManagementError::Rejected(e)) if e.code=="ThinkThreadNotFound") {
+            emit(
+                "cleanup-root-already-absent",
+                json!({"thinkthreadId":root_id}),
+            );
+            client.close().await.unwrap();
+            return;
+        }
         emit(
             "cleanup-root-before",
             match view {
@@ -3838,3 +3915,6 @@ mod load_tests;
 
 #[path = "candidate_startup.rs"]
 mod startup_tests;
+
+#[path = "close.rs"]
+mod close_tests;

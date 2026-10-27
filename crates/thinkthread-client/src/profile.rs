@@ -819,6 +819,9 @@ impl ProfileRouter {
         &'a self,
         session: &SessionRecord,
     ) -> Result<&'a ProfileRevision, SessionDomainError> {
+        if session.status == SessionStatus::Closed {
+            return Err(denied());
+        }
         let binding = session.execution_backing.joint().ok_or_else(denied)?;
         let selected = self.revision(&binding.configuration_revision)?;
         if selected.recovery_only
@@ -1225,11 +1228,32 @@ impl JointSessionLifecycle for ProfileRouter {
         repository: Arc<dyn SessionRepository>,
     ) -> Result<(), SessionDomainError> {
         self.check_repository(&repository)?;
-        let selected = self.revision(&pending.admission.binding.configuration_revision)?;
+        let selected = match self.revision(&pending.admission.binding.configuration_revision) {
+            Ok(selected) => selected,
+            Err(error) => {
+                if pending.request.context.operation == "close" {
+                    crate::close::block(&pending, repository, "configuration_changed").await?;
+                }
+                return Err(error);
+            }
+        };
+        if pending.request.context.operation == "close"
+            && selected
+                .profile
+                .candidate_startup
+                .as_ref()
+                .is_some_and(|s| s.validate_sources().is_err())
+        {
+            crate::close::block(&pending, repository, "configuration_changed").await?;
+            return Err(denied());
+        }
         if selected.recovery_only
             && pending.request.candidate.is_none()
             && pending.request.candidate_load.is_none()
         {
+            if pending.request.context.operation == "close" {
+                crate::close::block(&pending, repository, "configuration_changed").await?;
+            }
             return Err(denied());
         }
         if pending.request.candidate.is_some() || pending.request.candidate_load.is_some() {
@@ -1296,5 +1320,39 @@ impl JointSessionLifecycle for ProfileRouter {
         }
         selected.owner.reconcile(pending, repository).await
     }
-    // Public close remains disabled until its resource lifecycle is assembled.
+    async fn close(
+        &self,
+        context: JointOperationContext,
+        session: SessionRecord,
+        note: Option<String>,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        self.check_repository(&repository)?;
+        let binding = session.execution_backing.joint().ok_or_else(denied)?;
+        let selected = self
+            .revisions
+            .get(&binding.configuration_revision)
+            .ok_or_else(denied)?;
+        if binding.owner_kind != selected.profile.owner_kind
+            || session.runtime.runtime_kind != selected.profile.runtime_kind
+        {
+            return Err(denied());
+        }
+        if selected.recovery_only
+            || self.revision(&binding.configuration_revision).is_err()
+            || selected
+                .profile
+                .candidate_startup
+                .as_ref()
+                .is_some_and(|s| s.validate_sources().is_err())
+        {
+            let p = crate::close::prepare(context, session, repository.clone(), note).await?;
+            crate::close::block(&p, repository, "configuration_changed").await?;
+            return Err(denied());
+        }
+        selected
+            .owner
+            .close(context, session, note, repository)
+            .await
+    }
 }

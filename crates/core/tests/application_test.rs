@@ -510,11 +510,24 @@ impl AgentRuntime for CompletingRuntime {
         &self,
         input: RuntimeTurnInput,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
+        let fail = input.text == "fail-for-quota";
         *self.submitted.lock().await = Some(input);
         let (tx, rx) = mpsc::channel(2);
-        tx.send(RuntimeEvent::Completed {
-            outcome: session_protocol::SessionTurnOutcome::Complete,
-            usage: SessionUsage::default(),
+        tx.send(if fail {
+            RuntimeEvent::Failed {
+                error: agent_runtime_protocol::RuntimeFailure {
+                    code: "injected".into(),
+                    message: "injected failure".into(),
+                    retryable: false,
+                    details: serde_json::Value::Null,
+                },
+                usage: SessionUsage::default(),
+            }
+        } else {
+            RuntimeEvent::Completed {
+                outcome: session_protocol::SessionTurnOutcome::Complete,
+                usage: SessionUsage::default(),
+            }
         })
         .await
         .unwrap();
@@ -4945,4 +4958,136 @@ async fn admission_retry_waits_for_snapshot_recovery_to_finish() {
         "admission-recovery-order",
         serde_json::json!({"retry_waited_for_background_recovery":true,"source_preserved":true,"new_target_preserved":true,"final_instances":f.manager.global_active_count()}),
     );
+}
+
+#[tokio::test]
+async fn failed_session_reactivation_obeys_quota_before_and_after_recovery() {
+    for recovery in [false, true] {
+        let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+        for (id, status) in [
+            ("failed", SessionStatus::Failed),
+            ("sibling", SessionStatus::Idle),
+        ] {
+            let mut record = test_record();
+            record.runtime_id = id.into();
+            record.tenant_id = Some("tenant-a".into());
+            record.status = status;
+            records.save(record).await.unwrap();
+        }
+        let build = || {
+            SessionApplication::new(
+                Arc::new(CompletingRuntime::default()),
+                test_provider_managers(),
+                records.clone(),
+                Arc::new(FixedTurnId),
+                Arc::new(FixedTurnId),
+                Arc::new(UnusedEnvironment),
+                Arc::new(FixedTurnId),
+            )
+        };
+        let app = build();
+        app.restore_tenant_session_counts().await.unwrap();
+        let app = if recovery {
+            let restored = build();
+            restored.restore_tenant_session_counts().await.unwrap();
+            restored
+        } else {
+            app
+        };
+        let ctx = tenant_ctx().with_quota(TenantQuota {
+            max_sessions: Some(1),
+            ..Default::default()
+        });
+        let request = || {
+            serde_json::from_value(serde_json::json!({"runtime_id":"failed","conversation_id":"test","sender_id":"test"})).unwrap()
+        };
+        assert!(matches!(
+            app.open(&ctx, request()).await,
+            Err(SessionDomainError::QuotaExceeded { .. })
+        ));
+        assert_eq!(
+            records.get("failed").await.unwrap().unwrap().status,
+            SessionStatus::Failed
+        );
+        app.close(&ctx, "sibling", Default::default())
+            .await
+            .unwrap();
+        app.open(&ctx, request()).await.unwrap();
+        assert_eq!(
+            records.get("failed").await.unwrap().unwrap().status,
+            SessionStatus::Idle
+        );
+        let mut other = test_record();
+        other.runtime_id = "other-failed".into();
+        other.tenant_id = Some("tenant-a".into());
+        other.status = SessionStatus::Failed;
+        records.save(other).await.unwrap();
+        let blocked=serde_json::from_value(serde_json::json!({"runtime_id":"other-failed","conversation_id":"test","sender_id":"test"})).unwrap();
+        assert!(matches!(
+            app.open(&ctx, blocked).await,
+            Err(SessionDomainError::QuotaExceeded { .. })
+        ));
+        app.close(&ctx, "failed", Default::default()).await.unwrap();
+        app.close(&ctx, "failed", Default::default()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_turn_releases_quota_before_terminal_delivery() {
+    let records = Arc::new(SqliteSessionRepository::open_in_memory().unwrap());
+    for (id, status) in [
+        ("failing", SessionStatus::Idle),
+        ("replacement", SessionStatus::Failed),
+    ] {
+        let mut record = test_record();
+        record.runtime_id = id.into();
+        record.tenant_id = Some("tenant-a".into());
+        record.status = status;
+        records.save(record).await.unwrap();
+    }
+    let app = SessionApplication::new(
+        Arc::new(CompletingRuntime::default()),
+        test_provider_managers(),
+        records.clone(),
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(UnusedEnvironment),
+        Arc::new(FixedTurnId),
+    );
+    let ctx = tenant_ctx().with_quota(TenantQuota {
+        max_sessions: Some(1),
+        ..Default::default()
+    });
+    app.restore_tenant_session_counts().await.unwrap();
+    let request =
+        serde_json::from_value(serde_json::json!({"runtime_id":"failing","text":"fail-for-quota"}))
+            .unwrap();
+    let mut events = app
+        .submit_turn(&ctx, request)
+        .await
+        .unwrap()
+        .events
+        .unwrap();
+    while let Some(event) = events.recv().await {
+        if matches!(event, SessionEvent::TurnFailed { .. }) {
+            break;
+        }
+    }
+    assert_eq!(
+        records.get("failing").await.unwrap().unwrap().status,
+        SessionStatus::Failed
+    );
+    let replacement = serde_json::from_value(
+        serde_json::json!({"runtime_id":"replacement","conversation_id":"test","sender_id":"test"}),
+    )
+    .unwrap();
+    app.open(&ctx, replacement).await.unwrap();
+    let blocked = serde_json::from_value(
+        serde_json::json!({"runtime_id":"failing","conversation_id":"test","sender_id":"test"}),
+    )
+    .unwrap();
+    assert!(matches!(
+        app.open(&ctx, blocked).await,
+        Err(SessionDomainError::QuotaExceeded { .. })
+    ));
 }

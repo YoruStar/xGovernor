@@ -188,7 +188,8 @@ impl SessionLeaseTable {
         };
         let mut table = self.shard_for(session_id).lock().await;
         match table.get_mut(session_id) {
-            Some(lease) if lease.client_id == client_id => {
+            Some(lease) if lease.client_id == client_id || lease.client_id.is_empty() => {
+                lease.client_id = client_id.to_owned();
                 lease.last_heartbeat_ms = now;
                 // Refresh display identity only when the caller provides a
                 // value — a `None` (e.g. hostname resolution failed) must
@@ -246,7 +247,8 @@ impl SessionLeaseTable {
         };
         let mut table = self.shard_for(session_id).lock().await;
         match table.get_mut(session_id) {
-            Some(lease) if lease.client_id == client_id => {
+            Some(lease) if lease.client_id == client_id || lease.client_id.is_empty() => {
+                lease.client_id = client_id.to_owned();
                 lease.last_heartbeat_ms = now;
                 Ok(())
             }
@@ -328,7 +330,7 @@ impl SessionLeaseTable {
         // Anonymous (`None`) callers never match the recorded holder; they
         // fall through to the stale / Busy arms below.
         let is_holder = client_id.is_some_and(|cid| lease.client_id == cid);
-        if is_holder || lease.is_stale(now, self.stale_threshold_ms) {
+        if is_holder || lease.client_id.is_empty() || lease.is_stale(now, self.stale_threshold_ms) {
             Ok(())
         } else {
             Err(LeaseCheckFailure::Busy {
@@ -397,6 +399,17 @@ impl SessionLeaseTable {
     pub async fn remove(&self, session_id: &str) {
         let mut table = self.shard_for(session_id).lock().await;
         table.remove(session_id);
+    }
+
+    /// Watch a recovered Session without inventing a client lease holder.
+    pub async fn watch_unattached(&self, session_id: &str) {
+        if let Ok(now) = current_time_ms() {
+            self.shard_for(session_id)
+                .lock()
+                .await
+                .entry(session_id.into())
+                .or_insert_with(|| fresh_lease(String::new(), None, None, now));
+        }
     }
 
     /// Snapshot for the GC reaper: `(session_id, holder_client_id,

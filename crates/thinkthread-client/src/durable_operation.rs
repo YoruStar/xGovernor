@@ -175,6 +175,58 @@ impl<'a> DurableManagementOperation<'a> {
                 }
             }
             "thinkthread.stop" | "thinkthread.remove" => {
+                if pending.request.context.operation == "close" {
+                    let binding = self
+                        .repository
+                        .get_joint_binding(admission.binding.clone())
+                        .await?
+                        .ok_or(DurableOperationError::Identity("close binding absent"))?;
+                    let targets = native.params["thinkthreadIds"]
+                        .as_array()
+                        .ok_or(DurableOperationError::Identity("close targets absent"))?;
+                    let plan = pending
+                        .native
+                        .iter()
+                        .find(|(n, _)| n.method == "joint.close.plan")
+                        .and_then(|(_, o)| o.as_ref())
+                        .ok_or(DurableOperationError::Identity("close plan absent"))?;
+                    let id = targets.first().and_then(Value::as_str).unwrap_or("");
+                    let canonical = if native.method == "thinkthread.stop" {
+                        serde_json::to_value(decode::<sdk::ThinkThreadStopRequest>(
+                            native.params.clone(),
+                        )?)
+                        .unwrap()
+                    } else {
+                        serde_json::to_value(decode::<sdk::ThinkThreadRemoveRequest>(
+                            native.params.clone(),
+                        )?)
+                        .unwrap()
+                    };
+                    if targets.len() != 1
+                        || native.params != canonical
+                        || native.params["force"] != false
+                        || native.compensation
+                        || binding.stage != "releasing"
+                        || !plan
+                            .resources
+                            .iter()
+                            .any(|o| o.id == id && (o.kind == "root" || o.kind == "child"))
+                        || !binding
+                            .objects
+                            .iter()
+                            .chain(binding.absent_objects.iter())
+                            .any(|o| o.id == id && (o.kind == "root" || o.kind == "child"))
+                        || native.effect
+                            != if native.method == "thinkthread.remove" {
+                                NativeEffect::Remove
+                            } else {
+                                NativeEffect::Mutate
+                            }
+                    {
+                        return Err(DurableOperationError::Identity("close does not own target"));
+                    }
+                    return Ok((pending, native, outcome));
+                }
                 if pending.request.context.operation != "open"
                     || pending.request.publication_input.is_none()
                 {
@@ -297,6 +349,9 @@ impl<'a> DurableManagementOperation<'a> {
                 )
                 .await?;
         }
+        if step.starts_with("close_") {
+            crate::close::boundary("claimed", step).await;
+        }
         let reply = match native.method.as_str() {
             "thinkthread.create" => self
                 .client
@@ -340,6 +395,9 @@ impl<'a> DurableManagementOperation<'a> {
                 .map(|r| (r.operation, json!({"targets":r.targets}))),
             _ => unreachable!(),
         };
+        if step.starts_with("close_") {
+            crate::close::boundary("sent", step).await;
+        }
         match reply {
             Ok((handle, result)) => {
                 validate_handle(&native, &handle)?;

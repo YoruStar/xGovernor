@@ -3,6 +3,9 @@ use crate::{
     joint_store::*, JointCheckpointRecord, SessionDomainError, SessionRecord, SessionStatus,
     SqliteSessionRepository,
 };
+#[path = "sqlite_joint_close.rs"]
+mod close;
+
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::BTreeSet;
@@ -459,7 +462,7 @@ impl SqliteSessionRepository {
                     params![kind,public_id,binding.binding_id],|r|r.get(0))?;
                 if !owned {return Err(conflict("joint release does not own public reference"));}
                 let count = if request.context.operation=="turn" { crate::sqlite_candidate::unprotected_refs(tx,&binding.binding_id)? } else { tx.query_row("SELECT count(*) FROM joint_refs WHERE binding_id=?1",[&binding.binding_id],|r|r.get::<_,u64>(0))? };
-                if count>1 {return Err(conflict("joint binding is referenced"));}
+                if count>1 && !(request.context.operation=="close" && crate::sqlite_candidate::unprotected_refs(tx,&binding.binding_id)?<=1) {return Err(conflict("joint binding is referenced"));}
                 if request.context.operation=="close" {
                     let suspended:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_host_cleanup c JOIN joint_operations o ON o.id=c.parent_id WHERE o.binding_id=?1 AND c.state='waiting_dependency')",[&binding.binding_id],|r|r.get(0))?;
                     if suspended {return Err(conflict("source has suspended Host cleanup"));}
@@ -555,6 +558,7 @@ impl SqliteSessionRepository {
             }
             if request.candidate.is_some() { crate::sqlite_candidate::prepare(tx,&request,&mut admission)?; }
             if request.candidate_load.is_some() { crate::sqlite_candidate_load::prepare(tx,&request,&mut admission)?; }
+            close::prepare(tx,&request,&admission)?;
             Ok(admission)
         }).await
     }
@@ -807,6 +811,11 @@ impl SqliteSessionRepository {
                 for resource in incoming {
                     if !outcome.resources.contains(&resource) {outcome.resources.push(resource);}
                 }
+                if native.method=="joint.close.plan" && request.context.operation=="close" {
+                    if outcome.state!=old.state || outcome.resources!=old.resources || outcome.payload["reason"]!=old.payload["reason"] || outcome.payload["note"]!=old.payload["note"] || outcome.query_attempts<old.query_attempts || (old.payload["blocker"].is_string() && old.payload["blocker"]!=outcome.payload["blocker"]) {return Err(conflict("close plan changed"));}
+                    tx.execute("UPDATE joint_native_steps SET outcome_json=?1 WHERE intent_id=?2 AND step=?3",params![encode(&outcome)?,admission.intent_id,step])?;
+                    return Ok(());
+                }
                 if old==outcome {return Ok(());}
                 if matches!(old.state,NativeOperationState::Completed|NativeOperationState::Failed|NativeOperationState::NotSent) {return Err(conflict("joint terminal result changed"));}
             }
@@ -990,6 +999,7 @@ impl SqliteSessionRepository {
             if expected!=Some(public_id.as_str()) {return Err(conflict("joint release public identity mismatch"));}
             if stage=="released" {return Ok(());}
             check_fences(tx,&request,&admission)?;settled_native(tx,&admission.intent_id)?;
+            if request.context.operation=="close" && close::finish(tx,&request,&admission,updated_at_ms)? {return Ok(());}
             let (state,created):(String,String)=tx.query_row("SELECT state,creation_intent FROM joint_bindings WHERE id=?1",[&admission.binding.binding_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
             if state!="releasing" {return Err(conflict("joint binding is not releasing"));}
             let alive:u64=tx.query_row("SELECT count(*) FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND absent=0",params![admission.binding.binding_id,admission.generation],|r|r.get(0))?;

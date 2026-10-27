@@ -26,6 +26,14 @@ Public session/checkpoint publication atomically checks parent stage, binding ge
 
 A release first prevents new dependent references. Final release requires settled original operations, exact absence for every owned object in the binding generation and no other references. Unpublished creation has a separate compensation finish with the same requirements; unknown delivery cannot be treated as not sent. Known resource identities, UUIDs and terminal outcomes remain after release for reconciliation. Pending intents are dispatched to their persisted joint owner; the application does not create replacement mutations or invoke legacy cleanup.
 
+Session release can retain an active binding when independent candidate or proof
+ownership remains. A retained Root keeps its original published creation and
+Root reservation while its public Session is closed. A loaded Session releases
+only its live reference/allocation; independently owned proof resources remain
+pending. These paths use the original close journal and do not apply the full
+binding release transaction to retained resources.
+
+
 This API supplies durable storage primitives. `supports_joint_transactions` remains false by default; an explicitly assembled owner can opt into the verified SQLite implementation. These primitives do not enable a server backend or provide a multi-writer deployment contract for the legacy lifecycle.
 
 A prepared operation can atomically enter compensation after all original mutations

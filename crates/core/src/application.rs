@@ -701,6 +701,16 @@ impl SessionApplication {
             .lock()
             .expect("tenant session counter lock poisoned");
         *current = counts;
+        drop(current);
+        if let Some(leases) = &self.lease_table {
+            for record in self.records.lease_recovery_sessions().await? {
+                if record.execution_backing.joint().is_some()
+                    && record.status != SessionStatus::Closed
+                {
+                    leases.watch_unattached(&record.runtime_id).await;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -719,6 +729,12 @@ impl SessionApplication {
             .tenant_sessions
             .lock()
             .expect("tenant session counter lock poisoned");
+        if counts
+            .get(tenant_id)
+            .is_some_and(|ids| ids.contains(runtime_id))
+        {
+            return Ok(());
+        }
         let current = counts.get(tenant_id).map_or(0, BTreeSet::len);
         if let Some(limit) = limit {
             if current >= limit as usize {
@@ -1056,6 +1072,13 @@ impl SessionApplication {
             }
             self.require_completed_open(&record).await?;
             self.ensure_runtime_attached(ctx, &record).await?;
+            if record.status == SessionStatus::Failed {
+                record = self.records.get(&runtime_id).await?.ok_or_else(|| {
+                    SessionDomainError::NotFound {
+                        runtime_id: runtime_id.clone(),
+                    }
+                })?;
+            }
             // `ensure_runtime_attached` already persisted a `running` ->
             // `idle` restoration fallback (§1.3); mirror it onto this local
             // copy so the response the caller sees matches what was saved
@@ -1589,6 +1612,8 @@ impl SessionApplication {
         let state_runtime = Arc::clone(&runtime);
         let records = Arc::clone(&self.records);
         let clock = Arc::clone(&self.clock);
+        let application = self.clone();
+        let tenant_id = record.tenant_id.clone();
         tokio::spawn(async move {
             let mut terminal_seen = false;
             let mut subscriber_abandoned = false;
@@ -1635,7 +1660,13 @@ impl SessionApplication {
                             _ => unreachable!("guarded by terminal match"),
                         };
                         record.updated_at_ms = clock.now_ms();
-                        records.save(record).await
+                        records.save(record).await?;
+                        if let Some(tenant) = &tenant_id {
+                            application
+                                .reconcile_tenant_session_slot(tenant, &event_runtime_id)
+                                .await?;
+                        }
+                        Ok::<(), SessionDomainError>(())
                     }
                     .await;
                     if let Err(error) = persisted {
@@ -1724,6 +1755,29 @@ impl SessionApplication {
     ) -> Result<SessionSubmission, SessionDomainError> {
         self.check_lease_holder(&record.runtime_id, &request.lease)
             .await?;
+        let replay = if record.status == SessionStatus::Failed {
+            if let Some(key) = &request.client_request_id {
+                self.records
+                    .get_joint_turn(record.runtime_id.clone(), key.clone())
+                    .await?
+                    .is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if record.status == SessionStatus::Failed
+            && record.last_error.as_deref() != Some("message_execution_invalidated")
+            && !replay
+        {
+            self.ensure_runtime_attached(ctx, &record).await?;
+        }
+        let record = self.records.get(&record.runtime_id).await?.ok_or_else(|| {
+            SessionDomainError::NotFound {
+                runtime_id: record.runtime_id.clone(),
+            }
+        })?;
         let owner = self.joint_owner(
             &record.runtime.runtime_kind,
             record.execution_backing.joint().unwrap(),
@@ -1758,8 +1812,14 @@ impl SessionApplication {
         let (tx, rx) = mpsc::channel(2);
         let gate = self.turn_gate.clone();
         let turn_id = receipt.turn_id.clone();
+        let application = self.clone();
         tokio::spawn(async move {
             let result = terminal.await;
+            if let Some(tenant) = &record.tenant_id {
+                let _ = application
+                    .reconcile_tenant_session_slot(tenant, &record.runtime_id)
+                    .await;
+            }
             let runtime_id = record.runtime_id;
             let event = match result {
                 Ok(terminal) if terminal.cancelled => SessionEvent::TurnCompleted {
@@ -1965,6 +2025,23 @@ impl SessionApplication {
         .await
     }
 
+    async fn retire_closed_bookkeeping(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<(), SessionDomainError> {
+        if record.status == SessionStatus::Closed {
+            if let Some(leases) = &self.lease_table {
+                leases.remove(&record.runtime_id).await;
+            }
+            self.turn_gate.forget_session(&record.runtime_id);
+            if let Some(tenant) = &record.tenant_id {
+                self.reconcile_tenant_session_slot(tenant, &record.runtime_id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Shared tail for `close`/`reclaim`: stop the runtime (tolerating the
     /// no-in-memory-instance case the same way for both — see the §1.4
     /// comment below), tombstone the record as `Closed`, and drop
@@ -2014,10 +2091,7 @@ impl SessionApplication {
             {
                 return Err(crate::unsupported_joint("uncommitted_close"));
             }
-            if let Some(leases) = &self.lease_table {
-                leases.remove(runtime_id).await;
-            }
-            self.turn_gate.forget_session(runtime_id);
+            self.retire_closed_bookkeeping(&committed).await?;
             return Ok(SessionControlResponse {
                 runtime_id: runtime_id.into(),
                 status: SessionLifecycleStatus::Closed,
@@ -3595,6 +3669,11 @@ impl SessionApplication {
         &self,
         record: &SessionRecord,
     ) -> Result<(), SessionDomainError> {
+        if record.execution_backing.joint().is_some() && record.status == SessionStatus::Closed {
+            return Err(SessionDomainError::Conflict {
+                message: "Session is closed".into(),
+            });
+        }
         if record.execution_backing.joint().is_none()
             && (record.status == SessionStatus::Opening
                 || record.last_error.as_deref() == Some(OPEN_PENDING)
@@ -3712,6 +3791,42 @@ impl SessionApplication {
     }
 
     async fn ensure_runtime_attached(
+        &self,
+        ctx: &SecurityContext,
+        record: &SessionRecord,
+    ) -> Result<(), SessionDomainError> {
+        let reactivating = record.status == SessionStatus::Failed;
+        if reactivating {
+            if let Some(tenant) = &record.tenant_id {
+                self.reserve_tenant_session(tenant, &record.runtime_id, ctx.quota.max_sessions)
+                    .map_err(|limit| SessionDomainError::QuotaExceeded {
+                        scope: "sessions".into(),
+                        limit,
+                    })?;
+            }
+        }
+        let result = self.ensure_runtime_attached_impl(ctx, record).await;
+        if result.is_ok() && reactivating {
+            let mut updated = self.records.get(&record.runtime_id).await?.ok_or_else(|| {
+                SessionDomainError::NotFound {
+                    runtime_id: record.runtime_id.clone(),
+                }
+            })?;
+            if updated.status == SessionStatus::Failed {
+                updated.status = SessionStatus::Idle;
+                updated.updated_at_ms = self.clock.now_ms();
+                self.records.save(updated).await?;
+            }
+        }
+        if result.is_err() {
+            if let Some(tenant) = &record.tenant_id {
+                self.reconcile_tenant_session_slot(tenant, &record.runtime_id)
+                    .await?;
+            }
+        }
+        result
+    }
+    async fn ensure_runtime_attached_impl(
         &self,
         _ctx: &SecurityContext,
         record: &SessionRecord,
@@ -3890,11 +4005,18 @@ impl SessionApplication {
     pub async fn reconcile_snapshot_intents(&self) -> Result<(), SessionDomainError> {
         let mut joint_error = None;
         for pending in self.records.pending_joint_operations().await? {
+            let closing = (pending.request.context.operation == "close")
+                .then(|| pending.request.source_id.clone());
             let binding = &pending.admission.binding;
             let result = match self.joint_owner(&pending.request.context.runtime_kind, binding) {
                 Ok(owner) => owner.reconcile(pending, self.records.clone()).await,
                 Err(error) => Err(error),
             };
+            if let Some(id) = closing {
+                if let Some(record) = self.records.get(&id).await? {
+                    self.retire_closed_bookkeeping(&record).await?;
+                }
+            }
             if let Err(error) = result {
                 if joint_error.is_none() {
                     joint_error = Some(error);
@@ -4059,6 +4181,9 @@ pub struct CheckpointListEntry {
 
 #[async_trait::async_trait]
 pub trait SessionRepository: Send + Sync {
+    async fn lease_recovery_sessions(&self) -> Result<Vec<SessionRecord>, SessionDomainError> {
+        Ok(self.list_active(None, usize::MAX).await?.sessions)
+    }
     fn host_repository(&self) -> Option<&dyn crate::HostRepository> {
         None
     }
