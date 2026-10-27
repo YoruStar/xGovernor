@@ -130,6 +130,14 @@ pub trait JointSessionLifecycle: Send + Sync {
     fn owner_kind(&self) -> &str;
     fn configuration_revision(&self) -> &str;
 
+    /// Frozen transport wait allowance; execution limits remain in the Host policy.
+    fn host_request_timeout(
+        &self,
+        _session: &SessionRecord,
+    ) -> Result<Option<std::time::Duration>, SessionDomainError> {
+        Ok(None)
+    }
+
     async fn prepare_host_operation(
         &self,
         _context: JointOperationContext,

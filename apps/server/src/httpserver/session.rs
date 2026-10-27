@@ -61,7 +61,7 @@ struct StreamEntry {
 
 #[derive(Clone)]
 pub struct SessionHttpState {
-    application: SessionApplication,
+    pub(super) application: SessionApplication,
     stream_entry_ttl: Duration,
     streams: Arc<Mutex<HashMap<String, HashMap<String, StreamEntry>>>>,
 }

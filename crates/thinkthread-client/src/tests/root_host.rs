@@ -614,3 +614,91 @@ async fn native_owned_root_teardown() {
     record(json!({"kind":"confirmed_absent","public_not_found":true}));
     client.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn http_router_preserves_original_host_observation_budget() {
+    let mut f = fixture();
+    f.configurations.get_mut("B").unwrap().connect_timeout = Duration::from_millis(100);
+    let original = router(&f, 40000).unwrap();
+    open(&f, &original).await;
+    let revisions = [ ("A",40000), ("B",1) ].into_iter().map(|(name, observation)| {
+        let management = f.configurations[name].clone();
+        let create = serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":management.fs_root,"allowSharedFs":false})).unwrap();
+        ProfileRevision::root_with_host(f.profile(name), &f.manifest(name), management, create, 2000, observation).unwrap()
+    }).collect();
+    let current = ProfileRouter::assemble(
+        f.guard.clone(),
+        host_budget(),
+        revisions,
+        "B".into(),
+        true,
+        f.clock.clone(),
+    )
+    .unwrap();
+    let transport = xgovernor_server::create_router(
+        xgovernor_server::SessionHttpState::new(application(&f, &current)),
+        Some(xgovernor_server::TokenTable::new(
+            std::collections::HashMap::from([(
+                "synthetic-admin-bearer".into(),
+                SecurityContext::admin("operator"),
+            )]),
+        )),
+        Some(Role::Admin),
+        None,
+    );
+    let token = Some("synthetic-admin-bearer");
+    let (status, body) = call(
+        &transport,
+        "POST",
+        "/api/v1/sessions/files/write",
+        token,
+        json!({"runtime_id":"source","path":"result","content_base64":"cm9vdCBieXRlcw=="}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    for (method, path, request) in [
+        (
+            "thinkthread.exec",
+            "exec",
+            json!({"runtime_id":"source","command":["true"],"timeout_ms":1000}),
+        ),
+        (
+            "thinkthread.read",
+            "files/read",
+            json!({"runtime_id":"source","path":"result"}),
+        ),
+        (
+            "thinkthread.write",
+            "files/write",
+            json!({"runtime_id":"source","path":"result","content_base64":"cm9vdCBieXRlcw=="}),
+        ),
+    ] {
+        control(
+            &f,
+            json!({"reply_delay_method":method,"reply_delay_ms":35000}),
+        );
+        let start = std::time::Instant::now();
+        let (status, body) = call(
+            &transport,
+            "POST",
+            &format!("/api/v1/sessions/{path}"),
+            token,
+            request,
+        )
+        .await;
+        assert!(status.is_success(), "{path}: {body}");
+        assert!(start.elapsed() >= Duration::from_secs(35));
+        assert!(!current
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.stage == "unknown"));
+    }
+    let exec = trace(&f)
+        .into_iter()
+        .find(|v| v["method"] == "thinkthread.exec")
+        .unwrap();
+    assert_eq!(exec["params"]["timeoutMs"], "1000");
+}

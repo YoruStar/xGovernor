@@ -171,6 +171,7 @@ while True:
             if result is not None and result["method"]=="thinkthread.stop" and control.get("stop_domain"):
                 result=dict(result);result["state"]=control["stop_domain"]
         elif method=="thinkthread.read":
+            if control.get("reply_delay_method")==method: time.sleep(control.get("reply_delay_ms",0)/1000)
             data=base64.b64decode(state.setdefault("files",{}).setdefault(p["thinkthreadId"],{}).get(p["path"],""))
             frame(req,dict(thinkthreadId=p["thinkthreadId"],bytesRead=len(data)))
             if data: sys.stdout.buffer.write(struct.pack(">I",len(data))+data)

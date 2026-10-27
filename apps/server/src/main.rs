@@ -52,7 +52,17 @@ fn configured_duration_secs(name: &str, default_secs: u64) -> Duration {
 /// question the provider itself will ask again on every `create` call.
 const E2B_API_KEY_ENV: &str = "E2B_API_KEY";
 
-fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderInstanceLedger> {
+fn open_provider_ledger(
+    db_path: &Path,
+    backend_id: &str,
+    assembly: Option<&thinkthread::Assembly>,
+) -> Arc<dyn ProviderInstanceLedger> {
+    if let Some(assembly) = assembly {
+        return assembly.open_provider_ledger().unwrap_or_else(|_| {
+            eprintln!("refusing to start: provider ledger ownership unavailable");
+            std::process::exit(1);
+        });
+    }
     Arc::new(SqliteProviderInstanceLedger::open(db_path).unwrap_or_else(|error| {
         eprintln!(
             "refusing to start: failed to open {backend_id} provider-instance ledger at {}: {error}",
@@ -62,8 +72,12 @@ fn open_provider_ledger(db_path: &Path, backend_id: &str) -> Arc<dyn ProviderIns
     }))
 }
 
-fn build_instance_manager(db_path: &Path, backend_id: &str) -> Arc<InstanceManager> {
-    let ledger = open_provider_ledger(db_path, backend_id);
+fn build_instance_manager(
+    db_path: &Path,
+    backend_id: &str,
+    assembly: Option<&thinkthread::Assembly>,
+) -> Arc<InstanceManager> {
+    let ledger = open_provider_ledger(db_path, backend_id, assembly);
     let config = InstanceManagerConfig::new(
         DEFAULT_MAX_SANDBOXES_PER_OWNER,
         DEFAULT_MAX_SANDBOXES_GLOBAL,
@@ -217,7 +231,10 @@ fn spawn_tenants_reload_task(
                 }
                 Ok(entries) => {
                     let tokens = entries.len();
-                    table.reload(entries);
+                    if table.reload(entries).is_err() {
+                        tracing::error!("credential reload refused by deployment protection");
+                        continue;
+                    }
                     tracing::info!(
                         path = %path.display(),
                         tokens,
@@ -480,11 +497,15 @@ async fn main() {
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
 
     let db_path = xgovernor_db_path();
-    let tt_assembly = thinkthread::from_env(&db_path, Arc::new(SystemClockAndUuidIds))
-        .unwrap_or_else(|field| {
-            eprintln!("refusing to start: invalid or missing TT deployment field: {field}");
-            std::process::exit(1);
-        });
+    let tt_assembly = thinkthread::from_env(
+        &db_path,
+        Arc::new(SystemClockAndUuidIds),
+        token_table.as_ref(),
+    )
+    .unwrap_or_else(|field| {
+        eprintln!("refusing to start: invalid or missing TT deployment field: {field}");
+        std::process::exit(1);
+    });
     let provider_db_path = tt_assembly
         .as_ref()
         .map(|a| a.provider_ledger_path.as_path())
@@ -504,7 +525,7 @@ async fn main() {
             )
         };
 
-    let local_manager = build_instance_manager(provider_db_path, "local");
+    let local_manager = build_instance_manager(provider_db_path, "local", tt_assembly.as_ref());
     let _local_retry_loop = reconcile_and_spawn_retry_loop("local", &local_manager).await;
 
     let mut runtime_managers: HashMap<String, Arc<InstanceManager>> = HashMap::new();
@@ -515,7 +536,7 @@ async fn main() {
         .filter(|value| !value.trim().is_empty())
         .is_some();
     let _e2b_retry_loop = if e2b_configured {
-        let e2b_manager = build_instance_manager(provider_db_path, "e2b");
+        let e2b_manager = build_instance_manager(provider_db_path, "e2b", tt_assembly.as_ref());
         let retry_loop = reconcile_and_spawn_retry_loop("e2b", &e2b_manager).await;
         runtime_managers.insert("e2b".to_string(), e2b_manager);
         Some(retry_loop)
@@ -547,7 +568,7 @@ async fn main() {
         let manager = Arc::new(InstanceManager::new(
             provider.clone(),
             provider.clone(),
-            open_provider_ledger(provider_db_path, "docker"),
+            open_provider_ledger(provider_db_path, "docker", tt_assembly.as_ref()),
             ProviderKind("docker".into()),
             InstanceManagerConfig::new(max, max),
         ));
