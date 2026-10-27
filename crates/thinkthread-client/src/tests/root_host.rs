@@ -696,6 +696,58 @@ async fn http_router_preserves_original_host_observation_budget() {
             .iter()
             .any(|p| p.stage == "unknown"));
     }
+    let app = application(&f, &current);
+    for capability in [
+        SandboxCapability::Exec,
+        SandboxCapability::FileRead,
+        SandboxCapability::FileWrite,
+    ] {
+        assert!(app
+            .host_request_timeout(&SecurityContext::admin("other"), "source", &capability)
+            .await
+            .is_err());
+        assert!(app
+            .host_request_timeout(
+                &SecurityContext::tenant("other", "operator"),
+                "source",
+                &capability
+            )
+            .await
+            .is_err());
+    }
+    let before = trace(&f);
+    tokio::time::pause();
+    for (path, request) in [
+        ("files/read", json!({"runtime_id":"source","path":"result"})),
+        (
+            "files/write",
+            json!({"runtime_id":"source","path":"result","content_base64":"cm9vdCBieXRlcw=="}),
+        ),
+    ] {
+        use tower::ServiceExt;
+        let body = axum::body::Body::from_stream(futures_util::stream::once(async move {
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            Ok::<_, std::io::Error>(axum::body::Bytes::from(request.to_string()))
+        }));
+        let request = axum::http::Request::post(format!("/api/v1/sessions/{path}"))
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer synthetic-admin-bearer")
+            .body(body)
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let response =
+            tokio::time::timeout(Duration::from_secs(31), transport.clone().oneshot(request))
+                .await
+                .expect("TT body deadline must remain bounded")
+                .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::REQUEST_TIMEOUT);
+        assert!(
+            start.elapsed() >= Duration::from_secs(30)
+                && start.elapsed() <= Duration::from_secs(30) + Duration::from_millis(2)
+        );
+        assert_eq!(trace(&f), before);
+    }
+    tokio::time::resume();
     let exec = trace(&f)
         .into_iter()
         .find(|v| v["method"] == "thinkthread.exec")

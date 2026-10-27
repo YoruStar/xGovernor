@@ -777,6 +777,8 @@ impl JointSessionLifecycle for RootSessionOwner {
     fn host_request_timeout(
         &self,
         _session: &SessionRecord,
+        _ctx: &SecurityContext,
+        _capability: &SandboxCapability,
     ) -> Result<Option<Duration>, SessionDomainError> {
         // Three connections cover attachment, digest preflight and the Host operation.
         Ok(Some(

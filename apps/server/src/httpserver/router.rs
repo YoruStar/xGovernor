@@ -73,62 +73,136 @@ impl<S> Layer<S> for SharedConcurrencyLimitLayer {
     }
 }
 
-async fn operation_timeout(
+fn request_timeout_response(budget: Duration) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::REQUEST_TIMEOUT,
+        format!("request did not complete within {}s", budget.as_secs()),
+    )
+        .into_response()
+}
+
+type HostWaitUpdate = (tokio::time::Instant, Duration);
+#[derive(Clone)]
+struct HostControlDeadline {
+    at: tokio::time::Instant,
+    budget: Duration,
+    update: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<HostWaitUpdate>>>>,
+}
+
+async fn prepare_host_wait(
     axum::extract::State(state): axum::extract::State<Arc<SessionHttpState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(control) = request.extensions().get::<HostControlDeadline>().cloned() else {
+        return next.run(request).await;
+    };
+    if tokio::time::Instant::now() >= control.at {
+        return request_timeout_response(control.budget);
+    }
+    let capability = match request.uri().path() {
+        "/api/v1/sessions/exec" => xgovernor_core::SandboxCapability::Exec,
+        "/api/v1/sessions/files/read" => xgovernor_core::SandboxCapability::FileRead,
+        "/api/v1/sessions/files/write" => xgovernor_core::SandboxCapability::FileWrite,
+        _ => return next.run(request).await,
+    };
+    let (parts, body) = request.into_parts();
+    let bytes =
+        match tokio::time::timeout_at(control.at, axum::body::to_bytes(body, request_body_limit()))
+            .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Host request body exceeds configured limit",
+                )
+                    .into_response()
+            }
+            Err(_) => return request_timeout_response(control.budget),
+        };
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    if tokio::time::Instant::now() >= control.at {
+        return request_timeout_response(control.budget);
+    }
+    let mut extension = None;
+    if let (Some(id), Some(ctx)) = (
+        value
+            .as_ref()
+            .and_then(|v| v.get("runtime_id"))
+            .and_then(serde_json::Value::as_str),
+        parts.extensions.get::<xgovernor_core::SecurityContext>(),
+    ) {
+        let lookup_deadline = control
+            .at
+            .min(tokio::time::Instant::now() + REQUEST_TIMEOUT);
+        match tokio::time::timeout_at(
+            lookup_deadline,
+            state.application.host_request_timeout(ctx, id, &capability),
+        )
+        .await
+        {
+            Ok(Ok(Some(frozen))) => {
+                if tokio::time::Instant::now() >= lookup_deadline {
+                    return request_timeout_response(control.budget);
+                }
+                let Some(at) = tokio::time::Instant::now().checked_add(frozen) else {
+                    return request_timeout_response(control.budget);
+                };
+                extension = Some((control.at.max(at), control.budget.max(frozen)));
+            }
+            // Keep validation and authorization errors on the normal handler path.
+            Ok(Ok(None)) | Ok(Err(_)) => {}
+            Err(_) => return request_timeout_response(REQUEST_TIMEOUT),
+        }
+    }
+    if tokio::time::Instant::now() >= control.at {
+        return request_timeout_response(control.budget);
+    }
+    if let Some(sender) = control
+        .update
+        .lock()
+        .expect("Host wait channel poisoned")
+        .take()
+    {
+        if let Some(extension) = extension {
+            let _ = sender.send(extension);
+        }
+    }
+    next.run(axum::http::Request::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
+    .await
+}
+
+async fn operation_timeout(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let budget = match request.uri().path() {
-        "/api/v1/sessions/exec"
-        | "/api/v1/sessions/files/read"
-        | "/api/v1/sessions/files/write" => {
+        "/api/v1/sessions/exec" => {
+            // Preserve the existing exec budget origin after decoding timeout_ms.
             let (parts, body) = request.into_parts();
             let bytes = match axum::body::to_bytes(body, request_body_limit()).await {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        "Host request body exceeds configured limit",
+                        "exec request body exceeds configured limit",
                     )
                         .into_response()
                 }
             };
-            let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-            let requested = value
-                .as_ref()
+            let requested = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
                 .and_then(|v| v.get("timeout_ms").and_then(serde_json::Value::as_u64))
                 .unwrap_or(60_000);
-            let legacy = if parts.uri.path() == "/api/v1/sessions/exec" {
-                Duration::from_millis(requested.min(3_600_000).saturating_add(30_000))
-            } else {
-                REQUEST_TIMEOUT
-            };
-            let mut budget = legacy;
-            if let (Some(id), Some(ctx)) = (
-                value
-                    .as_ref()
-                    .and_then(|v| v.get("runtime_id"))
-                    .and_then(serde_json::Value::as_str),
-                parts.extensions.get::<xgovernor_core::SecurityContext>(),
-            ) {
-                match tokio::time::timeout(
-                    REQUEST_TIMEOUT,
-                    state.application.host_request_timeout(ctx, id),
-                )
-                .await
-                {
-                    Ok(Ok(Some(frozen))) => budget = budget.max(frozen),
-                    // The handler retains normal validation and authorization errors.
-                    Ok(Ok(None)) | Ok(Err(_)) => {}
-                    Err(_) => {
-                        return (StatusCode::REQUEST_TIMEOUT, "session lookup timed out")
-                            .into_response()
-                    }
-                }
-            }
             request = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
-            budget
+            Duration::from_millis(requested.min(3_600_000).saturating_add(30_000))
         }
         "/api/v1/sessions/open"
         | "/api/v1/sessions/load"
@@ -136,24 +210,53 @@ async fn operation_timeout(
         | "/api/v1/sessions/fork" => Duration::from_secs(900),
         _ => REQUEST_TIMEOUT,
     };
-    match tokio::time::timeout(budget, next.run(request)).await {
+    let deadline = tokio::time::Instant::now() + budget;
+    if matches!(
+        request.uri().path(),
+        "/api/v1/sessions/exec" | "/api/v1/sessions/files/read" | "/api/v1/sessions/files/write"
+    ) {
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        request.extensions_mut().insert(HostControlDeadline {
+            at: deadline,
+            budget,
+            update: Arc::new(std::sync::Mutex::new(Some(sender))),
+        });
+        let response = next.run(request);
+        tokio::pin!(response);
+        // The original deadline covers queueing, body and lookup. Only the inner
+        // authenticated Host preparation can extend the execution wait.
+        let extension = tokio::select! {
+            biased;
+            update=&mut receiver=>update.ok(),
+            result=&mut response=>return result,
+            _=tokio::time::sleep_until(deadline)=>{
+                match receiver.try_recv() { Ok(update)=>Some(update),Err(_)=>return request_timeout_response(budget) }
+            }
+        };
+        let (at, allowance) = extension.unwrap_or((deadline, budget));
+        if tokio::time::Instant::now() >= at {
+            return request_timeout_response(allowance);
+        }
+        return match tokio::time::timeout_at(at, response).await {
+            Ok(response) => response,
+            Err(_) => request_timeout_response(allowance),
+        };
+    }
+    match tokio::time::timeout_at(deadline, next.run(request)).await {
         Ok(response) => response,
-        Err(_) => (
-            StatusCode::REQUEST_TIMEOUT,
-            format!("request did not complete within {}s", budget.as_secs()),
-        )
-            .into_response(),
+        Err(_) => request_timeout_response(budget),
     }
 }
 
 fn apply_transport_defenses(router: Router, state: Arc<SessionHttpState>) -> Router {
     router
-        .layer(SharedConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
-        .layer(RequestBodyLimitLayer::new(request_body_limit()))
         .layer(axum::middleware::from_fn_with_state(
             state,
-            operation_timeout,
+            prepare_host_wait,
         ))
+        .layer(SharedConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
+        .layer(RequestBodyLimitLayer::new(request_body_limit()))
+        .layer(axum::middleware::from_fn(operation_timeout))
 }
 
 /// Compose the daemon HTTP surface. Feature routers are merged here; handlers

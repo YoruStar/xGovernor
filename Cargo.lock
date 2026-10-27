@@ -3494,6 +3494,7 @@ dependencies = [
  "axum",
  "backend",
  "base64",
+ "futures-util",
  "http-body-util",
  "operation-protocol",
  "provider-protocol",

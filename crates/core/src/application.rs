@@ -2429,12 +2429,21 @@ impl SessionApplication {
         &self,
         ctx: &SecurityContext,
         runtime_id: &str,
+        capability: &crate::SandboxCapability,
     ) -> Result<Option<std::time::Duration>, SessionDomainError> {
         let record = self.require_session(ctx, runtime_id).await?;
+        if !record.capabilities.sandbox.contains(capability)
+            || (matches!(
+                capability,
+                crate::SandboxCapability::Exec | crate::SandboxCapability::FileWrite
+            ) && record.workspace.access != crate::WorkspaceAccess::ReadWrite)
+        {
+            return Ok(None);
+        }
         match record.execution_backing.joint() {
             Some(binding) => self
                 .joint_owner(&record.runtime.runtime_kind, binding)?
-                .host_request_timeout(&record),
+                .host_request_timeout(&record, ctx, capability),
             None => Ok(None),
         }
     }
