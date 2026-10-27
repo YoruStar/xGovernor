@@ -434,6 +434,59 @@ pub struct HostIntentV1 {
     #[serde(default)]
     pub resume_joint_stage: Option<String>,
 }
+impl HostIntentV1 {
+    /// Project only committed read evidence into the public workspace namespace.
+    pub fn file_read_evidence(
+        &self,
+        bytes: &[u8],
+    ) -> Result<session_protocol::SessionFileReadEvidence, SessionDomainError> {
+        let evidence = self
+            .artifact_evidence
+            .as_ref()
+            .ok_or_else(|| host_unavailable("committed read evidence unavailable"))?;
+        let HostCanonicalRequestV1::Read { path, .. } = &self.prepared.request else {
+            return Err(host_unavailable("evidence does not belong to a read"));
+        };
+        if self.state != "completed"
+            || self
+                .result
+                .as_ref()
+                .is_none_or(|r| r.get("error").is_some())
+            || evidence.read_intent_id != self.access.admission.intent_id
+            || evidence.public_runtime_id != self.prepared.target.public_runtime_id
+            || evidence.relative_path != *path
+            || evidence.byte_length != bytes.len() as u64
+            || evidence.sha256 != host_bytes_digest(bytes)
+        {
+            return Err(host_unavailable("committed read evidence mismatch"));
+        }
+        let workspace = self.prepared.policy.paths.resolve("")?;
+        let relative = if workspace == "." {
+            path.as_str()
+        } else {
+            path.strip_prefix(&format!("{workspace}/"))
+                .ok_or_else(|| host_unavailable("read evidence outside workspace"))?
+        };
+        if relative.is_empty()
+            || relative
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(host_unavailable("read evidence path is not canonical"));
+        }
+        Ok(session_protocol::SessionFileReadEvidence {
+            evidence_id: evidence.artifact_id.clone(),
+            relative_path: relative.into(),
+            byte_length: evidence.byte_length,
+            sha256: evidence.sha256.clone(),
+            completeness: evidence.completeness,
+            configuration_revision: evidence.configuration_revision.clone(),
+            content_revision_before: evidence.content_revision_before.clone(),
+            content_revision_after: evidence.content_revision_after.clone(),
+            workspace_epoch: evidence.workspace_epoch.to_string(),
+        })
+    }
+}
 pub struct JointHostAccess {
     pub access: HostAccessTokenV1,
     pub target: HostTargetV1,

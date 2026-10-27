@@ -343,10 +343,26 @@
 | 路由 | 请求核心字段 | 成功响应 |
 | --- | --- | --- |
 | `/api/v1/sessions/exec` | `runtime_id`, `command: [executable, ...args]`, `cwd?`, `env: {}`, `timeout_ms?`, `lease` | `stdout`, `stderr`, `exit_code`, `timed_out` |
-| `/api/v1/sessions/files/read` | `runtime_id`, `path`, `lease` | `path`, `content_base64`, `media_type` |
+| `/api/v1/sessions/files/read` | `runtime_id`, `path`, `lease` | `path`, `content_base64`, `media_type`, `evidence?` |
 | `/api/v1/sessions/files/write` | `runtime_id`, `path`, `content_base64`, `create_parents`, `lease` | `path`, `bytes_written` |
 
 文件内容用 base64 保持二进制完整；exec 输出按 UTF-8 解码，非法序列用替代字符表示。需要精确二进制输出时写入文件后调用 files/read。相对路径按 provider workspace 解析；shell 语法应显式用 `command: ["bash", "-lc", "..."]`。exec 的 `timeout_ms` 默认 30000，允许 1–3600000；HTTP 超时为该值加 30 秒。open/load/checkpoint/fork 的 HTTP 超时为 900 秒，其他请求仍为 30 秒。请求体上限为 2 MiB；大文件可用 1 MiB 二进制分块（base64 后约 1.34 MiB）。
+
+当后端为本次读取提交了证据记录时，成功响应带 `evidence`；其他后端省略，旧响应仍可反序列化。
+
+| `evidence` 字段 | 类型与语义 |
+| --- | --- |
+| `evidence_id` | 不透明字符串，在该公开 runtime 内唯一定位本次证据；每次新读取生成新值 |
+| `relative_path` | 公开工作区相对的规范路径；无内部映射前缀、开头 `/` 或 `./`、`..` 分量 |
+| `byte_length` | 非负整数，本次返回 bytes 的长度 |
+| `sha256` | 本次返回 bytes 的 SHA-256，64 位小写十六进制 |
+| `completeness` | 布尔值，读取是否完整 |
+| `configuration_revision` | 不透明配置修订字符串 |
+| `content_revision_before`、`content_revision_after`、`workspace_epoch` | 不透明字符串，只用于相等比较；不是文件修订，也不证明没有其他 writer |
+
+bytes 与证据在同一事务中提交；提交前失败不返回成功。内部原 read intent 的重放保留原 bytes 与证据，HTTP 请求没有 read intent 重放参数，重新请求是新读取。证据随 Host intent 留存；响应不含后端原生身份。导出 handle 仍不受支持。
+
+消费证据时应将 bytes 与证据成对保存，重算长度与 SHA-256 并核对规范路径、配置修订和 `completeness`，不能只按路径或摘要复用读结果。
 
 创建会话时，`deployment.options.provider_options` 对象透传给选定 provider，并保存在 isolation 元数据中，供后续 checkpoint/load 复用。例如：
 

@@ -2538,10 +2538,23 @@ impl SessionApplication {
                 .read_bytes(ReadBytesRequest { path: path.clone() })
                 .await
                 .map_err(map_operation_error)?;
+            let committed = self
+                .records
+                .host_repository()
+                .ok_or_else(|| crate::unsupported_joint("host_repository"))?
+                .host_intent(host.access.admission.intent_id.clone())
+                .await?;
+            if committed.access != host.access
+                || committed.prepared.target.public_runtime_id != request.runtime_id
+            {
+                return Err(crate::host_unavailable("committed read target mismatch"));
+            }
+            let evidence = committed.file_read_evidence(&bytes)?;
             return Ok(SessionFileReadResult {
                 path: path.0,
                 content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 media_type: None,
+                evidence: Some(evidence),
             });
         }
         let (backend, _guard) = self
@@ -2569,6 +2582,7 @@ impl SessionApplication {
             path: path.0,
             content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             media_type: None,
+            evidence: None,
         })
     }
 

@@ -3600,3 +3600,216 @@ async fn candidate_root_holds_preserve_host_writes_after_publication_and_reopen(
     assert_eq!(f.conn().query_row("SELECT count(*) FROM joint_cleanup_items_v1 WHERE native_id='saved-proof' AND state='pending'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
     assert_eq!(f.count("thinkthread.write"), 2);
 }
+
+#[tokio::test]
+async fn public_file_read_evidence_matches_committed_bytes_and_hides_native_identity() {
+    for bytes in [
+        b"plain text\n".to_vec(),
+        vec![],
+        vec![0, 255, 128, 42],
+        vec![65; 65537],
+    ] {
+        let f = Fixture::new().await;
+        f.state(json!({"files":{"work/data.bin":STANDARD.encode(&bytes)}}));
+        let app = application(&f);
+        let ctx = SecurityContext::tenant("a", "principal");
+        let mut previous: Option<session_protocol::SessionFileReadEvidence> = None;
+        for path in ["/workspace/data.bin", "data.bin", "./data.bin"] {
+            let result = app
+                .read_file(
+                    &ctx,
+                    session_protocol::SessionFileReadRequest {
+                        runtime_id: "live".into(),
+                        path: path.into(),
+                        lease: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(STANDARD.decode(&result.content_base64).unwrap(), bytes);
+            let e = result.evidence.as_ref().unwrap();
+            assert_eq!(e.relative_path, "data.bin");
+            assert_eq!(e.byte_length, bytes.len() as u64);
+            assert_eq!(e.sha256, host_bytes_digest(&bytes));
+            assert!(e.completeness);
+            let intents: Vec<String> = f
+                .conn()
+                .prepare("SELECT intent_id FROM joint_host_intents")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut matched = 0;
+            for id in intents {
+                let h = f.intent(&id).await;
+                if h.artifact_evidence.as_ref().unwrap().artifact_id == e.evidence_id {
+                    assert_eq!(h.file_read_evidence(&bytes).unwrap(), *e);
+                    let persisted = h.artifact_evidence.unwrap();
+                    assert_eq!(e.configuration_revision, persisted.configuration_revision);
+                    assert_eq!(e.content_revision_before, persisted.content_revision_before);
+                    assert_eq!(e.content_revision_after, persisted.content_revision_after);
+                    assert_eq!(e.workspace_epoch, persisted.workspace_epoch.to_string());
+                    matched += 1;
+                }
+            }
+            assert_eq!(matched, 1);
+            let wire = serde_json::to_value(&result).unwrap();
+            assert_eq!(wire["evidence"].as_object().unwrap().len(), 9);
+            fn scan(v: &Value, forbidden: &[&str]) {
+                match v {
+                    Value::Object(o) => {
+                        for (key, v) in o {
+                            assert!(!forbidden.iter().any(|s| key.contains(s)), "{key}");
+                            scan(v, forbidden);
+                        }
+                    }
+                    Value::Array(a) => {
+                        for v in a {
+                            scan(v, forbidden);
+                        }
+                    }
+                    Value::String(s) => assert!(!forbidden.iter().any(|f| s.contains(f)), "{s}"),
+                    _ => {}
+                }
+            }
+            scan(
+                &wire,
+                &[
+                    "native-child",
+                    "private-branch",
+                    "live-binding",
+                    "native-root",
+                    "work/",
+                    "native_child_id",
+                    "branch_id",
+                    "live_binding_id",
+                    "root_runtime_generation",
+                    "binding_generation",
+                ],
+            );
+            if let Some(mut old) = previous {
+                assert_ne!(e.evidence_id, old.evidence_id);
+                old.evidence_id = e.evidence_id.clone();
+                assert_eq!(*e, old);
+            }
+            previous = Some(e.clone());
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_file_read_failures_never_publish_evidence_or_success() {
+    for scenario in [
+        "evidence-write",
+        "transaction-commit",
+        "changed-revision",
+        "rejected-read",
+        "oversize",
+        "invalid-path",
+    ] {
+        let f = Fixture::new().await;
+        if scenario == "evidence-write" {
+            f.conn().execute_batch("CREATE TRIGGER reject_read_evidence BEFORE UPDATE ON joint_host_intents WHEN json_extract(NEW.body,'$.artifact_evidence') IS NOT NULL BEGIN SELECT RAISE(ABORT,'evidence write failpoint'); END;").unwrap();
+        } else if scenario == "transaction-commit" {
+            f.conn().execute_batch("CREATE TABLE read_commit_failure(parent TEXT REFERENCES joint_bindings(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER fail_read_commit AFTER UPDATE ON joint_host_intents WHEN json_extract(NEW.body,'$.artifact_evidence') IS NOT NULL BEGIN INSERT INTO read_commit_failure VALUES('missing-binding'); END;").unwrap();
+        } else if scenario == "oversize" {
+            f.state(json!({"files":{"work/artifact":STANDARD.encode(vec![0; f.policy.max_file_bytes as usize + 1])}}));
+        } else if scenario != "invalid-path" {
+            f.scenario(scenario);
+        }
+        let app = application(&f);
+        let result = app
+            .read_file(
+                &SecurityContext::tenant("a", "principal"),
+                session_protocol::SessionFileReadRequest {
+                    runtime_id: "live".into(),
+                    path: if scenario == "invalid-path" {
+                        "../artifact"
+                    } else {
+                        "artifact"
+                    }
+                    .into(),
+                    lease: Default::default(),
+                },
+            )
+            .await;
+        assert!(result.is_err(), "{scenario}");
+        let ids: Vec<String> = f
+            .conn()
+            .prepare("SELECT intent_id FROM joint_host_intents")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for id in ids {
+            let h = f.intent(&id).await;
+            assert!(h.artifact_evidence.is_none(), "{scenario}");
+            assert!(
+                h.result.as_ref().is_none_or(|r| r.get("error").is_some()),
+                "{scenario}"
+            );
+        }
+        if scenario == "transaction-commit" {
+            assert_eq!(
+                f.conn()
+                    .query_row("SELECT count(*) FROM read_commit_failure", [], |r| r
+                        .get::<_, u64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}
+
+#[path = "../../tests/support/lost_read_ack_repository.rs"]
+mod lost_read_ack_repository;
+
+#[tokio::test]
+async fn read_replay_after_lost_commit_ack_preserves_bytes_and_evidence() {
+    let f = Fixture::new().await;
+    let repo = Arc::new(lost_read_ack_repository::LostReadAckRepository(
+        f.repo.clone(),
+    ));
+    let a = f
+        .owner()
+        .prepare_host_operation(f.context("read-replay"), f.record.clone(), read(), repo)
+        .await
+        .unwrap();
+    assert!(a
+        .backend
+        .files()
+        .read_bytes(ReadBytesRequest {
+            path: BackendPath("artifact".into())
+        })
+        .await
+        .is_err());
+    let original = f.intent("read-replay").await;
+    let encoded = original.result.as_ref().unwrap()["data_base64"]
+        .as_str()
+        .unwrap();
+    let bytes = STANDARD.decode(encoded).unwrap();
+    let evidence = original.file_read_evidence(&bytes).unwrap();
+    f.state(json!({"files":{"work/artifact":STANDARD.encode(b"changed after original read")}}));
+    let reopened = repository(&f.root.path().join("db"));
+    for _ in 0..2 {
+        let replay = f
+            .owner()
+            .recover_host("read-replay".into(), reopened.clone())
+            .await
+            .unwrap();
+        assert_eq!(replay["data_base64"], encoded);
+        let h = reopened.host_intent("read-replay".into()).await.unwrap();
+        assert_eq!(h.artifact_evidence, original.artifact_evidence);
+        assert_eq!(h.file_read_evidence(&bytes).unwrap(), evidence);
+    }
+    assert_eq!(f.count("thinkthread.read"), 1);
+    assert_eq!(
+        f.conn()
+            .query_row("SELECT count(*) FROM joint_host_intents", [], |r| r
+                .get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+}

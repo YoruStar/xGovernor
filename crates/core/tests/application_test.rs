@@ -2747,6 +2747,15 @@ async fn external_operations_roundtrip_bytes_and_enforce_identity_lease_and_capa
         .await
         .unwrap();
     assert_eq!(read.content_base64, write.content_base64);
+    assert!(read.evidence.is_none());
+    assert_eq!(
+        serde_json::to_value(&read).unwrap(),
+        serde_json::json!({
+            "path": read.path,
+            "content_base64": "AAH/gA==",
+            "media_type": null
+        })
+    );
     let output = app
         .exec(
             &tenant_ctx(),

@@ -173,7 +173,11 @@ No filesystem durability or process cleanup helper is supplied.
 A successful read rechecks the exact target, local generations and public content
 revision after receiving all bytes. Its result and `ArtifactEvidenceV1` source,
 revision, length and hash commit together. A changed view cannot publish a stable
-artifact. A local binding-generation change aborts the read durably without
+artifact. Public file reads project the committed evidence into `evidence`, using
+the public workspace-relative path and opaque revision strings. Native identity
+and the internal workspace mapping remain in storage. Replaying the original
+internal read intent returns its original bytes and evidence; a new HTTP read
+creates a new intent and evidence reference. A local binding-generation change aborts the read durably without
 returning bytes; this side-effect-free failure can release only its original,
 unchanged fence epochs and cannot release a newer writer's fence. Revision
 equality only describes the writers covered by the local fence. Export handles remain unsupported until owned byte-reference lifetime and

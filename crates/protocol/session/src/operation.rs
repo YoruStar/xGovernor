@@ -41,6 +41,23 @@ pub struct SessionFileReadResult {
     pub content_base64: String,
     #[serde(default)]
     pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<SessionFileReadEvidence>,
+}
+
+/// Committed evidence for the bytes returned by one file read. Revision values
+/// are opaque equality tokens, not file versions or proof of writer exclusion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFileReadEvidence {
+    pub evidence_id: String,
+    pub relative_path: String,
+    pub byte_length: u64,
+    pub sha256: String,
+    pub completeness: bool,
+    pub configuration_revision: String,
+    pub content_revision_before: String,
+    pub content_revision_after: String,
+    pub workspace_epoch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
