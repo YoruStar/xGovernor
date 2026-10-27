@@ -155,9 +155,16 @@ async fn create_tenant_impl(
     });
 
     let entries = into_entries(file.clone()).map_err(config_error_to_wire)?;
+    state
+        .token_table
+        .protect_replacement(&entries)
+        .map_err(project_session_error)?;
     write_tenants_file_atomically(&state.tenants_config_path, &file)
         .map_err(config_error_to_wire)?;
-    state.token_table.reload(entries);
+    state
+        .token_table
+        .reload(entries)
+        .map_err(project_session_error)?;
 
     Ok(TenantCreateResponse {
         tenant_id: tenant_id.to_string(),
@@ -212,9 +219,16 @@ async fn patch_tenant_impl(
     let max_requests_per_minute = section.max_requests_per_minute;
 
     let entries = into_entries(file.clone()).map_err(config_error_to_wire)?;
+    state
+        .token_table
+        .protect_replacement(&entries)
+        .map_err(project_session_error)?;
     write_tenants_file_atomically(&state.tenants_config_path, &file)
         .map_err(config_error_to_wire)?;
-    state.token_table.reload(entries);
+    state
+        .token_table
+        .reload(entries)
+        .map_err(project_session_error)?;
 
     Ok(TenantPatchResponse {
         tenant_id: tenant_id.to_string(),
@@ -284,9 +298,16 @@ async fn delete_tenant_impl(
         });
     }
 
+    state
+        .token_table
+        .protect_replacement(&entries)
+        .map_err(project_session_error)?;
     write_tenants_file_atomically(&state.tenants_config_path, &file)
         .map_err(config_error_to_wire)?;
-    state.token_table.reload(entries);
+    state
+        .token_table
+        .reload(entries)
+        .map_err(project_session_error)?;
 
     Ok(TenantDeleteResponse {
         tenant_id: tenant_id.to_string(),

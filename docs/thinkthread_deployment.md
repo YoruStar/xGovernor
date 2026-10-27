@@ -29,7 +29,11 @@ Each revision contains `profile` (`ExecutionProfile`), `manifest`
 the built-in `xiaoo` profile, the exact `agent.executableOverride`, a configuration
 directory containing `config.toml`, and the fixed exclusive Fs. Provision the
 native xiaoO model configuration and registered provider before starting the
-server. Secrets remain in the environment, never in the profile or manifest.
+server. Secrets remain in the environment, never in the profile or manifest. Nonempty
+`create.agentArgs` are refused. Server bearer tokens and `E2B_API_KEY` cannot
+be forwarded into the selected Host environment. Bearer replacements from SIGHUP
+and tenant administration enter the protection set before activation; previous
+values remain protected for persisted content, diagnostics and audit output.
 
 `management` supplies `host_executable`, `state_root`, `runtime_root`,
 `config_root`, `cache_root`, `working_directory`, `fs_root`, `home_directory`,
@@ -45,7 +49,9 @@ The value is frozen into the revision identity and used by both ordinary and
 loaded Session Host requests and Host recovery. It includes observation overhead;
 choose enough margin beyond the execution time and, for parent creation, both
 mkdir and write. It does not extend exec execution limits: those retain the
-research wall timeout, at most 300000 ms. Observation expiry retains unknown
+research wall timeout, at most 300000 ms. The HTTP router selects its Host wait from the Session's original revision,
+including bounded attachment/preparation, connection and settlement overhead;
+the execution timeout does not change. Observation expiry retains unknown
 operations, ownership and fences until their original operations are reconciled.
 
 Omit `host_observation_timeout_ms` only when reconstituting a legacy Root revision
@@ -58,7 +64,13 @@ This layout is for a newly provisioned research deployment. An existing shared
 Session database containing provider ledger rows is refused; no data is migrated.
 The provider ledger cannot alias the Session database through a path, symlink or
 hard link. Its canonical path is registered immutably, and restart requires the
-original ledger file. Do not remove either database or their resource records as
+original ledger file and its adjacent `.NAME.xgovernor-owner` receipt. Provision
+the ledger parent directory with mode 0700. The receipt binds the deployment and
+Session database identity to the ledger inode; the daemon holds an exclusive
+ledger lock throughout its lifetime. Unowned provider rows and hard-linked
+ledgers are refused. A failed first assembly retains an initialized, owned ledger
+so corrected configuration can be retried safely. Do not remove either database,
+the ownership receipt or their resource records as
 a means of retrying startup.
 
 Use the existing Session HTTP/SSE endpoints with `runtime_kind: "thinkthread-root"`.

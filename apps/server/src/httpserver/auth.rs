@@ -47,13 +47,21 @@ struct RateWindow {
 pub struct TokenTable {
     entries: Arc<ArcSwap<HashMap<String, SecurityContext>>>,
     rate_limiter: Arc<Mutex<HashMap<String, RateWindow>>>,
+    protection: Arc<Mutex<Option<CredentialProtection>>>,
 }
+
+type CredentialProtection = Arc<
+    dyn Fn(&HashMap<String, SecurityContext>) -> Result<(), xgovernor_core::SessionDomainError>
+        + Send
+        + Sync,
+>;
 
 impl TokenTable {
     pub fn new(entries: HashMap<String, SecurityContext>) -> Self {
         Self {
             entries: Arc::new(ArcSwap::from_pointee(entries)),
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            protection: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -65,15 +73,62 @@ impl TokenTable {
     /// path in `apps/server/src/main.rs`. Callers are expected to have
     /// already validated `entries` (via
     /// [`super::tenant_config::load_tenants_file`]) and decided it's safe to
-    /// apply; this method itself does no validation and never rejects a
-    /// swap, including an empty map. That "never rejects" behavior is
-    /// intentional at this layer — the *caller* is responsible for the
+    /// apply. Deployment protection, when installed, checks replacements before
+    /// they become usable. The *caller* remains responsible for the
     /// safety invariant that a reload producing zero entries (a truncated or
     /// briefly-empty file mid-edit, say) must not be passed to `reload` at
     /// all, since an empty table would silently strip auth off a listener
     /// that started with real tokens configured.
-    pub fn reload(&self, entries: HashMap<String, SecurityContext>) {
+    pub fn reload(
+        &self,
+        entries: HashMap<String, SecurityContext>,
+    ) -> Result<(), xgovernor_core::SessionDomainError> {
+        let protection = self
+            .protection
+            .lock()
+            .expect("credential protection mutex poisoned");
+        if let Some(check) = protection.as_ref() {
+            check(&entries)?;
+        }
         self.entries.store(Arc::new(entries));
+        Ok(())
+    }
+
+    /// Protect replacements before credentials are persisted or made usable.
+    pub fn protect_replacement(
+        &self,
+        entries: &HashMap<String, SecurityContext>,
+    ) -> Result<(), xgovernor_core::SessionDomainError> {
+        if let Some(check) = self
+            .protection
+            .lock()
+            .expect("credential protection mutex poisoned")
+            .as_ref()
+        {
+            check(entries)?;
+        }
+        Ok(())
+    }
+
+    pub fn protect_deployment(
+        &self,
+        guard: Arc<xgovernor_core::DeploymentGuard>,
+        environments: Vec<std::collections::BTreeMap<String, String>>,
+    ) -> Result<(), xgovernor_core::SessionDomainError> {
+        let mut protection = self
+            .protection
+            .lock()
+            .expect("credential protection mutex poisoned");
+        let check: CredentialProtection = Arc::new(move |entries| {
+            guard.protect_server_values(entries.keys().cloned())?;
+            for environment in &environments {
+                guard.validate_host_environment(environment)?;
+            }
+            Ok(())
+        });
+        check(&self.entries.load())?;
+        *protection = Some(check);
+        Ok(())
     }
 
     /// Fixed-window check for `tenant_id`: returns `true` (and records the
@@ -235,7 +290,7 @@ mod tests {
             "new-token".to_string(),
             SecurityContext::tenant("tenant-a", "alice"),
         );
-        table.reload(new_entries);
+        table.reload(new_entries).unwrap();
 
         assert!(
             table.resolve("old-token").is_none(),
@@ -258,7 +313,7 @@ mod tests {
 
         let mut new_entries = HashMap::new();
         new_entries.insert("new-token".to_string(), SecurityContext::admin("root"));
-        table.reload(new_entries);
+        table.reload(new_entries).unwrap();
 
         assert!(cloned.resolve("old-token").is_none());
         assert!(cloned.resolve("new-token").is_some());

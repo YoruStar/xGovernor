@@ -158,6 +158,7 @@ async fn long_operations_outlive_control_timeout() {
                 axum::routing::post(long_work),
             )
             .route("/api/v1/sessions/heartbeat", axum::routing::post(long_work)),
+        Arc::new(test_state()),
     );
     for (path, body, status) in [
         ("exec", r#"{"timeout_ms":900000}"#, StatusCode::OK),
@@ -338,7 +339,10 @@ async fn slow_requests_are_cut_off_by_the_timeout_layer() {
         tokio::time::sleep(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
     }
 
-    let router = apply_transport_defenses(Router::new().route("/slow", get(slow_handler)));
+    let router = apply_transport_defenses(
+        Router::new().route("/slow", get(slow_handler)),
+        Arc::new(test_state()),
+    );
     let response = router
         .oneshot(Request::get("/slow").body(Body::empty()).unwrap())
         .await

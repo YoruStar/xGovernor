@@ -515,6 +515,9 @@ impl ProfileRevision {
         if profile.owner_kind != ROOT_OWNER_KIND || profile.runtime_kind != ROOT_RUNTIME_KIND {
             return Err(denied());
         }
+        if host_observation_ms.is_some() && !create.agent_args.is_empty() {
+            return Err(denied());
+        }
         if let Some(startup) = &profile.candidate_startup {
             let source_dir = create
                 .config_dir_override
@@ -1207,6 +1210,12 @@ impl JointSessionLifecycle for ProfileRouter {
             .cancel_turn(context, session, turn_id, repository)
             .await
     }
+    fn host_request_timeout(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<Option<std::time::Duration>, SessionDomainError> {
+        self.record(session)?.owner.host_request_timeout(session)
+    }
     async fn prepare_host_operation(
         &self,
         context: JointOperationContext,
@@ -1214,69 +1223,82 @@ impl JointSessionLifecycle for ProfileRouter {
         request: JointHostRequest,
         repository: Arc<dyn SessionRepository>,
     ) -> Result<JointHostAccess, SessionDomainError> {
-        self.check_repository(&repository)?;
-        let selected = self.record(&session)?;
-        let capability = match &request {
-            JointHostRequest::Exec { .. } => Capability::HostExec,
-            JointHostRequest::Read { .. } => Capability::HostRead,
-            JointHostRequest::Write { .. } => Capability::HostWrite,
-            JointHostRequest::Export { .. } => return Err(denied()),
-        };
-        selected.context(&context, self.clock.now_ms(), false, &capability)?;
-        match &request {
-            JointHostRequest::Write { content, path, .. } => {
-                self.guard.validate_bytes(content)?;
-                self.guard.validate_bytes(path.as_bytes())?;
-            }
-            JointHostRequest::Read { path } | JointHostRequest::Export { path, .. } => {
-                self.guard.validate_bytes(path.as_bytes())?
-            }
-            JointHostRequest::Exec { request, .. } => {
-                self.guard.validate_bytes(request.command.as_bytes())?;
-                for argument in &request.args {
-                    self.guard.validate_bytes(argument.as_bytes())?;
+        let preparation_budget = self
+            .record(&session)?
+            .management
+            .connect_timeout
+            .saturating_mul(2)
+            .saturating_add(std::time::Duration::from_secs(15));
+        let preparation = async {
+            self.check_repository(&repository)?;
+            let selected = self.record(&session)?;
+            let capability = match &request {
+                JointHostRequest::Exec { .. } => Capability::HostExec,
+                JointHostRequest::Read { .. } => Capability::HostRead,
+                JointHostRequest::Write { .. } => Capability::HostWrite,
+                JointHostRequest::Export { .. } => return Err(denied()),
+            };
+            selected.context(&context, self.clock.now_ms(), false, &capability)?;
+            match &request {
+                JointHostRequest::Write { content, path, .. } => {
+                    self.guard.validate_bytes(content)?;
+                    self.guard.validate_bytes(path.as_bytes())?;
                 }
-                if let Some(path) = &request.cwd {
-                    self.guard.validate_bytes(path.0.as_bytes())?;
+                JointHostRequest::Read { path } | JointHostRequest::Export { path, .. } => {
+                    self.guard.validate_bytes(path.as_bytes())?
                 }
-                if let Some(environment) = &request.env {
-                    for (key, value) in environment {
-                        self.guard.validate_bytes(key.as_bytes())?;
-                        self.guard.validate_bytes(value.as_bytes())?;
+                JointHostRequest::Exec { request, .. } => {
+                    self.guard.validate_bytes(request.command.as_bytes())?;
+                    for argument in &request.args {
+                        self.guard.validate_bytes(argument.as_bytes())?;
+                    }
+                    if let Some(path) = &request.cwd {
+                        self.guard.validate_bytes(path.0.as_bytes())?;
+                    }
+                    if let Some(environment) = &request.env {
+                        for (key, value) in environment {
+                            self.guard.validate_bytes(key.as_bytes())?;
+                            self.guard.validate_bytes(value.as_bytes())?;
+                        }
+                    }
+                    if let Some(extra) = &request.extra {
+                        self.guard
+                            .validate_bytes(&serde_json::to_vec(extra).map_err(|_| denied())?)?;
                     }
                 }
-                if let Some(extra) = &request.extra {
-                    self.guard
-                        .validate_bytes(&serde_json::to_vec(extra).map_err(|_| denied())?)?;
-                }
             }
-        }
-        if selected.can_open
-            && crate::root_owner::loaded_target(&session, repository.clone())
-                .await?
-                .is_some()
-        {
+            if selected.can_open
+                && crate::root_owner::loaded_target(&session, repository.clone())
+                    .await?
+                    .is_some()
+            {
+                selected
+                    .owner
+                    .ensure_attached(&session, repository.clone())
+                    .await?;
+                return CandidateHostOwner::new(
+                    selected.management.clone(),
+                    selected.profile.owner_kind.clone(),
+                    selected.profile.revision.clone(),
+                    std::time::Duration::from_millis(
+                        selected
+                            .host_observation_ms
+                            .unwrap_or(selected.profile.research_limits.wall_timeout_ms),
+                    ),
+                )?
+                .prepare_host_operation(context, session, request, repository)
+                .await;
+            }
             selected
                 .owner
-                .ensure_attached(&session, repository.clone())
-                .await?;
-            return CandidateHostOwner::new(
-                selected.management.clone(),
-                selected.profile.owner_kind.clone(),
-                selected.profile.revision.clone(),
-                std::time::Duration::from_millis(
-                    selected
-                        .host_observation_ms
-                        .unwrap_or(selected.profile.research_limits.wall_timeout_ms),
-                ),
-            )?
-            .prepare_host_operation(context, session, request, repository)
-            .await;
-        }
-        selected
-            .owner
-            .prepare_host_operation(context, session, request, repository)
+                .prepare_host_operation(context, session, request, repository)
+                .await
+        };
+        tokio::time::timeout(preparation_budget, preparation)
             .await
+            .map_err(|_| SessionDomainError::Unavailable {
+                message: "Host preparation observation expired".into(),
+            })?
     }
     async fn ensure_attached(
         &self,

@@ -109,6 +109,17 @@ impl JointSessionLifecycle for CandidateHostOwner {
     fn configuration_revision(&self) -> &str {
         &self.revision
     }
+    fn host_request_timeout(
+        &self,
+        _session: &SessionRecord,
+    ) -> Result<Option<Duration>, SessionDomainError> {
+        // Three connections cover attachment, digest preflight and the Host operation.
+        Ok(Some(
+            self.observation_timeout
+                .saturating_add(self.config.connect_timeout.saturating_mul(3))
+                .saturating_add(Duration::from_secs(30)),
+        ))
+    }
     async fn prepare_host_operation(
         &self,
         mut context: JointOperationContext,

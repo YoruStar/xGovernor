@@ -2425,6 +2425,20 @@ impl SessionApplication {
         })
     }
 
+    pub async fn host_request_timeout(
+        &self,
+        ctx: &SecurityContext,
+        runtime_id: &str,
+    ) -> Result<Option<std::time::Duration>, SessionDomainError> {
+        let record = self.require_session(ctx, runtime_id).await?;
+        match record.execution_backing.joint() {
+            Some(binding) => self
+                .joint_owner(&record.runtime.runtime_kind, binding)?
+                .host_request_timeout(&record),
+            None => Ok(None),
+        }
+    }
+
     async fn joint_host_access(
         &self,
         ctx: &SecurityContext,

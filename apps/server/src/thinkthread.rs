@@ -109,20 +109,26 @@ impl Deployment {
 pub struct Assembly {
     pub router: Arc<ProfileRouter>,
     pub provider_ledger_path: PathBuf,
+    provider_owner: Arc<ProviderOwner>,
 }
 
-pub fn from_env(database: &Path, clock: Arc<dyn Clock>) -> Result<Option<Assembly>, String> {
+pub fn from_env(
+    database: &Path,
+    clock: Arc<dyn Clock>,
+    tokens: Option<&xgovernor_server::TokenTable>,
+) -> Result<Option<Assembly>, String> {
     let Some(path) = std::env::var_os(CONFIG_ENV) else {
         return Ok(None);
     };
     let bytes = std::fs::read(path).map_err(|_| "deployment_config".to_string())?;
-    assemble(Deployment::parse(&bytes)?, database, clock).map(Some)
+    assemble(Deployment::parse(&bytes)?, database, clock, tokens).map(Some)
 }
 
 fn assemble(
     deployment: Deployment,
     database: &Path,
     clock: Arc<dyn Clock>,
+    tokens: Option<&xgovernor_server::TokenTable>,
 ) -> Result<Assembly, String> {
     if deployment.revisions.is_empty() {
         return Err("revisions".into());
@@ -130,6 +136,7 @@ fn assemble(
     let mut revisions = Vec::new();
     let mut endsides = Vec::new();
     let mut resources = BTreeSet::new();
+    let mut environments = Vec::new();
     for revision in deployment.revisions {
         if revision.profile.tt_profile_ref != "xiaoo" {
             return Err("tt_profile_ref".into());
@@ -138,7 +145,11 @@ fn assemble(
         if revision.profile.experimental_candidate_save.is_some() {
             return Err("experimental_candidate_save".into());
         }
+        if !revision.create.agent_args.is_empty() {
+            return Err("create.agentArgs".into());
+        }
         let management = revision.management.management()?;
+        environments.push(management.base_environment.clone());
         let endside = std::fs::read(&revision.endside_executable)
             .map_err(|_| "endside_executable".to_string())?;
         let template = serde_json::to_value(&revision.create).map_err(|_| "create".to_string())?;
@@ -200,6 +211,20 @@ fn assemble(
         &deployment.budget,
     )
     .map_err(|_| "deployment_ownership/budget".to_string())?;
+    guard
+        .protect_server_values(std::env::var("E2B_API_KEY").ok())
+        .map_err(|_| "server_credentials")?;
+    for environment in &environments {
+        guard
+            .validate_host_environment(environment)
+            .map_err(|_| "server_credentials")?;
+    }
+    if let Some(tokens) = tokens {
+        tokens
+            .protect_deployment(guard.clone(), environments)
+            .map_err(|_| "server_credentials")?;
+    }
+    let provider_owner = ProviderOwner::acquire(&ledger, &db, &guard)?;
     for (revision, references) in endsides {
         guard
             .register_configuration(
@@ -229,6 +254,7 @@ fn assemble(
     Ok(Assembly {
         router,
         provider_ledger_path: ledger,
+        provider_owner: Arc::new(provider_owner),
     })
 }
 
@@ -282,6 +308,162 @@ fn provider_ledger(database: &Path, configured: &Path) -> Result<PathBuf, String
     }
     drop(connection);
     Ok(ledger)
+}
+
+/// Owns the independent ledger for the entire daemon lifetime, including retries.
+struct ProviderOwner {
+    file: std::fs::File,
+    path: PathBuf,
+}
+impl ProviderOwner {
+    fn acquire(path: &Path, database: &Path, guard: &DeploymentGuard) -> Result<Self, String> {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let fail = || "provider_ledger_path.ownership".to_string();
+        if path
+            .parent()
+            .ok_or_else(fail)?
+            .metadata()
+            .map_err(|_| fail())?
+            .mode()
+            & 0o077
+            != 0
+        {
+            return Err(fail());
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| fail())?;
+        file.try_lock().map_err(|_| fail())?;
+        let metadata = file.metadata().map_err(|_| fail())?;
+        let current = path.metadata().map_err(|_| fail())?;
+        if metadata.nlink() != 1
+            || metadata.dev() != current.dev()
+            || metadata.ino() != current.ino()
+        {
+            return Err(fail());
+        }
+        let owner_path = path.with_file_name(format!(
+            ".{}.xgovernor-owner",
+            path.file_name()
+                .ok_or_else(fail)?
+                .to_str()
+                .ok_or_else(fail)?
+        ));
+        let expected = serde_json::json!({"database_identity":guard.database_identity(),"deployment_id":guard.deployment_id(),"ledger_device":metadata.dev(),"ledger_inode":metadata.ino()});
+        if owner_path.exists() {
+            let old: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&owner_path).map_err(|_| fail())?)
+                    .map_err(|_| fail())?;
+            if old != expected {
+                return Err(fail());
+            }
+        } else {
+            let connection = rusqlite::Connection::open(path).map_err(|_| fail())?;
+            let enrolled: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='local_deployment')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| fail())?;
+            if enrolled {
+                return Err(fail());
+            }
+            let table:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_instances')",[],|r|r.get(0)).map_err(|_| fail())?;
+            if table
+                && connection
+                    .query_row("SELECT count(*) FROM provider_instances", [], |r| {
+                        r.get::<_, u64>(0)
+                    })
+                    .map_err(|_| fail())?
+                    != 0
+            {
+                return Err("provider_ledger_path.unowned_provider_data".into());
+            }
+            let session = rusqlite::Connection::open(database).map_err(|_| fail())?;
+            let table:bool=session.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='execution_configurations')",[],|r|r.get(0)).map_err(|_| fail())?;
+            let registered = table && session.query_row("SELECT EXISTS(SELECT 1 FROM execution_configurations WHERE revision='server/provider-ledger-v1')",[],|r|r.get::<_,bool>(0)).map_err(|_| fail())?;
+            if registered {
+                return Err(fail());
+            }
+            let mut receipt = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(fail)?)
+                .map_err(|_| fail())?;
+            receipt
+                .write_all(&serde_json::to_vec(&expected).map_err(|_| fail())?)
+                .map_err(|_| fail())?;
+            receipt.as_file().sync_all().map_err(|_| fail())?;
+            receipt.persist_noclobber(&owner_path).map_err(|_| fail())?;
+            std::fs::File::open(path.parent().ok_or_else(fail)?)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|_| fail())?;
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Assembly {
+    pub fn open_provider_ledger(&self) -> Result<Arc<dyn backend::ProviderInstanceLedger>, String> {
+        Ok(Arc::new(OwnedProviderLedger {
+            inner: backend::SqliteProviderInstanceLedger::open(&self.provider_ledger_path)
+                .map_err(|_| "provider_ledger_path")?,
+            owner: self.provider_owner.clone(),
+        }))
+    }
+}
+struct OwnedProviderLedger {
+    inner: backend::SqliteProviderInstanceLedger,
+    owner: Arc<ProviderOwner>,
+}
+impl ProviderOwner {
+    fn validate(&self) -> Result<(), provider_protocol::ProviderControlError> {
+        use std::os::unix::fs::MetadataExt;
+        let fail = || provider_protocol::ProviderControlError::Transport {
+            message: "provider ledger ownership unavailable".into(),
+        };
+        let held = self.file.metadata().map_err(|_| fail())?;
+        let current = self.path.metadata().map_err(|_| fail())?;
+        if held.nlink() != 1 || current.dev() != held.dev() || current.ino() != held.ino() {
+            return Err(fail());
+        }
+        Ok(())
+    }
+}
+#[async_trait]
+impl backend::ProviderInstanceLedger for OwnedProviderLedger {
+    async fn record_created(
+        &self,
+        runtime_id: &str,
+        owner_ref: &str,
+        instance: &provider_protocol::ProviderInstance,
+    ) -> Result<(), provider_protocol::ProviderControlError> {
+        self.owner.validate()?;
+        self.inner
+            .record_created(runtime_id, owner_ref, instance)
+            .await
+    }
+    async fn record_deleted(
+        &self,
+        runtime_id: &str,
+    ) -> Result<(), provider_protocol::ProviderControlError> {
+        self.owner.validate()?;
+        self.inner.record_deleted(runtime_id).await
+    }
+    async fn list_active(
+        &self,
+        provider: &provider_protocol::ProviderKind,
+    ) -> Result<Vec<backend::ActiveLedgerEntry>, provider_protocol::ProviderControlError> {
+        self.owner.validate()?;
+        self.inner.list_active(provider).await
+    }
 }
 
 /// Registration metadata only. Joint execution must never call the split runtime.
@@ -405,5 +587,37 @@ mod tests {
         let alias = dir.path().join("provider-alias");
         std::os::unix::fs::symlink(&ledger, &alias).unwrap();
         assert_eq!(provider_ledger(&db, &alias).unwrap(), ledger);
+    }
+    #[test]
+    fn provider_ledger_connections_retain_exclusive_ownership() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let database = root.path().join("sessions");
+        drop(SqliteSessionRepository::open(&database).unwrap());
+        let namespace = root.path().join("locks");
+        let managed = root.path().join("managed");
+        std::fs::create_dir(&namespace).unwrap();
+        std::fs::set_permissions(&namespace, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(&managed).unwrap();
+        let guard = DeploymentGuard::acquire(
+            &database,
+            "deployment",
+            &namespace,
+            &[managed],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let path = root.path().join("providers");
+        let owner = Arc::new(ProviderOwner::acquire(&path, &database, &guard).unwrap());
+        let ledger = OwnedProviderLedger {
+            inner: backend::SqliteProviderInstanceLedger::open(&path).unwrap(),
+            owner: owner.clone(),
+        };
+        drop(owner);
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(probe.try_lock().is_err());
+        drop(ledger);
+        assert!(probe.try_lock().is_ok());
     }
 }

@@ -29,7 +29,8 @@ fn request_body_limit() -> usize {
         .unwrap_or(MAX_REQUEST_BODY_BYTES)
 }
 
-/// Per-request timeout for every non-SSE route. The SSE event-stream route
+/// Default control-request timeout; Host and lifecycle allowances are selected below.
+/// The SSE event-stream route
 /// is composed *outside* this layer entirely — see
 /// [`session::sse_session_router`]'s doc comment for why.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,29 +74,61 @@ impl<S> Layer<S> for SharedConcurrencyLimitLayer {
 }
 
 async fn operation_timeout(
+    axum::extract::State(state): axum::extract::State<Arc<SessionHttpState>>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let budget = match request.uri().path() {
-        "/api/v1/sessions/exec" => {
+        "/api/v1/sessions/exec"
+        | "/api/v1/sessions/files/read"
+        | "/api/v1/sessions/files/write" => {
             let (parts, body) = request.into_parts();
             let bytes = match axum::body::to_bytes(body, request_body_limit()).await {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     return (
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        "exec request body exceeds configured limit",
+                        "Host request body exceeds configured limit",
                     )
                         .into_response()
                 }
             };
-            let requested = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
+            let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            let requested = value
+                .as_ref()
                 .and_then(|v| v.get("timeout_ms").and_then(serde_json::Value::as_u64))
                 .unwrap_or(60_000);
+            let legacy = if parts.uri.path() == "/api/v1/sessions/exec" {
+                Duration::from_millis(requested.min(3_600_000).saturating_add(30_000))
+            } else {
+                REQUEST_TIMEOUT
+            };
+            let mut budget = legacy;
+            if let (Some(id), Some(ctx)) = (
+                value
+                    .as_ref()
+                    .and_then(|v| v.get("runtime_id"))
+                    .and_then(serde_json::Value::as_str),
+                parts.extensions.get::<xgovernor_core::SecurityContext>(),
+            ) {
+                match tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    state.application.host_request_timeout(ctx, id),
+                )
+                .await
+                {
+                    Ok(Ok(Some(frozen))) => budget = budget.max(frozen),
+                    // The handler retains normal validation and authorization errors.
+                    Ok(Ok(None)) | Ok(Err(_)) => {}
+                    Err(_) => {
+                        return (StatusCode::REQUEST_TIMEOUT, "session lookup timed out")
+                            .into_response()
+                    }
+                }
+            }
             request = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
-            Duration::from_millis(requested.min(3_600_000).saturating_add(30_000))
+            budget
         }
         "/api/v1/sessions/open"
         | "/api/v1/sessions/load"
@@ -113,11 +146,14 @@ async fn operation_timeout(
     }
 }
 
-fn apply_transport_defenses(router: Router) -> Router {
+fn apply_transport_defenses(router: Router, state: Arc<SessionHttpState>) -> Router {
     router
         .layer(SharedConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
         .layer(RequestBodyLimitLayer::new(request_body_limit()))
-        .layer(axum::middleware::from_fn(operation_timeout))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            operation_timeout,
+        ))
 }
 
 /// Compose the daemon HTTP surface. Feature routers are merged here; handlers
@@ -149,7 +185,7 @@ pub fn create_router(
     if let Some(tenant_admin_state) = tenant_admin {
         router = router.merge(admin_tenants_router(tenant_admin_state));
     }
-    let router = apply_transport_defenses(router);
+    let router = apply_transport_defenses(router, state);
     let router = match role_gate {
         Some(role) => require_role(router, role),
         None => router,
