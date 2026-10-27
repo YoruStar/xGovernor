@@ -134,6 +134,8 @@ pub trait JointSessionLifecycle: Send + Sync {
     fn host_request_timeout(
         &self,
         _session: &SessionRecord,
+        _ctx: &SecurityContext,
+        _capability: &crate::SandboxCapability,
     ) -> Result<Option<std::time::Duration>, SessionDomainError> {
         Ok(None)
     }

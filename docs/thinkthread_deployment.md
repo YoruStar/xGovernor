@@ -49,7 +49,10 @@ The value is frozen into the revision identity and used by both ordinary and
 loaded Session Host requests and Host recovery. It includes observation overhead;
 choose enough margin beyond the execution time and, for parent creation, both
 mkdir and write. It does not extend exec execution limits: those retain the
-research wall timeout, at most 300000 ms. The HTTP router selects its Host wait from the Session's original revision,
+research wall timeout, at most 300000 ms. File request bodies and budget lookup retain a shared 30-second control deadline.
+Only an authorized Host execution wait can extend that deadline; other file
+requests retain the same deadline through the handler. The HTTP router selects
+its Host wait from the Session's original revision,
 including bounded attachment/preparation, connection and settlement overhead;
 the execution timeout does not change. Observation expiry retains unknown
 operations, ownership and fences until their original operations are reconciled.

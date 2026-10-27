@@ -410,3 +410,289 @@ async fn sse_route_is_still_reachable_through_create_router_after_the_split() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+struct TimedRepository {
+    delays: Vec<Duration>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+#[async_trait]
+impl SessionRepository for TimedRepository {
+    async fn get(&self, _: &str) -> Result<Option<SessionRecord>, SessionDomainError> {
+        let index = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(
+            *self
+                .delays
+                .get(index)
+                .unwrap_or(self.delays.last().unwrap()),
+        )
+        .await;
+        Ok(Some(SessionRecord {
+            execution_backing: Default::default(),
+            runtime_id: "existing".into(),
+            conversation_id: "conversation".into(),
+            sender_id: "sender".into(),
+            status: xgovernor_core::SessionStatus::Idle,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            workspace: xgovernor_core::WorkspaceFacts {
+                workspace_id: "workspace".into(),
+                root: ".".into(),
+                access: xgovernor_core::WorkspaceAccess::ReadWrite,
+                revision: None,
+                metadata: serde_json::Value::Null,
+            },
+            isolation: xgovernor_core::IsolationFacts {
+                boundary: xgovernor_core::IsolationBoundary::Host,
+                workspace_access: xgovernor_core::WorkspaceAccess::ReadWrite,
+                network: xgovernor_core::NetworkIsolation::None,
+                metadata: serde_json::Value::Null,
+            },
+            capabilities: xgovernor_core::EffectiveCapabilities {
+                sandbox: Default::default(),
+                runtime: Default::default(),
+            },
+            runtime: xgovernor_core::OpaqueRuntimeState {
+                runtime_kind: "unused".into(),
+                schema_version: 1,
+                state: serde_json::Value::Null,
+            },
+            llm: None,
+            lease: None,
+            lineage: None,
+            last_error: None,
+            tenant_id: None,
+            created_by: "operator".into(),
+        }))
+    }
+    async fn save(&self, _: SessionRecord) -> Result<(), SessionDomainError> {
+        Ok(())
+    }
+    async fn list_active(
+        &self,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<SessionListPage, SessionDomainError> {
+        Ok(SessionListPage {
+            sessions: vec![],
+            total_active: 0,
+        })
+    }
+}
+fn timed_state(delays: Vec<Duration>) -> (SessionHttpState, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let application = SessionApplication::new(
+        Arc::new(UnusedRuntime),
+        Default::default(),
+        Arc::new(TimedRepository {
+            delays,
+            calls: calls.clone(),
+        }),
+        Arc::new(UnusedIds),
+        Arc::new(UnusedIds),
+        Arc::new(UnusedEnvironment),
+        Arc::new(UnusedIds),
+    );
+    (SessionHttpState::new(application), calls)
+}
+fn delayed_json(payload: &str, delay: Duration) -> Body {
+    use futures_util::StreamExt;
+    let cut = payload.len() / 2;
+    let first = axum::body::Bytes::copy_from_slice(&payload.as_bytes()[..cut]);
+    let last = axum::body::Bytes::copy_from_slice(&payload.as_bytes()[cut..]);
+    Body::from_stream(
+        futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(
+            futures_util::stream::once(async move {
+                tokio::time::sleep(delay).await;
+                Ok::<_, std::io::Error>(last)
+            }),
+        ),
+    )
+}
+fn file_payload(path: &str) -> String {
+    if path.ends_with("write") {
+        r#"{"runtime_id":"existing","path":"file","content_base64":""}"#.into()
+    } else {
+        r#"{"runtime_id":"existing","path":"file"}"#.into()
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn file_body_deadline_applies_without_joint_configuration_for_every_role() {
+    for role in [None, Some(Role::Admin), Some(Role::Tenant)] {
+        for path in ["files/read", "files/write"] {
+            let (state, calls) = timed_state(vec![Duration::ZERO]);
+            let tokens = role.map(|role| {
+                TokenTable::new(std::collections::HashMap::from([(
+                    "synthetic-token".into(),
+                    if role == Role::Admin {
+                        SecurityContext::admin("operator")
+                    } else {
+                        SecurityContext::tenant("tenant", "operator")
+                    },
+                )]))
+            });
+            let router = create_router(state, tokens, role, None);
+            let request = Request::post(format!("/api/v1/sessions/{path}"))
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer synthetic-token")
+                .body(delayed_json(&file_payload(path), Duration::from_secs(35)))
+                .unwrap();
+            let start = tokio::time::Instant::now();
+            let response = tokio::time::timeout(Duration::from_secs(31), router.oneshot(request))
+                .await
+                .expect("file body must be bounded")
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::REQUEST_TIMEOUT,
+                "{path} {role:?}"
+            );
+            assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn file_bodies_without_eof_remain_bounded() {
+    for path in ["files/read", "files/write"] {
+        let tokens = TokenTable::new(std::collections::HashMap::from([(
+            "synthetic-token".into(),
+            SecurityContext::tenant("tenant", "operator"),
+        )]));
+        let router = create_router(test_state(), Some(tokens), Some(Role::Tenant), None);
+        let body = Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let request = Request::post(format!("/api/v1/sessions/{path}"))
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer synthetic-token")
+            .body(body)
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let response = tokio::time::timeout(Duration::from_secs(31), router.oneshot(request))
+            .await
+            .expect("file body must be bounded")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn non_joint_file_lookup_and_handler_share_the_original_deadline() {
+    for path in ["files/read", "files/write"] {
+        for (body_delay, delays, expected_calls, times_out) in [
+            (20, vec![20], 1, true),
+            (10, vec![10, 15], 2, true),
+            (10, vec![5, 5, 5], 3, false),
+        ] {
+            let (state, calls) = timed_state(delays.into_iter().map(Duration::from_secs).collect());
+            let router = create_router(state, None, None, None);
+            let request = Request::post(format!("/api/v1/sessions/{path}"))
+                .header("content-type", "application/json")
+                .body(delayed_json(
+                    &file_payload(path),
+                    Duration::from_secs(body_delay),
+                ))
+                .unwrap();
+            let start = tokio::time::Instant::now();
+            let response = tokio::time::timeout(Duration::from_secs(31), router.oneshot(request))
+                .await
+                .expect("all file phases must share a bounded deadline")
+                .unwrap();
+            if times_out {
+                assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+                assert_eq!(start.elapsed(), REQUEST_TIMEOUT);
+            } else {
+                assert_ne!(response.status(), StatusCode::REQUEST_TIMEOUT);
+                assert!(start.elapsed() < REQUEST_TIMEOUT);
+            }
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                expected_calls,
+                "{path}"
+            );
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn non_joint_exec_retains_its_body_derived_budget_origin() {
+    let payload = r#"{"runtime_id":"missing","command":["true"],"timeout_ms":1000}"#;
+    let start = tokio::time::Instant::now();
+    let response = create_router(test_state(), None, None, None)
+        .oneshot(
+            Request::post("/api/v1/sessions/exec")
+                .header("content-type", "application/json")
+                .body(delayed_json(payload, Duration::from_secs(35)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(start.elapsed(), Duration::from_secs(35));
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_joint_exec_lookup_and_handler_share_the_body_derived_deadline() {
+    let (state, calls) = timed_state(vec![Duration::from_secs(20), Duration::from_secs(20)]);
+    let payload = r#"{"runtime_id":"existing","command":["true"],"timeout_ms":1000}"#;
+    let start = tokio::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(42),
+        create_router(state, None, None, None).oneshot(
+            Request::post("/api/v1/sessions/exec")
+                .header("content-type", "application/json")
+                .body(delayed_json(payload, Duration::from_secs(10)))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("exec lookup and handler must share the existing deadline")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(start.elapsed(), Duration::from_secs(41));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_body_reads_remain_inside_the_shared_concurrency_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let router = create_router(test_state(), None, None, None);
+    let started = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::new(AtomicUsize::new(0));
+    let mut jobs = Vec::new();
+    for _ in 0..=MAX_CONCURRENT_REQUESTS {
+        let router = router.clone();
+        let started = started.clone();
+        let polled = polled.clone();
+        jobs.push(tokio::spawn(async move {
+            started.fetch_add(1, Ordering::SeqCst);
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                polled.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Result<axum::body::Bytes, std::io::Error>>().await
+            }));
+            let request = Request::post("/api/v1/sessions/files/write")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(31), router.oneshot(request))
+                .await
+                .expect("queued file requests must remain bounded")
+                .unwrap()
+                .status()
+        }));
+    }
+    for _ in 0..MAX_CONCURRENT_REQUESTS * 4 {
+        if started.load(Ordering::SeqCst) == MAX_CONCURRENT_REQUESTS + 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(started.load(Ordering::SeqCst), MAX_CONCURRENT_REQUESTS + 1);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(polled.load(Ordering::SeqCst), MAX_CONCURRENT_REQUESTS);
+    for result in futures_util::future::join_all(jobs).await {
+        assert_eq!(result.unwrap(), StatusCode::REQUEST_TIMEOUT);
+    }
+    assert_eq!(polled.load(Ordering::SeqCst), MAX_CONCURRENT_REQUESTS);
+}

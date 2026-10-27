@@ -1210,8 +1210,26 @@ impl JointSessionLifecycle for ProfileRouter {
     fn host_request_timeout(
         &self,
         session: &SessionRecord,
+        ctx: &SecurityContext,
+        capability: &SandboxCapability,
     ) -> Result<Option<std::time::Duration>, SessionDomainError> {
-        self.record(session)?.owner.host_request_timeout(session)
+        let selected = self.record(session)?;
+        let operation = match capability {
+            SandboxCapability::Exec => Capability::HostExec,
+            SandboxCapability::FileRead => Capability::HostRead,
+            SandboxCapability::FileWrite => Capability::HostWrite,
+            _ => return Ok(None),
+        };
+        selected.profile.admit(
+            &ctx.principal,
+            &ctx.owner_ref(),
+            self.clock.now_ms(),
+            false,
+            &operation,
+        )?;
+        selected
+            .owner
+            .host_request_timeout(session, ctx, capability)
     }
     async fn prepare_host_operation(
         &self,
