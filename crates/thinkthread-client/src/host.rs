@@ -256,10 +256,17 @@ impl CandidateHostBackend {
     }
     fn verify_view(&self, v: &sdk::ThinkThreadView) -> Result<(), SessionDomainError> {
         let t = &self.prepared.target;
+        let direct_root = t.native_child_id == t.root_id
+            && t.branch_id.is_empty()
+            && t.live_binding.binding_id == t.root_binding_id;
         if v.thinkthread_id != t.native_child_id
             || v.root_id != t.root_id
-            || v.parent_id.as_deref() != Some(&t.root_id)
-            || v.fs_branch_id.as_deref() != Some(&t.branch_id)
+            || if direct_root {
+                v.parent_id.is_some() || v.fs_branch_id.is_some()
+            } else {
+                v.parent_id.as_deref() != Some(&t.root_id)
+                    || v.fs_branch_id.as_deref() != Some(&t.branch_id)
+            }
             || v.fs != self.config.fs_root
             || v.needs_recovery
             || !v.state.eq_ignore_ascii_case("running")

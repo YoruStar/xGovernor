@@ -69,12 +69,20 @@ fn validate_target(
     allow_running: bool,
 ) -> Result<()> {
     p.validate()?;
+    let direct_root = t.native_child_id == t.root_id
+        && t.branch_id.is_empty()
+        && t.live_binding.binding_id == t.root_binding_id
+        && t.live_binding.owner_kind == "thinkthread_root_v1"
+        && t.logical_root_id.is_some()
+        && t.root_binding_generation == Some(t.binding_generation);
     if t.schema_version != 1
         || t.binding_generation == 0
         || t.root_runtime_generation == 0
         || t.native_child_id.is_empty()
-        || t.branch_id.is_empty()
-        || t.native_child_id == t.root_id
+        || (!direct_root
+            && (t.branch_id.is_empty()
+                || t.native_child_id == t.root_id
+                || t.live_binding.binding_id == t.root_binding_id))
         || t.logical_root_id.as_ref().is_some_and(|id| id.is_empty())
         || t.logical_root_id.is_some() != t.root_binding_generation.is_some()
         || t.owner_ref != t.tenant_key
@@ -121,16 +129,55 @@ fn validate_target(
             &t.branch_id,
         ),
     ] {
+        if direct_root && kind != "root" {
+            continue;
+        }
         let good: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND root_id=?3 AND kind=?4 AND native_id=?5 AND absent=0)",params![binding,generation,t.logical_root(),kind,id],|r|r.get(0))?;
         if !good {
             return Err(conflict("Host target object ownership mismatch"));
         }
     }
-    let host_holds: u64 = tx.query_row("SELECT count(*) FROM joint_refs r JOIN joint_host_intents h ON h.intent_id=r.public_id JOIN joint_operations o ON o.id=h.intent_id WHERE r.kind='host_hold' AND r.binding_id=?1 AND json_extract(h.body,'$.prepared.target.root_binding_id')=r.binding_id AND json_extract(h.body,'$.access.admission.intent_id')=o.id AND json_extract(h.body,'$.cleanup_state')!='done'",[&t.root_binding_id],|r|r.get(0))?;
-    if crate::sqlite_candidate::unprotected_refs(tx, &t.live_binding.binding_id)? > 1
-        || crate::sqlite_candidate::unprotected_refs(tx, &t.root_binding_id)? > 1 + host_holds
-    {
-        return Err(conflict("Host target has unexplained references"));
+    let bindings = std::collections::BTreeSet::from([
+        t.live_binding.binding_id.as_str(),
+        t.root_binding_id.as_str(),
+    ]);
+    for binding in bindings {
+        let sessions: u64 = tx.query_row("SELECT count(*) FROM joint_refs r JOIN joint_sessions s ON r.kind='session' AND r.public_id=s.runtime_id AND r.binding_id=s.binding_id WHERE r.binding_id=?1", [binding], |r| r.get(0))?;
+        let live_ref: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_refs WHERE kind='session' AND public_id=?1 AND binding_id=?2)", params![t.public_runtime_id,t.live_binding.binding_id], |r| r.get(0))?;
+        if !live_ref || sessions > 1 {
+            return Err(conflict("Host Session reference mismatch"));
+        }
+        let mut holds = 0u64;
+        let mut stmt = tx.prepare("SELECT r.public_id,h.body FROM joint_refs r LEFT JOIN joint_host_intents h ON h.intent_id=r.public_id WHERE r.kind='host_hold' AND r.binding_id=?1")?;
+        let rows = stmt.query_map([binding], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (id, body) = row?;
+            let _body = body.ok_or_else(|| conflict("Host hold has no intent"))?;
+            let h = load(tx, &id)?;
+            let (request, _, _) = operation(tx, &h.access.admission)?;
+            if binding != t.root_binding_id
+                || id != h.access.admission.intent_id
+                || h.prepared.context.intent_id != id
+                || h.prepared.target.root_binding_id != binding
+                || h.prepared.target.logical_root() != t.logical_root()
+                || h.prepared.target.root_id != t.root_id
+                || h.prepared.target.root_runtime_generation != t.root_runtime_generation
+                || h.prepared.target.root_binding_generation != t.root_binding_generation
+                || h.prepared.target.owner_ref != t.owner_ref
+                || h.prepared.target.live_binding != h.access.admission.binding
+                || request.binding != h.access.admission.binding
+                || !request.context.operation.starts_with("host_")
+                || h.cleanup_state == "done"
+            {
+                return Err(conflict("Host hold ownership mismatch"));
+            }
+            holds += 1;
+        }
+        if crate::sqlite_candidate::unprotected_refs(tx, binding)? != sessions + holds {
+            return Err(conflict("Host target has unexplained references"));
+        }
     }
     let body: String = tx.query_row(
         "SELECT body FROM joint_sessions WHERE runtime_id=?1",
@@ -145,6 +192,108 @@ fn validate_target(
         return Err(conflict("Host Session mapping mismatch"));
     }
     Ok(())
+}
+
+pub(crate) fn root_publication_target(
+    tx: &Transaction<'_>,
+    a: &JointAdmission,
+    r: &JointPrepareRequest,
+    record: &SessionRecord,
+) -> Result<HostTargetV1> {
+    let p = r
+        .load_host_policy
+        .as_ref()
+        .ok_or_else(|| conflict("Root Host policy absent"))?;
+    p.validate()?;
+    let expected = [
+        (p.exec, SandboxCapability::Exec),
+        (p.read, SandboxCapability::FileRead),
+        (p.overwrite, SandboxCapability::FileWrite),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, cap)| enabled.then_some(cap))
+    .collect();
+    if r.context.operation != "open"
+        || r.candidate.is_some()
+        || r.candidate_load.is_some()
+        || a.binding.owner_kind != "thinkthread_root_v1"
+        || record.runtime.runtime_kind != "thinkthread-root"
+        || record.tenant_id.is_some()
+        || !record.capabilities.runtime.is_empty()
+        || record.capabilities.sandbox != expected
+        || p.configuration_revision != a.binding.configuration_revision
+        || p.paths.workspace_backend_root != record.workspace.root
+        || p.paths.fs_relative_workspace != "."
+        || p.paths.home_relative.is_some()
+    {
+        return Err(conflict("Root Host publication mismatch"));
+    }
+    let roots: Vec<String> = tx.prepare("SELECT native_id FROM joint_objects WHERE binding_id=?1 AND generation=?2 AND root_id=?3 AND kind='root' AND absent=0")?
+        .query_map(params![a.binding.binding_id,a.generation,r.root_id], |row|row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    if roots.len() != 1 {
+        return Err(conflict("Root Host ownership absent"));
+    }
+    Ok(HostTargetV1 {
+        schema_version: 1,
+        public_runtime_id: record.runtime_id.clone(),
+        live_binding: a.binding.clone(),
+        tenant_key: tenant_key(record.tenant_id.as_deref()),
+        owner_ref: r.context.owner_ref.clone(),
+        deployment_id: p.deployment_id.clone(),
+        root_binding_id: a.binding.binding_id.clone(),
+        root_id: roots[0].clone(),
+        native_child_id: roots[0].clone(),
+        branch_id: String::new(),
+        logical_root_id: Some(r.root_id.clone()),
+        root_binding_generation: Some(a.generation),
+        binding_generation: a.generation,
+        root_runtime_generation: ensure_root_generation(tx, &a.binding.binding_id)?,
+        workspace_mapping_digest: host_digest(&p.paths),
+        source_checkpoint_id: None,
+        source_pair_ref: None,
+    })
+}
+
+pub(crate) fn turn_reference_count(
+    tx: &Transaction<'_>,
+    request: &JointPrepareRequest,
+) -> Result<u64> {
+    let count = crate::sqlite_candidate::unprotected_refs(tx, &request.binding.binding_id)?;
+    let mapped: Option<(String, String)> = tx
+        .query_row(
+            "SELECT target_json,policy_json FROM joint_host_targets WHERE runtime_id=?1",
+            [&request.source_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((target, policy)) = mapped else {
+        return Ok(count);
+    };
+    let t: HostTargetV1 = decode(&target)?;
+    if t.native_child_id != t.root_id
+        || !t.branch_id.is_empty()
+        || t.live_binding.binding_id != t.root_binding_id
+    {
+        return Ok(count);
+    }
+    if t.live_binding != request.binding || t.logical_root() != request.root_id {
+        return Err(conflict("Root turn Host mapping mismatch"));
+    }
+    validate_target(tx, &t, &decode(&policy)?, true)?;
+    let ids: Vec<String> = tx
+        .prepare("SELECT public_id FROM joint_refs WHERE kind='host_hold' AND binding_id=?1")?
+        .query_map([&request.binding.binding_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in &ids {
+        let h = load(tx, id)?;
+        let (_, stage, _) = operation(tx, &h.access.admission)?;
+        if stage != "settled" || h.result.is_none() || !all_settled(&h) {
+            return Err(conflict("Root turn has unsettled Host effects"));
+        }
+    }
+    count
+        .checked_sub(ids.len() as u64)
+        .ok_or_else(|| conflict("Root Host hold count mismatch"))
 }
 fn load(tx: &Transaction<'_>, id: &str) -> Result<HostIntentV1> {
     let body: String = tx

@@ -218,7 +218,7 @@ async fn experimental_candidate_public_save_preserves_declarations_and_continues
 #[tokio::test]
 async fn experimental_candidate_default_switch_refuses_without_persistent_changes() {
     let f = fixture();
-    let router = f.router(profile(&f), true).unwrap();
+    let router = f.router(load_profile(&f), true).unwrap();
     f.open(&router, "A", "source").await.unwrap();
     let application = app(&f, &router, false);
     let before = owned_snapshot::database(&f.root.path().join("db"));
@@ -227,6 +227,24 @@ async fn experimental_candidate_default_switch_refuses_without_persistent_change
         .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
         .await
         .is_err());
+    assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(count, mutations(&f).len());
+    let saved = app(&f, &router, true)
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let count = mutations(&f).len();
+    let error = application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&saved.checkpoint_id, "refused-new"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, SessionDomainError::UnsupportedCapability { capability, .. } if capability=="joint_candidate_load")
+    );
     assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
     assert_eq!(count, mutations(&f).len());
 }
@@ -3838,3 +3856,111 @@ mod load_tests;
 
 #[path = "candidate_startup.rs"]
 mod startup_tests;
+
+#[tokio::test]
+async fn loaded_host_uses_the_original_independent_observation_budget() {
+    let f = fixture();
+    let p = load_profile(&f);
+    let config = f.configurations["A"].clone();
+    let create=serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":config.fs_root,"allowSharedFs":false})).unwrap();
+    let revision =
+        ProfileRevision::root_with_host(p, &f.manifest("A"), config, create, 3000, 10000).unwrap();
+    let router = ProfileRouter::assemble(
+        f.guard.clone(),
+        budget(),
+        vec![revision],
+        "A".into(),
+        true,
+        f.clock.clone(),
+    )
+    .unwrap();
+    let request = f.request();
+    let normalized = router
+        .normalize(&SecurityContext::admin("operator"), &request)
+        .await
+        .unwrap();
+    let caps = EffectiveCapabilities {
+        runtime: Default::default(),
+        sandbox: normalized.sandbox_capabilities.clone(),
+    };
+    router
+        .open(
+            f.ctx("A", "open", "source"),
+            JointOpenInput {
+                request,
+                normalized,
+                capabilities: caps,
+            },
+            router.repository(),
+        )
+        .await
+        .unwrap();
+    let application = app(&f, &router, true);
+    let saved = application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .unwrap();
+    application
+        .load_checkpoint(
+            &SecurityContext::admin("operator"),
+            load_request(&saved.checkpoint_id, "loaded-observation"),
+        )
+        .await
+        .unwrap();
+    control(
+        &f,
+        json!({"reply_delay_method":"thinkthread.exec","reply_delay_ms":3500}),
+    );
+    let request = serde_json::from_value(
+        json!({"runtime_id":"loaded-observation","command":["true"],"timeout_ms":3000}),
+    )
+    .unwrap();
+    assert!(application
+        .exec(&SecurityContext::admin("operator"), request)
+        .await
+        .is_ok());
+    control(
+        &f,
+        json!({"reply_delay_method":"thinkthread.exec","reply_delay_ms":12000}),
+    );
+    let request = serde_json::from_value(
+        json!({"runtime_id":"loaded-observation","command":["true"],"timeout_ms":3000}),
+    )
+    .unwrap();
+    assert!(application
+        .exec(&SecurityContext::admin("operator"), request)
+        .await
+        .is_err());
+    let pending: Vec<_> = router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.stage == "unknown" && p.request.context.operation == "host_exec")
+        .collect();
+    assert_eq!(pending.len(), 1);
+    let original = pending[0].native[0].0.operation_id.clone();
+    control(
+        &f,
+        json!({"reply_delay_method":"operation.get","reply_delay_ms":3500}),
+    );
+    router
+        .reconcile(pending[0].clone(), router.repository())
+        .await
+        .unwrap();
+    assert_eq!(
+        mutations(&f)
+            .iter()
+            .filter(|m| m["method"] == "thinkthread.exec" && m["params"]["operationId"] == original)
+            .count(),
+        1
+    );
+    assert!(!router
+        .repository()
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .iter()
+        .any(|p| p.admission.intent_id == pending[0].admission.intent_id && p.stage == "unknown"));
+}

@@ -1,0 +1,68 @@
+# ThinkThread research server deployment
+
+Set `XGOVERNOR_TT_DEPLOYMENT_CONFIG` to an administrator-provisioned JSON file
+to register `thinkthread-root` alongside the existing `pi` and `xiaoo` runtimes.
+The default runtime remains `pi`. Without this variable, the existing server
+assembly and database layout are unchanged. The admin listener remains loopback
+only; tenant requests cannot open this Host-backed runtime.
+
+This assembly uses the pinned alpha13 Management SDK and matching ARM64 release.
+It does not declare isolation, trusted token usage, hard policy, candidate or
+production readiness. Checkpoint/load enablement is separate; this deployment
+currently refuses candidate permits and leaves the experimental registration
+switch off.
+
+The deployment JSON has these required fields:
+
+| Field | Meaning |
+| --- | --- |
+| `deployment_id` | Stable deployment identity matching every profile/manifest |
+| `lock_namespace` | Existing private lock directory, mode 0700 |
+| `provider_ledger_path` | Absolute path to a separate persistent provider ledger |
+| `budget` | `DeploymentBudgetConfiguration`: `policy_ref` and resource budgets |
+| `default_revision` | Revision selected for new opens |
+| `revisions` | Complete original revision configurations required for routing |
+
+Each revision contains `profile` (`ExecutionProfile`), `manifest`
+(`DeploymentManifest`), `management`, `create` (the public SDK create request),
+`root_timeout_ms`, `endside_executable`, and `endside_sha256`. `create` must select
+the built-in `xiaoo` profile, the exact `agent.executableOverride`, a configuration
+directory containing `config.toml`, and the fixed exclusive Fs. Provision the
+native xiaoO model configuration and registered provider before starting the
+server. Secrets remain in the environment, never in the profile or manifest.
+
+`management` supplies `host_executable`, `state_root`, `runtime_root`,
+`config_root`, `cache_root`, `working_directory`, `fs_root`, `home_directory`,
+`executable_search_path`, `environment_keys`, and `connect_timeout_ms`. All Context
+directories must already exist and satisfy the deployment guard. Only the named
+process environment keys are forwarded. `environment_keys` must include `HOME`,
+and its value must exactly match `home_directory`; no home value is inferred.
+Missing values cause startup refusal naming the field without printing its value.
+
+Set `host_observation_timeout_ms` explicitly on new revisions to enable Root Host
+read, overwrite and exec. It must be positive and no greater than 86400000 ms.
+The value is frozen into the revision identity and used by both ordinary and
+loaded Session Host requests and Host recovery. It includes observation overhead;
+choose enough margin beyond the execution time and, for parent creation, both
+mkdir and write. It does not extend exec execution limits: those retain the
+research wall timeout, at most 300000 ms. Observation expiry retains unknown
+operations, ownership and fences until their original operations are reconciled.
+
+Omit `host_observation_timeout_ms` only when reconstituting a legacy Root revision
+with its original behavior, digest and parameters. Do not add defaults to existing
+revision identities. Preserve original environment, create template, profile,
+manifest and observation budget across restarts; changed inputs require a new
+revision. A newer default never rebinds existing Sessions or unknown operations.
+
+This layout is for a newly provisioned research deployment. An existing shared
+Session database containing provider ledger rows is refused; no data is migrated.
+The provider ledger cannot alias the Session database through a path, symlink or
+hard link. Its canonical path is registered immutably, and restart requires the
+original ledger file. Do not remove either database or their resource records as
+a means of retrying startup.
+
+Use the existing Session HTTP/SSE endpoints with `runtime_kind: "thinkthread-root"`.
+Keep `deployment`, `ext`, `llm` and requested capabilities absent or empty, as
+required by research admission. Host capabilities are projected from the trusted
+profile declaration and its matching, unexpired research permit. Public file
+reads retain their committed bytes and evidence; backend identity stays private.

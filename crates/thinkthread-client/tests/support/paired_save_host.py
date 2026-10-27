@@ -227,4 +227,5 @@ while True:
             sys.exit(0)
         if method=="thinkthread.get" and result is not None:
             result=dict(result);result["state"]=result["state"].lower();result["sessionState"]=result["sessionState"].lower()
+        if control.get("reply_delay_method")==method: time.sleep(control.get("reply_delay_ms",0)/1000)
         frame(req,result,error)

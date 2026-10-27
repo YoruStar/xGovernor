@@ -55,7 +55,7 @@ The system is organized around explicit boundaries, each owned by a contract cra
 | `crates/core` | Domain + application layer: `SessionApplication`, session records with **opaque runtime state**, multi-runtime registration through `AgentRuntime`, lease table, orphan reaper, admission gates, wire projections. |
 | `crates/backend` | Provider implementations used by `InstanceManager`: local directory sandbox, E2B remote sandbox, SQLite provider-instance ledger. |
 | `crates/manager` | `InstanceManager`: unified provider-instance orchestration — per-owner quota + global ceiling, per-runtime_id create idempotency, attach-failure compensating delete, delete-failure pending-release retry queue, create-path semaphore admission with backoff, startup reconcile against the ledger. |
-| `crates/thinkthread-client` | Pinned Management SDK, explicit joint owners and request-bound Host access; not registered with the server. See [client documentation](./crates/thinkthread-client/README.md). |
+| `crates/thinkthread-client` | Pinned Management SDK, explicit joint owners and request-bound Host access; opt-in [research server deployment](./docs/thinkthread_deployment.md). See [client documentation](./crates/thinkthread-client/README.md). |
 | `apps/runtime-mock` | A mock `AgentRuntime` over **real** local and E2B providers (dispatched by `ext.runtime_mock.backend_id`) — proves the full plumbing, including in-sandbox `git clone` for git workspaces, without pretending to be an LLM. |
 | `apps/runtime-pi` | The **real** Pi runtime and worker: the runtime supervises a per-session worker over shared NDJSON; the worker owns Pi's native RPC process; tools route through the bridge into `local` / `e2b`. |
 | `apps/runtime-xiaoo` | The xiaoO `AgentRuntime` and worker: xiaoO tools execute through the same host-injected operation backend and Local/E2B provider boundary. |
@@ -105,6 +105,7 @@ cargo run -p xgovernor-server
 | `XGOVERNOR_TENANT_BIND_ADDR` | *(required, no default)* | Tenant listener (may be public) |
 | `XGOVERNOR_TENANTS_CONFIG_PATH` | `$XGOVERNOR_DATA_DIR/tenants.toml` | Declarative token/identity policy file (see below); missing at the *default* path means dev mode (every request resolves to implicit admin), missing at an explicitly-set path is a fail-closed startup error |
 | `XGOVERNOR_DATA_DIR` | `~/.xgovernor` | Directory holding the SQLite database (and, by default, `tenants.toml`) |
+| `XGOVERNOR_TT_DEPLOYMENT_CONFIG` | *(unset)* | Explicit [ThinkThread research deployment JSON](./docs/thinkthread_deployment.md); requires a new deployment and a separate provider ledger |
 | `XGOVERNOR_DEFAULT_WORKSPACE_ROOT` | OS temp dir | Workspace root for `workspace: daemon_default` |
 | `XGOVERNOR_LEASE_STALE_SECS` | `45` | Heartbeat staleness window for lease takeover/expiry |
 | `XGOVERNOR_ORPHAN_THRESHOLD_SECS` | `1800` | No-heartbeat duration before the orphan reaper force-closes a session |

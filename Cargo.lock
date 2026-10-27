@@ -3465,6 +3465,7 @@ dependencies = [
  "provider-protocol",
  "rand 0.8.7",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "session-protocol",
@@ -3482,6 +3483,7 @@ dependencies = [
  "xgovernor-manager",
  "xgovernor-runtime-pi",
  "xgovernor-runtime-xiaoo",
+ "xgovernor-thinkthread-client",
 ]
 
 [[package]]
