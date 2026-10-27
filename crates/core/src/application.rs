@@ -2881,11 +2881,33 @@ impl SessionApplication {
         Self::require_non_empty_runtime_id(&runtime_id)?;
         let _open = self.lock_open_publication(&runtime_id).await;
         self.recover_unpublished_admission(ctx, &runtime_id).await?;
-        self.require_unused_runtime_id(ctx, &runtime_id).await?;
+        let existing = self.records.get(&runtime_id).await?;
+        if let Some(record) = &existing {
+            if !ctx.owns(record.tenant_id.as_deref()) {
+                return Err(SessionDomainError::NotFound { runtime_id });
+            }
+        }
         let joint_checkpoint = self
             .records
             .get_joint_checkpoint(&request.checkpoint_id)
             .await?;
+        if let Some(record) = &existing {
+            // Only the matching joint owner may validate an exact replay.
+            // Split loads always create a new target and cannot reuse a record.
+            let joint_replay = joint_checkpoint.as_ref().is_some_and(|checkpoint| {
+                record.runtime.runtime_kind == checkpoint.runtime_kind
+                    && record.execution_backing.joint().is_some_and(|binding| {
+                        binding.owner_kind == checkpoint.binding.owner_kind
+                            && binding.configuration_revision
+                                == checkpoint.binding.configuration_revision
+                    })
+            });
+            if !joint_replay {
+                return Err(SessionDomainError::Conflict {
+                    message: "target runtime_id already has a session record".into(),
+                });
+            }
+        }
         let _transaction = if joint_checkpoint.is_some() {
             None
         } else {

@@ -556,6 +556,61 @@ async fn loaded_host_mapping_uses_separate_root_keys_and_preserves_workspace_on_
 }
 
 #[tokio::test]
+async fn joint_load_replay_rejects_unrelated_targets_and_changed_requests() {
+    let (f, router, application, cp, _k) = setup_async().await;
+    let ctx = SecurityContext::admin("operator");
+    application
+        .load_checkpoint(&ctx, load_request(&cp, "replay-live"))
+        .await
+        .unwrap();
+    let repo = router.repository();
+    let mut split = repo.get("replay-live").await.unwrap().unwrap();
+    split.runtime_id = "split-pending".into();
+    split.execution_backing = SessionExecutionBacking::SplitV1;
+    split.status = SessionStatus::Opening;
+    repo.save(split).await.unwrap();
+    let before = owned_snapshot::database(&f.root.path().join("db"));
+    let sent = mutations(&f).len();
+    let unchanged = || {
+        assert_eq!(before, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(sent, mutations(&f).len());
+    };
+    let replayed = application
+        .load_checkpoint(&ctx, load_request(&cp, "replay-live"))
+        .await
+        .unwrap();
+    assert_eq!(replayed.runtime_id, "replay-live");
+    unchanged();
+    for target in ["source", "split-pending"] {
+        assert!(application
+            .load_checkpoint(&ctx, load_request(&cp, target))
+            .await
+            .is_err());
+        unchanged();
+    }
+    for field in ["conversation", "sender"] {
+        let mut request = load_request(&cp, "replay-live");
+        if field == "conversation" {
+            request.conversation_id = Some("different-conversation".into());
+        } else {
+            request.sender_id = Some("different-sender".into());
+        }
+        assert!(application.load_checkpoint(&ctx, request).await.is_err());
+        unchanged();
+    }
+    assert!(matches!(
+        application
+            .load_checkpoint(
+                &SecurityContext::tenant("foreign", "operator"),
+                load_request(&cp, "replay-live"),
+            )
+            .await,
+        Err(SessionDomainError::NotFound { .. })
+    ));
+    unchanged();
+}
+
+#[tokio::test]
 async fn load_owner_cas_rejects_parallel_and_forged_generation_sources() {
     let (f, router, application, cp, k) = setup_async().await;
     control(&f, json!({"domain_state":"needs_recovery"}));
