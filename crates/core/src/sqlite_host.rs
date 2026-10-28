@@ -996,14 +996,18 @@ impl HostRepository for SqliteSessionRepository {
             } else {
                 if matches!(h.prepared.request, HostCanonicalRequestV1::Write { .. })
                     && h.result.as_ref().is_some_and(|r| r.get("error").is_some())
-                    && h.observations.iter().flatten().any(|o| {
-                        o.state != NativeOperationState::NotSent
-                            && !o.native_outcome.as_ref().and_then(|v| v.get("error")).is_some_and(|e| {
-                                e["delivery"] == "not_sent"
-                                    && e["code"] != "NeedsRecovery"
-                                    && e["code"] != "OperationInProgress"
-                            })
-                    })
+                    && !h.prepared.native.iter().position(|n| n.method == "thinkthread.write")
+                        .and_then(|step| h.observations[step].as_ref())
+                        .is_some_and(|o| {
+                            o.state == NativeOperationState::NotSent
+                                || o.native_outcome.as_ref().is_some_and(|v| {
+                                    v.get("error").is_some_and(|e| {
+                                        e["delivery"] == "not_sent"
+                                            && e["code"] != "NeedsRecovery"
+                                            && e["code"] != "OperationInProgress"
+                                    }) || v["transport"]["delivery"] == "not_sent"
+                                })
+                        })
                 {
                     return Err(conflict("failed write cleanup has no proven postcondition"));
                 }

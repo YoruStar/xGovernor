@@ -38,6 +38,38 @@ struct Fixture {
     target: HostTargetV1,
     policy: HostCapabilityPolicyV1,
 }
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let db = self.conn();
+        let mut query = db.prepare("SELECT h.intent_id,h.body,a.bytes FROM joint_host_intents h JOIN joint_host_allocations a ON a.intent_id=h.intent_id WHERE json_extract(h.body,'$.cleanup_state')='pending' AND json_type(h.body,'$.result.error') IS NOT NULL AND a.state!='released'").unwrap();
+        let rows = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u64>(2)?,
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            let (id, body, bytes) = row.unwrap();
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let holds: u64 = db
+                .query_row(
+                    "SELECT count(*) FROM joint_refs WHERE kind='host_hold' AND public_id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let slots: u64 = db.query_row("SELECT count(*) FROM joint_operations WHERE id=?1 AND (stage NOT IN ('published','released','compensated','settled') OR id IN (SELECT intent_id FROM joint_host_intents WHERE json_extract(body,'$.cleanup_state')='pending'))", [&id], |r| r.get(0)).unwrap();
+            println!(
+                "retained_host_failure={}",
+                json!({"test":std::thread::current().name(),"intent_id":id,"error":body["result"]["error"],"host_resources":{"count":1,"bytes":bytes},"host_hold":holds,"deployment_slot_predicate_count":slots,"deployment_record_present":db.query_row("SELECT EXISTS(SELECT 1 FROM local_deployment)", [], |r|r.get::<_,bool>(0)).unwrap_or(false)})
+            );
+            assert_eq!((holds, slots), (1, 1));
+        }
+    }
+}
 fn repository(path: &Path) -> Arc<SqliteSessionRepository> {
     Arc::new(
         SqliteSessionRepository::open(path)
@@ -2240,6 +2272,7 @@ async fn parent_creation_failures_never_send_write_and_keep_real_directory_effec
         "mkdir-drop",
         "mkdir-needs-recovery",
         "rejected-write",
+        "write-transport-not-sent",
     ] {
         let f = Fixture::new().await;
         f.scenario(scenario);
@@ -2277,6 +2310,41 @@ async fn parent_creation_failures_never_send_write_and_keep_real_directory_effec
                 Err(SessionDomainError::Unavailable { .. })
             ));
         }
+        if matches!(scenario, "rejected-write" | "write-transport-not-sent") {
+            assert_eq!(h.cleanup_state, "done");
+            assert_eq!(
+                f.conn()
+                    .query_row(
+                        "SELECT count(*) FROM joint_host_allocations WHERE state!='released'",
+                        [],
+                        |r| r.get::<_, u64>(0)
+                    )
+                    .unwrap(),
+                0
+            );
+            let calls = f.trace();
+            let error = result.as_ref().unwrap_err().to_string();
+            assert_eq!(
+                f.owner()
+                    .recover_host("parent".into(), f.repo.clone())
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(calls, f.trace());
+            if scenario == "write-transport-not-sent" {
+                assert_eq!(
+                    h.observations[1]
+                        .as_ref()
+                        .unwrap()
+                        .native_outcome
+                        .as_ref()
+                        .unwrap()["transport"]["delivery"],
+                    "not_sent"
+                );
+            }
+        }
         if scenario == "mkdir-failed" {
             assert_eq!(h.cleanup_state, "pending");
             assert!(f.repo.finish_host_cleanup(a.access.clone()).await.is_err());
@@ -2288,7 +2356,10 @@ async fn parent_creation_failures_never_send_write_and_keep_real_directory_effec
                 .unwrap_err();
             assert_eq!(recovered.to_string(), error);
         }
-        assert_eq!(h.observations[1].is_some(), reached_write);
+        assert_eq!(
+            h.observations[1].is_some(),
+            reached_write || scenario == "write-transport-not-sent"
+        );
         let trace: Vec<_> = f
             .trace()
             .into_iter()
@@ -3055,6 +3126,59 @@ mod execution_profiles {
         safe_database(&f);
     }
     #[tokio::test]
+    async fn failed_write_without_postcondition_keeps_deployment_capacity() {
+        let f = Fixture::new().await;
+        let p = profile(&f, 2);
+        let a = access(&f, &p, "unproven-deployed", write(vec![1]))
+            .await
+            .unwrap();
+        let repository = p.repository();
+        let host = repository.host_repository().unwrap();
+        host.claim_host_step(a.access.clone(), 0).await.unwrap();
+        let mut observation = settled_write();
+        observation.state = NativeOperationState::Failed;
+        observation.error = Some("sent write failed without postcondition".into());
+        observation.result = Value::Null;
+        host.record_host_step(a.access.clone(), 0, observation)
+            .await
+            .unwrap();
+        host.finish_host(
+            a.access.clone(),
+            json!({"error":"write failed without postcondition"}),
+        )
+        .await
+        .unwrap();
+        let before = f.snapshot();
+        assert!(host.finish_host_cleanup(a.access.clone()).await.is_err());
+        let denied = access(&f, &p, "capacity-denied", read())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            denied
+                .to_string()
+                .contains("local operation capacity exhausted"),
+            "{denied}"
+        );
+        assert_eq!(f.snapshot(), before);
+        let h = host.host_intent("unproven-deployed".into()).await.unwrap();
+        assert_eq!(h.cleanup_state, "pending");
+        assert_eq!(
+            f.conn()
+                .query_row(
+                    "SELECT count(*) FROM joint_host_allocations WHERE state='reserved'",
+                    [],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        println!(
+            "retained_deployment_capacity_proof={}",
+            json!({"intent_id":"unproven-deployed","slot_limit":1,"installed_trigger_error":denied.to_string(),"host_resources":{"count":1,"bytes":1},"local_operation_slots":1})
+        );
+    }
+    #[tokio::test]
     async fn cleanup_pending_stays_charged_after_a_consistent_budget_reduction() {
         let f = Fixture::new().await;
         let p = profile(&f, 8);
@@ -3066,7 +3190,7 @@ mod execution_profiles {
                 path: BackendPath("artifact".into()),
             })
             .await
-            .unwrap_err();
+            .unwrap();
         f.conn()
             .execute_batch("DROP TRIGGER fail_host_release")
             .unwrap();
@@ -3906,11 +4030,14 @@ async fn completed_cleanup_keeps_unproven_write_effects_and_live_dependencies() 
         let before = f.snapshot();
         for _ in 0..2 {
             assert!(f.repo.finish_host_cleanup(a.access.clone()).await.is_err());
-            assert!(f
+            let replay = f
                 .owner()
                 .recover_host("retained".into(), f.repo.clone())
-                .await
-                .is_err());
+                .await;
+            assert_eq!(replay.is_ok(), dependency);
+            if dependency {
+                assert_eq!(replay.unwrap(), json!({"bytes_written":1}));
+            }
             assert_eq!(before, f.snapshot());
         }
         assert_eq!(
@@ -3960,7 +4087,7 @@ async fn mixed_committed_cleanup_rolls_back_atomically_and_recovers_each_origina
         let a = f.access(id, request.clone()).await.unwrap();
         match request {
             JointHostRequest::Write { .. } => {
-                assert!(a.backend.write_host(request).await.is_err());
+                assert!(a.backend.write_host(request).await.is_ok());
             }
             JointHostRequest::Read { .. } => {
                 assert!(a
@@ -3970,10 +4097,10 @@ async fn mixed_committed_cleanup_rolls_back_atomically_and_recovers_each_origina
                         path: BackendPath("artifact".into())
                     })
                     .await
-                    .is_err());
+                    .is_ok());
             }
             _ => {
-                assert!(a.backend.exec().exec(exec()).await.is_err());
+                assert!(a.backend.exec().exec(exec()).await.is_ok());
             }
         }
         assert!(f.intent(id).await.result.is_some());
@@ -4055,4 +4182,117 @@ async fn sequential_maximum_writes_reuse_reserved_byte_budget() {
     }
     assert!(20 * size as u64 > f.policy.max_reserved_bytes);
     assert_eq!(f.count("thinkthread.write"), 20);
+}
+
+#[tokio::test]
+async fn mkdir_commit_survives_exit_and_unclaimed_write_is_not_sent() {
+    if let Some(input) = std::env::var_os("XG_HOST_MKDIR_CHILD") {
+        let v: Value = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+        let repo = repository(Path::new(v["db"].as_str().unwrap()));
+        let token: HostAccessTokenV1 = serde_json::from_value(v["token"].clone()).unwrap();
+        let observation: HostObservationV1 =
+            serde_json::from_value(v["observation"].clone()).unwrap();
+        repo.record_host_step(token, 0, observation).await.unwrap();
+        std::process::exit(32);
+    }
+    let f = Fixture::new().await;
+    let request = JointHostRequest::Write {
+        path: "dir/file".into(),
+        content: vec![1],
+        mode: WriteMode::Overwrite,
+        create_parents: true,
+    };
+    let a = f.access("mkdir-exit", request).await.unwrap();
+    f.repo.claim_host_step(a.access.clone(), 0).await.unwrap();
+    let native = f.intent("mkdir-exit").await.prepared.native[0].clone();
+    let client = f.config.connect().await.unwrap();
+    let result = client
+        .thinkthreads()
+        .exec_with_operation(
+            native.operation_id.clone(),
+            serde_json::from_value(native.params).unwrap(),
+        )
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    assert_eq!(result.operation.operation_digest, native.digest);
+    let observation = HostObservationV1 {
+        state: NativeOperationState::Completed,
+        settled: true,
+        result: json!({}),
+        transfer: None,
+        exec: Some(HostExecOutcomeV1 {
+            reason: "exited".into(),
+            code: Some(0),
+            stdout_len: 3,
+            stderr_len: 3,
+            stdout_digest: host_bytes_digest(b"out"),
+            stderr_digest: host_bytes_digest(b"err"),
+            timed_out: false,
+            completeness: true,
+        }),
+        error: None,
+        native_outcome: Some(serde_json::to_value(result).unwrap()),
+    };
+    let input = f.root.path().join("mkdir-exit.json");
+    std::fs::write(
+        &input,
+        serde_json::to_vec(
+            &json!({"db":f.root.path().join("db"),"token":a.access,"observation":observation}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "host_tests::mkdir_commit_survives_exit_and_unclaimed_write_is_not_sent",
+            "--nocapture",
+        ])
+        .env("XG_HOST_MKDIR_CHILD", input)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(32),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let original = f.intent("mkdir-exit").await;
+    assert!(original.observations[0].as_ref().unwrap().settled);
+    assert!(original.observations[1].is_none());
+    let reopened = repository(&f.root.path().join("db"));
+    assert!(f
+        .owner()
+        .recover_host("mkdir-exit".into(), reopened.clone())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("not sent"));
+    let recovered = f.intent("mkdir-exit").await;
+    assert_eq!(recovered.prepared.native, original.prepared.native);
+    assert_eq!(
+        recovered.observations[1].as_ref().unwrap().state,
+        NativeOperationState::NotSent
+    );
+    assert_eq!(recovered.cleanup_state, "done");
+    assert_eq!(f.count("thinkthread.exec"), 1);
+    assert_eq!(f.count("thinkthread.write"), 0);
+    let snapshot = f.snapshot();
+    assert!(f
+        .owner()
+        .recover_host("mkdir-exit".into(), reopened)
+        .await
+        .is_err());
+    assert_eq!(f.snapshot(), snapshot);
+    assert_eq!(
+        f.conn()
+            .query_row(
+                "SELECT count(*) FROM joint_host_allocations WHERE state!='released'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+        0
+    );
 }

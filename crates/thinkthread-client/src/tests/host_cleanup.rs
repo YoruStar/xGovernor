@@ -24,6 +24,9 @@ fn assert_released(f: &Fixture) {
         "SELECT count(*) FROM joint_host_allocations WHERE state!='released'",
         "SELECT count(*) FROM joint_refs WHERE kind='host_hold'",
         "SELECT count(*) FROM joint_host_intents WHERE json_extract(body,'$.cleanup_state')!='done'",
+        "SELECT count(*) FROM joint_operations WHERE id IN (SELECT intent_id FROM joint_host_intents) AND stage!='settled'",
+        "SELECT count(*) FROM joint_fences WHERE holder IN (SELECT intent_id FROM joint_host_intents)",
+        "SELECT count(*) FROM joint_host_workspace WHERE dirty!=0 OR active_intent IS NOT NULL",
     ] {
         assert_eq!(db.query_row(sql, [], |r| r.get::<_, u64>(0)).unwrap(), 0, "{sql}");
     }
@@ -61,6 +64,33 @@ async fn root_and_loaded_http_operations_reuse_bounded_host_capacity() {
             .await
             .unwrap();
         assert_eq!(policy.max_inflight, 16);
+        // Exhaust the ordinary deployment slots with completed, locally queued cleanup.
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        let operation = budget()["operation"];
+        let slot_limit = operation.total - operation.recovery_reserve;
+        assert_eq!(slot_limit, 3);
+        db.execute_batch("CREATE TRIGGER fail_host_release BEFORE UPDATE ON joint_host_allocations WHEN NEW.state='released' BEGIN SELECT RAISE(ABORT,'cleanup failpoint'); END").unwrap();
+        for _ in 0..slot_limit {
+            a_write(&app, &ctx, id).await;
+        }
+        let calls = mutations(&f);
+        let denied = app.write_file(&ctx, serde_json::from_value(json!({"runtime_id":id,"path":"capacity-proof","content_base64":"eA==","create_parents":false})).unwrap()).await.unwrap_err();
+        assert!(
+            denied
+                .to_string()
+                .contains("local operation capacity exhausted"),
+            "{denied}"
+        );
+        assert_eq!(calls, mutations(&f));
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_host_intents WHERE json_extract(body,'$.cleanup_state')='pending'", [], |r| r.get::<_,u64>(0)).unwrap(),u64::from(slot_limit));
+        db.execute_batch("DROP TRIGGER fail_host_release").unwrap();
+        app.reconcile_snapshot_intents().await.unwrap();
+        assert_eq!(calls, mutations(&f));
+        assert_released(&f);
+        println!(
+            "deployment_capacity_proof={}",
+            json!({"target":id,"slot_limit":slot_limit,"installed_trigger_error":denied.to_string()})
+        );
         for i in 0..100 {
             let (route, request) = match i % 3 {
                 0 => (
@@ -97,7 +127,7 @@ async fn root_and_loaded_http_operations_reuse_bounded_host_capacity() {
             db.query_row("SELECT count(*) FROM joint_host_intents", [], |r| r
                 .get::<_, u64>(0))
                 .unwrap(),
-            100
+            103
         );
         let native = mutations(&f);
         assert_eq!(
@@ -105,7 +135,7 @@ async fn root_and_loaded_http_operations_reuse_bounded_host_capacity() {
                 .iter()
                 .filter(|v| v["method"] == "thinkthread.write")
                 .count(),
-            34
+            37
         );
         assert_eq!(
             native
@@ -119,12 +149,23 @@ async fn root_and_loaded_http_operations_reuse_bounded_host_capacity() {
             .map(|v| v["params"]["operationId"].as_str().unwrap())
             .collect();
         assert_eq!(identities.len(), native.len());
+        let counted: u64 = db.query_row("SELECT count(*) FROM joint_operations WHERE id IN (SELECT intent_id FROM joint_host_intents) AND (stage NOT IN ('published','released','compensated','settled') OR id IN (SELECT intent_id FROM joint_host_intents WHERE json_extract(body,'$.cleanup_state')='pending'))",[],|r|r.get(0)).unwrap();
+        assert_eq!(counted, 0);
+        println!(
+            "deployment_capacity_result={}",
+            json!({"target":id,"slot_limit":slot_limit,"completed_after_proof":100,"counted_host_intents":counted,"permanent_failed_pending":0})
+        );
     }
 }
 
 #[tokio::test]
 async fn committed_cleanup_failure_reopens_and_releases_without_native_calls() {
-    for loaded in [false, true] {
+    for (loaded, operation) in [
+        (false, "write"),
+        (false, "exec"),
+        (true, "write"),
+        (true, "exec"),
+    ] {
         let f = fixture();
         let router = host_router(&f);
         let a = app(&f, &router, true);
@@ -143,11 +184,40 @@ async fn committed_cleanup_failure_reopens_and_releases_without_native_calls() {
         };
         let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
         db.execute_batch("CREATE TRIGGER fail_host_release BEFORE UPDATE ON joint_host_allocations WHEN NEW.state='released' BEGIN SELECT RAISE(ABORT,'cleanup failpoint'); END").unwrap();
-        let request = serde_json::from_value(
-            json!({"runtime_id":id,"path":"result","content_base64":"eA==","create_parents":false}),
+        let http = xgovernor_server::create_router(
+            xgovernor_server::SessionHttpState::new(a.clone()),
+            Some(xgovernor_server::TokenTable::new(
+                std::collections::HashMap::from([("synthetic-admin-bearer".into(), ctx.clone())]),
+            )),
+            Some(Role::Admin),
+            None,
+        );
+        let (route, request) = if operation == "write" {
+            (
+                "files/write",
+                json!({"runtime_id":id,"path":"result","content_base64":"eA==","create_parents":false}),
+            )
+        } else {
+            (
+                "exec",
+                json!({"runtime_id":id,"command":["true"],"timeout_ms":1000}),
+            )
+        };
+        let (status, body) = call(
+            &http,
+            "POST",
+            &format!("/api/v1/sessions/{route}"),
+            Some("synthetic-admin-bearer"),
+            request,
         )
-        .unwrap();
-        assert!(a.write_file(&ctx, request).await.is_err());
+        .await;
+        assert!(status.is_success(), "{id}/{operation}: {body}");
+        let response: Value = serde_json::from_str(&body).unwrap();
+        if operation == "write" {
+            assert_eq!(response["bytes_written"], 1);
+        } else {
+            assert_eq!(response["exit_code"], 0);
+        }
         let pending = router
             .repository()
             .host_repository()
@@ -177,6 +247,34 @@ async fn committed_cleanup_failure_reopens_and_releases_without_native_calls() {
             .unwrap(),
             1
         );
+        let calls = mutations(&f);
+        let owner = xgovernor_thinkthread_client::host::CandidateHostOwner::new(
+            f.configurations["A"].clone(),
+            original.prepared.target.live_binding.owner_kind.clone(),
+            "A".into(),
+            Duration::from_millis(5000),
+        )
+        .unwrap();
+        let replay = owner
+            .recover_host(
+                original.access.admission.intent_id.clone(),
+                router.repository(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(Some(replay), original.result);
+        assert_eq!(calls, mutations(&f));
+        assert_eq!(
+            router
+                .repository()
+                .host_repository()
+                .unwrap()
+                .host_intent(original.access.admission.intent_id.clone())
+                .await
+                .unwrap()
+                .cleanup_state,
+            "pending"
+        );
         db.execute_batch("DROP TRIGGER fail_host_release").unwrap();
         let calls = mutations(&f);
         drop(a);
@@ -205,4 +303,8 @@ async fn committed_cleanup_failure_reopens_and_releases_without_native_calls() {
         );
         assert_eq!(calls, mutations(&f));
     }
+}
+
+async fn a_write(app: &SessionApplication, ctx: &SecurityContext, id: &str) {
+    app.write_file(ctx,serde_json::from_value(json!({"runtime_id":id,"path":"capacity-proof","content_base64":"eA==","create_parents":false})).unwrap()).await.unwrap();
 }

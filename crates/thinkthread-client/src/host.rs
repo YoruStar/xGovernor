@@ -88,7 +88,7 @@ impl CandidateHostOwner {
             return Err(host_unavailable("persisted Host owner changed"));
         }
         if let Some(result) = h.result {
-            cleanup_committed(&repository, h.access, &result).await?;
+            cleanup_committed(&repository, h.access).await;
             return result_value(result);
         }
         CandidateHostBackend::new(
@@ -329,7 +329,7 @@ impl CandidateHostBackend {
             return Err(host_unavailable("Host access epoch changed"));
         }
         if let Some(result) = h.result {
-            cleanup_committed(&self.repository, h.access, &result).await?;
+            cleanup_committed(&self.repository, h.access).await;
             return result_value(result);
         }
         if content.is_none()
@@ -347,12 +347,13 @@ impl CandidateHostBackend {
         let result =
             tokio::time::timeout(self.observation_timeout, self.observe(&client, content)).await;
         let _ = client.close().await;
-        if let Some(committed) = repository
+        if let Ok(current) = repository
             .host_intent(self.access.admission.intent_id.clone())
-            .await?
-            .result
+            .await
         {
-            cleanup_committed(&self.repository, self.access.clone(), &committed).await?;
+            if current.result.is_some() {
+                cleanup_committed(&self.repository, self.access.clone()).await;
+            }
         }
         match result {
             Ok(Ok(value)) => Ok(value),
@@ -725,6 +726,10 @@ impl CandidateHostBackend {
         let settled = read || (!recovery_required && e.delivery() == Some(sdk::Delivery::NotSent));
         let native_outcome = match &e {
             sdk::ManagementError::Rejected(body) => Some(json!({"error":body})),
+            sdk::ManagementError::Transport {
+                delivery: sdk::Delivery::NotSent,
+                ..
+            } if !read => Some(json!({"transport":{"delivery":"not_sent"}})),
             _ => None,
         };
         HostObservationV1 {
@@ -992,17 +997,11 @@ impl CandidateHostBackend {
         result_value(result)
     }
 }
-async fn cleanup_committed(
-    repository: &Arc<dyn SessionRepository>,
-    access: HostAccessTokenV1,
-    result: &Value,
-) -> Result<(), SessionDomainError> {
-    let cleanup = store(repository)?.finish_host_cleanup(access).await;
-    if result.get("error").is_some() {
-        // Preserve the committed business failure while unfinished cleanup stays queued.
-        return Ok(());
+async fn cleanup_committed(repository: &Arc<dyn SessionRepository>, access: HostAccessTokenV1) {
+    // The durable result is authoritative; local cleanup remains queued on failure.
+    if let Ok(repository) = store(repository) {
+        let _ = repository.finish_host_cleanup(access).await;
     }
-    cleanup
 }
 
 fn result_value(result: Value) -> Result<Value, SessionDomainError> {

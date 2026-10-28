@@ -129,7 +129,11 @@ while True:
             reject(req, current['error_code'], current['delivery']); continue
         if scenario == 'drop': sys.exit(0)
         if scenario == 'hang': time.sleep(20); sys.exit(0)
+        if scenario == 'write-transport-not-sent':
+            # Close the request pipe before acknowledging mkdir; the next frame cannot be sent.
+            sys.stdin.buffer.close()
         reply(req, exec_result(params, current))
+        if scenario == 'write-transport-not-sent': break
     elif method == 'operation.get':
         if scenario in ('not-found', 'ttl') or current.get('query_state') == 'not-found':
             reject(req, 'OperationNotFound'); continue
