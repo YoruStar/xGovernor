@@ -88,7 +88,7 @@ impl CandidateHostOwner {
             return Err(host_unavailable("persisted Host owner changed"));
         }
         if let Some(result) = h.result {
-            store(&repository)?.finish_host_cleanup(h.access).await?;
+            cleanup_committed(&repository, h.access, &result).await?;
             return result_value(result);
         }
         CandidateHostBackend::new(
@@ -329,7 +329,7 @@ impl CandidateHostBackend {
             return Err(host_unavailable("Host access epoch changed"));
         }
         if let Some(result) = h.result {
-            repository.finish_host_cleanup(h.access).await?;
+            cleanup_committed(&self.repository, h.access, &result).await?;
             return result_value(result);
         }
         if content.is_none()
@@ -347,13 +347,12 @@ impl CandidateHostBackend {
         let result =
             tokio::time::timeout(self.observation_timeout, self.observe(&client, content)).await;
         let _ = client.close().await;
-        if repository
+        if let Some(committed) = repository
             .host_intent(self.access.admission.intent_id.clone())
             .await?
             .result
-            .is_some()
         {
-            repository.finish_host_cleanup(self.access.clone()).await?;
+            cleanup_committed(&self.repository, self.access.clone(), &committed).await?;
         }
         match result {
             Ok(Ok(value)) => Ok(value),
@@ -993,6 +992,19 @@ impl CandidateHostBackend {
         result_value(result)
     }
 }
+async fn cleanup_committed(
+    repository: &Arc<dyn SessionRepository>,
+    access: HostAccessTokenV1,
+    result: &Value,
+) -> Result<(), SessionDomainError> {
+    let cleanup = store(repository)?.finish_host_cleanup(access).await;
+    if result.get("error").is_some() {
+        // Preserve the committed business failure while unfinished cleanup stays queued.
+        return Ok(());
+    }
+    cleanup
+}
+
 fn result_value(result: Value) -> Result<Value, SessionDomainError> {
     if result.get("unsupported").and_then(Value::as_bool) == Some(true) {
         return Err(unsupported_joint("host_request"));

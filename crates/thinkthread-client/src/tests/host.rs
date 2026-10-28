@@ -2271,6 +2271,23 @@ async fn parent_creation_failures_never_send_write_and_keep_real_directory_effec
                 "failed"
             }
         );
+        if scenario != "ok" {
+            assert!(matches!(
+                &result,
+                Err(SessionDomainError::Unavailable { .. })
+            ));
+        }
+        if scenario == "mkdir-failed" {
+            assert_eq!(h.cleanup_state, "pending");
+            assert!(f.repo.finish_host_cleanup(a.access.clone()).await.is_err());
+            let error = result.as_ref().unwrap_err().to_string();
+            let recovered = f
+                .owner()
+                .recover_host("parent".into(), f.repo.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(recovered.to_string(), error);
+        }
         assert_eq!(h.observations[1].is_some(), reached_write);
         let trace: Vec<_> = f
             .trace()
