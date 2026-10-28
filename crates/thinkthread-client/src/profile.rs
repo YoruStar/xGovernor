@@ -1023,12 +1023,11 @@ impl ProfileRouter {
             }
             return Ok(saved);
         }
-        if let Some(pending) = repository
-            .pending_joint_operations()
+        if let Some(existing) = repository
+            .find_joint_operation(context.intent_id.clone())
             .await?
-            .into_iter()
-            .find(|p| p.admission.intent_id == context.intent_id)
         {
+            let pending = existing.operation;
             if serde_json::to_value(&pending.request.context).map_err(|_| denied())?
                 != serde_json::to_value(&context).map_err(|_| denied())?
                 || pending

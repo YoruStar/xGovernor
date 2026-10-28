@@ -957,4 +957,29 @@ impl SqliteSessionRepository {
             Ok(JointOperationRecordV1 {operation:JointPendingOperation{request,admission,stage,native},publication:publication.as_deref().map(decode).transpose()?})
         }).await
     }
+    pub async fn find_joint_operation(
+        &self,
+        intent_id: String,
+    ) -> std::result::Result<Option<JointOperationRecordV1>, SessionDomainError> {
+        self.joint_transaction(move |tx| {
+            let admission: Option<String> = tx
+                .query_row(
+                    "SELECT admission_json FROM joint_operations WHERE id=?1",
+                    [intent_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(admission) = admission else { return Ok(None) };
+            let admission: JointAdmission = decode(&admission)?;
+            let (request, stage, publication) = operation(tx, &admission)?;
+            let rows = tx.prepare("SELECT intent_json,outcome_json FROM joint_native_steps WHERE intent_id=?1 ORDER BY step")?
+                .query_map([&admission.intent_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let native = rows.into_iter().map(|(n, o)| Ok((decode(&n)?, o.as_deref().map(decode).transpose()?))).collect::<Result<_>>()?;
+            Ok(Some(JointOperationRecordV1 {
+                operation: JointPendingOperation { request, admission, stage, native },
+                publication: publication.as_deref().map(decode).transpose()?,
+            }))
+        }).await
+    }
 }

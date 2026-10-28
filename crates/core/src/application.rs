@@ -4329,6 +4329,12 @@ pub trait SessionRepository: Send + Sync {
     ) -> Result<crate::JointOperationRecordV1, SessionDomainError> {
         Err(crate::unsupported_joint("operation_lookup"))
     }
+    async fn find_joint_operation(
+        &self,
+        _intent_id: String,
+    ) -> Result<Option<crate::JointOperationRecordV1>, SessionDomainError> {
+        Err(crate::unsupported_joint("operation_lookup"))
+    }
     fn supports_joint_transactions(&self) -> bool {
         false
     }

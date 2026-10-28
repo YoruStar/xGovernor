@@ -389,6 +389,12 @@ impl SessionRepository for SqliteSessionRepository {
     ) -> Result<crate::JointOperationRecordV1, SessionDomainError> {
         SqliteSessionRepository::get_joint_operation(self, admission).await
     }
+    async fn find_joint_operation(
+        &self,
+        intent_id: String,
+    ) -> Result<Option<crate::JointOperationRecordV1>, SessionDomainError> {
+        SqliteSessionRepository::find_joint_operation(self, intent_id).await
+    }
     fn supports_joint_transactions(&self) -> bool {
         self.joint_transactions
     }

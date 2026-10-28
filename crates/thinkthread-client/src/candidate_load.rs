@@ -59,12 +59,8 @@ pub(crate) async fn load(
             .await?;
         return Ok(old);
     }
-    if let Some(pending) = repo
-        .pending_joint_operations()
-        .await?
-        .into_iter()
-        .find(|p| p.admission.intent_id == context.intent_id)
-    {
+    if let Some(existing) = repo.find_joint_operation(context.intent_id.clone()).await? {
+        let pending = existing.operation;
         let original = pending
             .request
             .publication_input
@@ -72,13 +68,20 @@ pub(crate) async fn load(
             .ok_or_else(failure)?;
         record.created_at_ms = original.created_at_ms;
         record.updated_at_ms = original.updated_at_ms;
-        if original != &record
+        if value(&pending.request.context)? != value(&context)?
+            || original != &record
             || pending
                 .request
                 .candidate_load
                 .as_ref()
                 .is_none_or(|f| f.binding != k.binding)
         {
+            return Err(failure());
+        }
+        if matches!(
+            pending.stage.as_str(),
+            "published" | "released" | "compensated" | "settled"
+        ) {
             return Err(failure());
         }
         return Box::pin(run(

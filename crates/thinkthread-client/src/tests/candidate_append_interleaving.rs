@@ -465,3 +465,235 @@ async fn http_waiter_timeout_leaves_the_admitted_candidate_driver_running() {
         before.native.operation_id
     );
 }
+
+async fn recovery_compensation_precedes_waiting_request(loading: bool) {
+    let mut f = fixture();
+    f.owner_timeout_ms = 30_000;
+    let mut p = load_profile(&f);
+    p.research_limits.wall_timeout_ms = 30_000;
+    let router = f.router(p.clone(), true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let application = Arc::new(app(&f, &router, true));
+    let saved = if loading {
+        let saved = application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .unwrap();
+        router
+            .repository()
+            .get_joint_checkpoint(&saved.checkpoint_id)
+            .await
+            .unwrap()
+    } else {
+        None
+    };
+    control(
+        &f,
+        if loading {
+            json!({"fail_method":"thinkthread.fork","fail_action":"live_fork","failure_code":"ChildDerivationFailed","drop_method":"thinkthread.fork"})
+        } else {
+            json!({"drop_method":"checkpoint.create"})
+        },
+    );
+    let initial = if let Some(k) = &saved {
+        application
+            .load_checkpoint(
+                &SecurityContext::admin("operator"),
+                load_request(&k.checkpoint_id, "loaded"),
+            )
+            .await
+            .map(|_| ())
+    } else {
+        application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+            .map(|_| ())
+    };
+    assert!(matches!(
+        initial,
+        Err(SessionDomainError::Unavailable { .. })
+    ));
+    let repo = router.repository();
+    let pending = repo
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| {
+            if loading {
+                p.request.candidate_load.is_some()
+            } else {
+                p.request.candidate.is_some()
+            }
+        })
+        .unwrap();
+    let gate = f.root.path().join("A/state.json.gate");
+    std::fs::write(&gate, b"").unwrap();
+    control(
+        &f,
+        if loading {
+            json!({"gate_method":"thinkthread.stop","gate_target":"child","release_gate_lock":true})
+        } else {
+            json!({"capture_field":"sessionFormat","capture_value":{"id":"different","version":1},"backing_only":true,"gate_method":"checkpoint.remove","gate_checkpoint_role":"proof","release_gate_lock":true})
+        },
+    );
+    let other = f.router(p, true).unwrap();
+    let recovery_app = app(&f, &other, true);
+    let recovery = tokio::spawn(async move { recovery_app.reconcile_snapshot_intents().await });
+    let marker = gate.with_extension("gate.reached");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.get_joint_operation(pending.admission.clone())
+            .await
+            .unwrap()
+            .operation
+            .stage,
+        "compensating"
+    );
+    let replay = || {
+        let context = pending.request.context.clone();
+        let repo = repo.clone();
+        let router = router.clone();
+        let saved = saved.clone();
+        let source = pending
+            .request
+            .candidate
+            .as_ref()
+            .map(|c| c.source_snapshot.clone());
+        async move {
+            if let Some(k) = saved {
+                router
+                    .load(
+                        context,
+                        k.clone(),
+                        load_request(&k.checkpoint_id, "loaded"),
+                        repo,
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                router
+                    .checkpoint(context, source.unwrap(), repo)
+                    .await
+                    .map(|_| ())
+            }
+        }
+    };
+    let mut waiting = Box::pin(replay());
+    tokio::select! {biased; r=&mut waiting=>panic!("recovery must own the driver: {r:?}"), _=tokio::time::sleep(Duration::from_millis(50))=>{}}
+    std::fs::remove_file(gate).unwrap();
+    assert!(matches!(
+        waiting.await,
+        Err(SessionDomainError::Unavailable { .. })
+    ));
+    recovery.await.unwrap().unwrap();
+    let done = repo
+        .get_joint_operation(pending.admission.clone())
+        .await
+        .unwrap();
+    assert_eq!(done.operation.stage, "compensated");
+    assert!(done.publication.is_none());
+    assert!(!repo
+        .pending_joint_operations()
+        .await
+        .unwrap()
+        .iter()
+        .any(|p| p.admission.intent_id == pending.admission.intent_id));
+    let found = repo
+        .find_joint_operation(pending.admission.intent_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&found).unwrap(),
+        serde_json::to_value(&done).unwrap()
+    );
+    assert!(repo
+        .find_joint_operation("missing-intent".into())
+        .await
+        .unwrap()
+        .is_none());
+    let state = owned_snapshot::database(&f.root.path().join("db"));
+    let calls = mutations(&f);
+    for _ in 0..2 {
+        assert!(matches!(
+            replay().await,
+            Err(SessionDomainError::Unavailable { .. })
+        ));
+        if let Some(k) = &saved {
+            assert!(matches!(
+                application
+                    .load_checkpoint(
+                        &SecurityContext::admin("operator"),
+                        load_request(&k.checkpoint_id, "loaded")
+                    )
+                    .await,
+                Err(SessionDomainError::Unavailable { .. })
+            ));
+        }
+        application.reconcile_snapshot_intents().await.unwrap();
+        assert_eq!(state, owned_snapshot::database(&f.root.path().join("db")));
+        assert_eq!(calls, mutations(&f));
+    }
+    // A different native identity remains a conflict even after compensation.
+    let mut changed = done.operation.request.clone();
+    changed.native[0].operation_id = uuid::Uuid::new_v4().to_string();
+    changed.native[0]
+        .journal
+        .as_mut()
+        .unwrap()
+        .domain_request_id = format!("req-{}", changed.native[0].operation_id);
+    changed.native[0].validate_candidate_identity().unwrap();
+    assert!(matches!(
+        repo.prepare_joint_operation(changed).await,
+        Err(SessionDomainError::Conflict { message }) if message == "joint operation identity conflict"
+    ));
+    assert_eq!(state, owned_snapshot::database(&f.root.path().join("db")));
+    assert_eq!(calls, mutations(&f));
+    // Synthetic terminal rows exercise the lookup independently of pending enumeration.
+    for stage in ["published", "released", "settled"] {
+        let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
+        db.execute(
+            "UPDATE joint_operations SET stage=?1 WHERE id=?2",
+            rusqlite::params![stage, pending.admission.intent_id],
+        )
+        .unwrap();
+        drop(db);
+        let terminal = owned_snapshot::database(&f.root.path().join("db"));
+        assert_eq!(
+            repo.find_joint_operation(pending.admission.intent_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .operation
+                .stage,
+            stage
+        );
+        assert!(matches!(
+            replay().await,
+            Err(SessionDomainError::Unavailable { .. })
+        ));
+        assert_eq!(
+            terminal,
+            owned_snapshot::database(&f.root.path().join("db"))
+        );
+        assert_eq!(calls, mutations(&f));
+    }
+    eprintln!("compensated replay loading={loading} waited=true public_same_runtime_retry={loading} new_mutations=0 durable_state=unchanged identity_conflict=retained all_terminal_stages=read");
+}
+
+#[tokio::test]
+async fn checkpoint_waiter_reads_compensated_recovery_without_new_steps() {
+    recovery_compensation_precedes_waiting_request(false).await;
+}
+
+#[tokio::test]
+async fn load_same_runtime_retry_reads_compensated_recovery_without_new_steps() {
+    recovery_compensation_precedes_waiting_request(true).await;
+}
