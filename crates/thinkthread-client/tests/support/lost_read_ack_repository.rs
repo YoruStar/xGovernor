@@ -58,6 +58,12 @@ impl HostRepository for LostReadAckRepository {
     ) -> Result<(), SessionDomainError> {
         self.0.record_host_step(access, step, observation).await
     }
+    async fn finish_host_cleanup(
+        &self,
+        access: HostAccessTokenV1,
+    ) -> Result<(), SessionDomainError> {
+        self.0.finish_host_cleanup(access).await
+    }
     async fn finish_host(
         &self,
         access: HostAccessTokenV1,

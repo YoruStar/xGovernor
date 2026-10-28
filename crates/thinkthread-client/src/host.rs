@@ -88,6 +88,7 @@ impl CandidateHostOwner {
             return Err(host_unavailable("persisted Host owner changed"));
         }
         if let Some(result) = h.result {
+            store(&repository)?.finish_host_cleanup(h.access).await?;
             return result_value(result);
         }
         CandidateHostBackend::new(
@@ -328,6 +329,7 @@ impl CandidateHostBackend {
             return Err(host_unavailable("Host access epoch changed"));
         }
         if let Some(result) = h.result {
+            repository.finish_host_cleanup(h.access).await?;
             return result_value(result);
         }
         if content.is_none()
@@ -345,6 +347,14 @@ impl CandidateHostBackend {
         let result =
             tokio::time::timeout(self.observation_timeout, self.observe(&client, content)).await;
         let _ = client.close().await;
+        if repository
+            .host_intent(self.access.admission.intent_id.clone())
+            .await?
+            .result
+            .is_some()
+        {
+            repository.finish_host_cleanup(self.access.clone()).await?;
+        }
         match result {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {

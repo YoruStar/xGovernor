@@ -960,21 +960,68 @@ impl HostRepository for SqliteSessionRepository {
         &self,
         access: HostAccessTokenV1,
     ) -> std::result::Result<(), SessionDomainError> {
-        self.joint_transaction(move|tx|{
-            let mut h=check(tx,&access,false)?;
-            if h.cleanup_state=="done" {return Ok(());}
-            if h.result.is_none() {check(tx,&access,true)?;if !all_settled(&h) || h.cleanup_state!="delegated" {return Err(conflict("cleanup cannot release unknown execution or an absent delegation"));}
-                let delegated:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_host_cleanup WHERE parent_id=?1 AND state='prepared' AND delegated=1)",[&access.admission.intent_id],|r|r.get(0))?;
-                if !delegated {return Err(conflict("cleanup delegation is not active"));}
-let waiting:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM joint_host_dependencies WHERE parent_id=?1 AND released=0)",[&access.admission.intent_id],|r|r.get(0))?;if waiting {return Err(conflict("cleanup has surviving dependencies"));}
-                tx.execute("UPDATE joint_operations SET stage='settled' WHERE id=(SELECT child_id FROM joint_host_cleanup WHERE parent_id=?1)",[&access.admission.intent_id])?;
-                tx.execute("UPDATE joint_host_cleanup SET state='done',delegated=0 WHERE parent_id=?1",[&access.admission.intent_id])?;
-                h.cleanup_state="none".into();
-            } else {
-                tx.execute("UPDATE joint_host_allocations SET state='released' WHERE intent_id=?1 AND state!='released'",[&access.admission.intent_id])?;
-                tx.execute("DELETE FROM joint_refs WHERE kind='host_hold' AND public_id=?1",[&access.admission.intent_id])?;h.cleanup_state="done".into();
+        self.joint_transaction(move |tx| {
+            let mut h = check(tx, &access, false)?;
+            if h.cleanup_state == "done" {
+                return Ok(());
             }
-            save(tx,&h)
+            if !all_settled(&h)
+                && !(h.result.as_ref().is_some_and(|r| r.get("error").is_some())
+                    && h.observations.iter().all(Option::is_none))
+            {
+                return Err(conflict("cleanup cannot release unsettled execution"));
+            }
+            let waiting: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM joint_host_dependencies WHERE parent_id=?1 AND released=0)",
+                [&access.admission.intent_id], |r| r.get(0),
+            )?;
+            if waiting {
+                return Err(conflict("cleanup has surviving dependencies"));
+            }
+            if h.result.is_none() {
+                check(tx, &access, true)?;
+                if h.cleanup_state != "delegated" {
+                    return Err(conflict("cleanup delegation is absent"));
+                }
+                let delegated: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM joint_host_cleanup WHERE parent_id=?1 AND state='prepared' AND delegated=1)",
+                    [&access.admission.intent_id], |r| r.get(0),
+                )?;
+                if !delegated {
+                    return Err(conflict("cleanup delegation is not active"));
+                }
+                tx.execute("UPDATE joint_operations SET stage='settled' WHERE id=(SELECT child_id FROM joint_host_cleanup WHERE parent_id=?1)", [&access.admission.intent_id])?;
+                tx.execute("UPDATE joint_host_cleanup SET state='done',delegated=0 WHERE parent_id=?1", [&access.admission.intent_id])?;
+                h.cleanup_state = "none".into();
+            } else {
+                if matches!(h.prepared.request, HostCanonicalRequestV1::Write { .. })
+                    && h.result.as_ref().is_some_and(|r| r.get("error").is_some())
+                    && h.observations.iter().flatten().any(|o| {
+                        o.state != NativeOperationState::NotSent
+                            && !o.native_outcome.as_ref().and_then(|v| v.get("error")).is_some_and(|e| {
+                                e["delivery"] == "not_sent"
+                                    && e["code"] != "NeedsRecovery"
+                                    && e["code"] != "OperationInProgress"
+                            })
+                    })
+                {
+                    return Err(conflict("failed write cleanup has no proven postcondition"));
+                }
+                let (_, stage, _) = operation(tx, &access.admission)?;
+                let delegated: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM joint_host_cleanup WHERE parent_id=?1 AND state!='done')",
+                    [&access.admission.intent_id], |r| r.get(0),
+                )?;
+                if stage != "settled" || h.cleanup_state != "pending" || delegated
+                    || h.blocker_id.is_some() || h.suspended_cleanup_plan_id.is_some()
+                {
+                    return Err(conflict("committed Host cleanup is not settled"));
+                }
+                tx.execute("UPDATE joint_host_allocations SET state='released' WHERE intent_id=?1 AND state!='released'", [&access.admission.intent_id])?;
+                tx.execute("DELETE FROM joint_refs WHERE kind='host_hold' AND public_id=?1", [&access.admission.intent_id])?;
+                h.cleanup_state = "done".into();
+            }
+            save(tx, &h)
         }).await
     }
 }

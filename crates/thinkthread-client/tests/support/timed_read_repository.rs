@@ -87,6 +87,12 @@ impl HostRepository for TimedReadRepository {
         )
         .await
     }
+    async fn finish_host_cleanup(
+        &self,
+        access: HostAccessTokenV1,
+    ) -> Result<(), SessionDomainError> {
+        timed("finish_host_cleanup", self.0.finish_host_cleanup(access)).await
+    }
     async fn finish_host(
         &self,
         access: HostAccessTokenV1,

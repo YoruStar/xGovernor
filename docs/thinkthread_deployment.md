@@ -56,6 +56,11 @@ its Host wait from the Session's original revision,
 including bounded attachment/preparation, connection and settlement overhead;
 the execution timeout does not change. Observation expiry retains unknown
 operations, ownership and fences until their original operations are reconciled.
+Completed Host requests release their in-flight allocation and Root hold after
+execution and local cleanup settle. Restart reconciliation also retires committed
+cleanup without repeating native operations. Results and read evidence remain
+persisted under the separate record budget. Unknown effects or live cleanup
+dependencies retain their allocation and hold.
 
 Omit `host_observation_timeout_ms` only when reconstituting a legacy Root revision
 with its original behavior, digest and parameters. Do not add defaults to existing

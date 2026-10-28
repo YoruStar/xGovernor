@@ -894,12 +894,13 @@ async fn unknown_mutations_query_only_original_uuid_and_retain_fences_until_evid
         .iter()
         .filter(|v| v["method"] == "operation.get")
         .all(|v| v["params"]["operationId"] == original));
-    assert!(reopened
+    assert!(!reopened
         .pending_hosts()
         .await
         .unwrap()
         .iter()
-        .any(|h| h.result.is_some() && h.cleanup_state == "pending"));
+        .any(|h| h.access == token));
+    assert_eq!(f.intent("lost").await.cleanup_state, "done");
     reopened.finish_host_cleanup(token.clone()).await.unwrap();
     let after = f.snapshot();
     reopened.finish_host_cleanup(token).await.unwrap();
@@ -1881,7 +1882,22 @@ async fn committed_result_and_cleanup_survive_exit_before_acknowledgement() {
         .unwrap()
         .iter()
         .any(|h| h.access == token));
-    repo.finish_host_cleanup(token.clone()).await.unwrap();
+    let calls = f.trace();
+    assert_eq!(
+        f.owner()
+            .recover_host("commit".into(), repo.clone())
+            .await
+            .unwrap(),
+        result
+    );
+    assert_eq!(calls, f.trace());
+    assert_eq!(
+        repo.host_intent("commit".into())
+            .await
+            .unwrap()
+            .cleanup_state,
+        "done"
+    );
     let released = f.snapshot();
     repo.finish_host_cleanup(token).await.unwrap();
     assert_eq!(released, f.snapshot());
@@ -3026,12 +3042,16 @@ mod execution_profiles {
         let f = Fixture::new().await;
         let p = profile(&f, 8);
         let a = access(&f, &p, "retained-read", read()).await.unwrap();
+        f.conn().execute_batch("CREATE TRIGGER fail_host_release BEFORE UPDATE ON joint_host_allocations WHEN NEW.state='released' BEGIN SELECT RAISE(ABORT,'cleanup failpoint'); END").unwrap();
         a.backend
             .files()
             .read_bytes(ReadBytesRequest {
                 path: BackendPath("artifact".into()),
             })
             .await
+            .unwrap_err();
+        f.conn()
+            .execute_batch("DROP TRIGGER fail_host_release")
             .unwrap();
         drop(a);
         let repository = p.repository();
@@ -3812,4 +3832,210 @@ async fn read_replay_after_lost_commit_ack_preserves_bytes_and_evidence() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn completed_cleanup_keeps_unproven_write_effects_and_live_dependencies() {
+    for dependency in [false, true] {
+        let f = Fixture::new().await;
+        let request = if dependency {
+            write(vec![1])
+        } else {
+            JointHostRequest::Write {
+                path: "dir/file".into(),
+                content: vec![1],
+                mode: WriteMode::Overwrite,
+                create_parents: true,
+            }
+        };
+        let a = f.access("retained", request).await.unwrap();
+        let steps = f.intent("retained").await.prepared.native.len();
+        for step in 0..steps {
+            f.repo
+                .claim_host_step(a.access.clone(), step)
+                .await
+                .unwrap();
+            let mut observation = settled_write();
+            if !dependency && step == 1 {
+                observation.state = NativeOperationState::Failed;
+                observation.error = Some("write failed without postcondition evidence".into());
+                observation.result = Value::Null;
+            }
+            f.repo
+                .record_host_step(a.access.clone(), step, observation)
+                .await
+                .unwrap();
+        }
+        f.repo
+            .finish_host(
+                a.access.clone(),
+                if dependency {
+                    json!({"bytes_written":1})
+                } else {
+                    json!({"error":"write failed"})
+                },
+            )
+            .await
+            .unwrap();
+        if dependency {
+            f.conn()
+                .execute(
+                    "INSERT INTO joint_host_dependencies VALUES('retained','live-bytes',0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let calls = f.trace();
+        let before = f.snapshot();
+        for _ in 0..2 {
+            assert!(f.repo.finish_host_cleanup(a.access.clone()).await.is_err());
+            assert!(f
+                .owner()
+                .recover_host("retained".into(), f.repo.clone())
+                .await
+                .is_err());
+            assert_eq!(before, f.snapshot());
+        }
+        assert_eq!(
+            f.conn()
+                .query_row(
+                    "SELECT count(*) FROM joint_host_allocations WHERE state='reserved'",
+                    [],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.conn()
+                .query_row(
+                    "SELECT count(*) FROM joint_refs WHERE kind='host_hold'",
+                    [],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        if dependency {
+            f.repo
+                .release_host_dependency(a.access.clone(), "live-bytes".into())
+                .await
+                .unwrap();
+            f.owner()
+                .recover_host("retained".into(), f.repo.clone())
+                .await
+                .unwrap();
+            assert_eq!(f.intent("retained").await.cleanup_state, "done");
+        }
+        assert_eq!(calls, f.trace());
+    }
+}
+
+#[tokio::test]
+async fn mixed_committed_cleanup_rolls_back_atomically_and_recovers_each_original() {
+    let f = Fixture::new().await;
+    f.conn().execute_batch("CREATE TRIGGER fail_host_release BEFORE DELETE ON joint_refs WHEN OLD.kind='host_hold' BEGIN SELECT RAISE(ABORT,'cleanup failpoint'); END").unwrap();
+    for (id, request) in [
+        ("write", write(vec![1])),
+        ("read", read()),
+        ("exec", execute(exec())),
+    ] {
+        let a = f.access(id, request.clone()).await.unwrap();
+        match request {
+            JointHostRequest::Write { .. } => {
+                assert!(a.backend.write_host(request).await.is_err());
+            }
+            JointHostRequest::Read { .. } => {
+                assert!(a
+                    .backend
+                    .files()
+                    .read_bytes(ReadBytesRequest {
+                        path: BackendPath("artifact".into())
+                    })
+                    .await
+                    .is_err());
+            }
+            _ => {
+                assert!(a.backend.exec().exec(exec()).await.is_err());
+            }
+        }
+        assert!(f.intent(id).await.result.is_some());
+    }
+    assert_eq!(
+        f.conn()
+            .query_row(
+                "SELECT count(*) FROM joint_host_allocations WHERE state='reserved'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        f.conn()
+            .query_row(
+                "SELECT count(*) FROM joint_refs WHERE kind='host_hold'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+        3
+    );
+    f.conn()
+        .execute_batch("DROP TRIGGER fail_host_release")
+        .unwrap();
+    let calls = f.trace();
+    let reopened = repository(&f.root.path().join("db"));
+    for id in ["read", "exec", "write"] {
+        let original = f.intent(id).await;
+        let result = f
+            .owner()
+            .recover_host(id.into(), reopened.clone())
+            .await
+            .unwrap();
+        assert_eq!(Some(result), original.result);
+        let current = f.intent(id).await;
+        assert_eq!(current.cleanup_state, "done");
+        assert_eq!(current.artifact_evidence, original.artifact_evidence);
+        assert_eq!(current.prepared.native, original.prepared.native);
+    }
+    assert_eq!(calls, f.trace());
+    assert_eq!(
+        f.conn()
+            .query_row(
+                "SELECT count(*) FROM joint_host_allocations WHERE state!='released'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    let done = f.snapshot();
+    for id in ["write", "read", "exec"] {
+        f.owner()
+            .recover_host(id.into(), reopened.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(done, f.snapshot());
+}
+
+#[tokio::test]
+async fn sequential_maximum_writes_reuse_reserved_byte_budget() {
+    let f = Fixture::new().await;
+    let size = f.policy.max_file_bytes as usize;
+    assert_eq!(size, 1_048_576);
+    assert_eq!(f.policy.max_reserved_bytes, 16_777_216);
+    for i in 0..20 {
+        let request = write(vec![(i % 256) as u8; size]);
+        let a = f
+            .access(&format!("maximum-write-{i}"), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(a.backend.write_host(request).await.unwrap(), size as u64);
+        let reserved: (u64,u64) = f.conn().query_row("SELECT count(*),coalesce(sum(bytes),0) FROM joint_host_allocations WHERE state!='released'", [], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(reserved, (0, 0));
+    }
+    assert!(20 * size as u64 > f.policy.max_reserved_bytes);
+    assert_eq!(f.count("thinkthread.write"), 20);
 }

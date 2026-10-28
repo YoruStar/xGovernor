@@ -4043,3 +4043,6 @@ async fn loaded_host_uses_the_original_independent_observation_budget() {
         .iter()
         .any(|p| p.admission.intent_id == pending[0].admission.intent_id && p.stage == "unknown"));
 }
+
+#[path = "host_cleanup.rs"]
+mod host_cleanup_tests;
