@@ -111,6 +111,7 @@ impl LockedObject {
 /// Held by assembly until the daemon exits, independently of repository connections.
 /// Resource directories must already exist and must never be replaced while serving.
 pub struct DeploymentGuard {
+    pub(crate) drivers: crate::joint_driver::Drivers,
     valid: AtomicBool,
     objects: Vec<LockedObject>,
     database_path: PathBuf,
@@ -237,6 +238,7 @@ impl DeploymentGuard {
             .map_err(|_| unavailable())?;
         tx.commit().map_err(|_| unavailable())?;
         let result = Arc::new(Self {
+            drivers: Default::default(),
             valid: AtomicBool::new(true),
             objects,
             database_path,

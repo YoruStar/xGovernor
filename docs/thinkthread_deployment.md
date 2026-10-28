@@ -107,3 +107,5 @@ Keep `deployment`, `ext`, `llm` and requested capabilities absent or empty, as
 required by research admission. Host capabilities are projected from the trusted
 profile declaration and its matching, unexpired research permit. Public file
 reads retain their committed bytes and evidence; backend identity stays private.
+
+Candidate save/load requests and recovery share an intent driver owned by the deployment guard, including across routers and repository connections. Requests wait at most one second for a busy driver and return the existing unavailable error if it stays busy; recovery skips busy intents until its next sweep. Cancelling the HTTP waiter does not cancel admitted work. The driver remains bounded by the frozen lifecycle budget and connection/preflight allowance, and any already submitted SQL transaction retains its driver credential until commit or rollback. Restart recovery reads the original revision, publication and step identities; a claimed step with an unknown outcome is queried using its original UUID.

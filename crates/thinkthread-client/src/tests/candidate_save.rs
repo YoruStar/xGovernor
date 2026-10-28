@@ -4049,3 +4049,92 @@ mod host_cleanup_tests;
 
 #[path = "candidate_append_interleaving.rs"]
 pub(crate) mod append_interleaving;
+
+#[test]
+fn candidate_claim_crashes_keep_original_requests_unknown_without_resending() {
+    for action in ["source_capture", "fork", "start", "backing_capture", "stop"] {
+        let root = tempfile::tempdir().unwrap();
+        process_input(root.path());
+        std::fs::write(
+            root.path().join("crash.json"),
+            serde_json::to_vec(&json!({"phase":"claimed","action":action})).unwrap(),
+        )
+        .unwrap();
+        let mut child = start_process(root.path(), "open-save", true);
+        let marker = root.path().join("crash.json.reached");
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "{action}");
+        let reached: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+        assert!(std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status()
+            .unwrap()
+            .success());
+        child.wait().unwrap();
+        std::fs::remove_file(root.path().join("crash.json")).unwrap();
+        let identity = reached["operation_id"].as_str().unwrap();
+        let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        let identities: Vec<(String, String, String)> = db
+            .prepare(
+                "SELECT intent_id,step,intent_json FROM joint_native_steps ORDER BY intent_id,step",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            wait_process(
+                root.path(),
+                start_process(root.path(), "candidate-resume-blocked", false),
+                "candidate-resume-blocked",
+            );
+        }
+        let db = rusqlite::Connection::open(root.path().join("db")).unwrap();
+        let (n, o): (String, String) = db
+            .query_row(
+                "SELECT intent_json,outcome_json FROM joint_native_steps WHERE operation_id=?1",
+                [identity],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let native: JointNativeIntent = serde_json::from_str(&n).unwrap();
+        let outcome: JointNativeOutcome = serde_json::from_str(&o).unwrap();
+        assert_eq!(native.operation_id, identity);
+        assert!(matches!(
+            outcome.state,
+            NativeOperationState::Unknown | NativeOperationState::NeedsRecovery
+        ));
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder IS NOT NULL",[],|r|r.get::<_,u64>(0)).unwrap(),2);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM joint_checkpoints", [], |r| r
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        let calls = std::fs::read_to_string(root.path().join("A/trace")).unwrap();
+        let mutation_count = calls
+            .lines()
+            .map(|v| serde_json::from_str::<Value>(v).unwrap())
+            .filter(|v| v["method"] != "operation.get" && v["params"]["operationId"] == identity)
+            .count();
+        assert_eq!(mutation_count, 0, "{action}");
+        let after: Vec<(String, String, String)> = db
+            .prepare(
+                "SELECT intent_id,step,intent_json FROM joint_native_steps ORDER BY intent_id,step",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(identities, after);
+        assert_eq!(db.query_row("SELECT count(*) FROM joint_reservations WHERE kind='checkpoint' AND state='reserved'",[],|r|r.get::<_,u64>(0)).unwrap(),1);
+        eprintln!("claimed crash action={action} original_uuid={identity} fresh_process_recovery=unknown held_fences=2 resends=0");
+    }
+}

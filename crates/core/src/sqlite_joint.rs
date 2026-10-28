@@ -398,7 +398,11 @@ impl SqliteSessionRepository {
         let deployment = self.deployment.clone();
         #[cfg(unix)]
         let budget = self.joint_budget_policy.clone();
+        #[cfg(unix)]
+        let driver = crate::joint_driver::transaction_lifetime();
         tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            let _driver = driver;
             let mut connection = connection
                 .lock()
                 .map_err(|_| conflict("joint database mutex poisoned"))?;

@@ -2,12 +2,7 @@ use super::*;
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::{mpsc, Semaphore};
 
-tokio::task_local! {
-    static DRIVER: usize;
-}
-
 struct Event {
-    driver: usize,
     phase: &'static str,
     admission: JointAdmission,
     native: JointNativeIntent,
@@ -16,8 +11,8 @@ struct Event {
 struct Schedule {
     seq: u32,
     events: mpsc::UnboundedSender<Event>,
-    before: [Semaphore; 2],
-    after: [Semaphore; 2],
+    before: Semaphore,
+    after: Semaphore,
 }
 fn schedules() -> &'static Mutex<BTreeMap<PathBuf, Arc<Schedule>>> {
     static SCHEDULES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Schedule>>>> = OnceLock::new();
@@ -29,7 +24,6 @@ impl Drop for Registration {
         schedules().lock().unwrap().remove(&self.0);
     }
 }
-
 pub(crate) async fn boundary(
     config: &ManagementConfig,
     admission: &JointAdmission,
@@ -46,11 +40,9 @@ pub(crate) async fn boundary(
     if native.journal.as_ref().unwrap().seq != schedule.seq {
         return;
     }
-    let driver = DRIVER.with(|driver| *driver);
     schedule
         .events
         .send(Event {
-            driver,
             phase,
             admission: admission.clone(),
             native: native.clone(),
@@ -62,20 +54,305 @@ pub(crate) async fn boundary(
     } else {
         &schedule.after
     };
-    gate[driver].acquire().await.unwrap().forget();
+    gate.acquire().await.unwrap().forget();
 }
-
-async fn event(events: &mut mpsc::UnboundedReceiver<Event>, driver: usize, phase: &str) -> Event {
+async fn event(events: &mut mpsc::UnboundedReceiver<Event>, phase: &str) -> Event {
     let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(event.driver, driver);
     assert_eq!(event.phase, phase);
     event
 }
+fn schedule(
+    f: &Fixture,
+    seq: u32,
+) -> (Registration, Arc<Schedule>, mpsc::UnboundedReceiver<Event>) {
+    let (events, receiver) = mpsc::unbounded_channel();
+    let s = Arc::new(Schedule {
+        seq,
+        events,
+        before: Semaphore::new(0),
+        after: Semaphore::new(0),
+    });
+    let key = f.configurations["A"].runtime_root.clone();
+    assert!(schedules()
+        .lock()
+        .unwrap()
+        .insert(key.clone(), s.clone())
+        .is_none());
+    (Registration(key), s, receiver)
+}
+async fn published(
+    repo: &Arc<dyn SessionRepository>,
+    a: &JointAdmission,
+) -> JointOperationRecordV1 {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let s = repo.get_joint_operation(a.clone()).await.unwrap();
+            if s.publication.is_some() {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn request_recovery_and_other_routers_share_one_candidate_driver() {
+    for seq in [1, 3] {
+        for cancel in [false, true] {
+            let mut f = fixture();
+            f.owner_timeout_ms = 30_000;
+            let mut p = profile(&f);
+            p.research_limits.wall_timeout_ms = 30_000;
+            let router = f.router(p.clone(), true).unwrap();
+            f.open(&router, "A", "source").await.unwrap();
+            let application = Arc::new(app(&f, &router, true));
+            let (_registration, schedule, mut receiver) = schedule(&f, seq);
+            let request_app = application.clone();
+            let request = tokio::spawn(async move {
+                request_app
+                    .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                    .await
+            });
+            let before = event(&mut receiver, "before_append").await;
+            let repo = router.repository();
+            let pending = repo
+                .get_joint_operation(before.admission.clone())
+                .await
+                .unwrap()
+                .operation;
+            let other = f.router(p, true).unwrap();
+            let recovery = app(&f, &other, true);
+            for phase in ["before_append", "after_append"] {
+                let (x, y) = tokio::join!(
+                    application.reconcile_snapshot_intents(),
+                    recovery.reconcile_snapshot_intents()
+                );
+                x.unwrap();
+                y.unwrap();
+                assert!(receiver.try_recv().is_err());
+                assert_eq!(
+                    mutations(&f)
+                        .iter()
+                        .filter(|v| v["params"]["operationId"] == before.native.operation_id)
+                        .count(),
+                    0
+                );
+                if phase == "before_append" {
+                    schedule.before.add_permits(1);
+                    let appended = event(&mut receiver, "after_append").await;
+                    assert!(appended.error.is_none());
+                    assert_eq!(appended.native, before.native);
+                }
+            }
+            let source = pending
+                .request
+                .candidate
+                .as_ref()
+                .unwrap()
+                .source_snapshot
+                .clone();
+            let busy = other
+                .checkpoint(
+                    pending.request.context.clone(),
+                    source.clone(),
+                    other.repository(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(busy, SessionDomainError::Unavailable { .. }));
+            if cancel {
+                request.abort();
+            }
+            schedule.after.add_permits(1);
+            let done = published(&repo, &before.admission).await;
+            if cancel {
+                assert!(request.await.unwrap_err().is_cancelled());
+            } else {
+                request.await.unwrap().unwrap();
+            }
+            let count = mutations(&f).len();
+            other
+                .reconcile(pending.clone(), other.repository())
+                .await
+                .unwrap();
+            let saved = other
+                .checkpoint(pending.request.context, source, other.repository())
+                .await
+                .unwrap();
+            assert!(
+                matches!(done.publication,Some(JointPublication::Checkpoint{record}) if record==saved)
+            );
+            assert_eq!(count, mutations(&f).len());
+            let sends = mutations(&f);
+            let mut ids = BTreeSet::new();
+            for call in &sends {
+                assert!(ids.insert(call["params"]["operationId"].as_str().unwrap()));
+            }
+            assert_eq!(
+                sends
+                    .iter()
+                    .filter(|v| v["params"]["operationId"] == before.native.operation_id)
+                    .count(),
+                1
+            );
+            eprintln!("single driver seq={seq} cancelled_waiter={cancel} recovery_busy=skipped sends=1 replay=original");
+        }
+    }
+}
 
-async fn overlap(seq: u32, winner: usize) {
+#[tokio::test]
+async fn load_and_compensation_are_exclusive_during_native_waits() {
+    for loading in [false, true] {
+        let mut f = fixture();
+        f.owner_timeout_ms = 30_000;
+        let mut p = load_profile(&f);
+        p.research_limits.wall_timeout_ms = 30_000;
+        let router = f.router(p.clone(), true).unwrap();
+        f.open(&router, "A", "source").await.unwrap();
+        let application = Arc::new(app(&f, &router, true));
+        let mut checkpoint_id = String::new();
+        if loading {
+            checkpoint_id = application
+                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                .await
+                .unwrap()
+                .checkpoint_id;
+        }
+        let mut fault = if loading {
+            json!({"gate_method":"thinkthread.restore","gate_target":"child","release_gate_lock":true})
+        } else {
+            json!({"capture_field":"sessionFormat","capture_value":{"id":"different","version":1},"backing_only":true,"gate_method":"checkpoint.remove","gate_checkpoint_role":"proof","release_gate_lock":true})
+        };
+        // The fixture records the mutation before withholding its response.
+        fault["drop_method"] = Value::Null;
+        control(&f, fault);
+        let gate = f.root.path().join("A/state.json.gate");
+        std::fs::write(&gate, b"").unwrap();
+        let call = application.clone();
+        let request = tokio::spawn(async move {
+            if loading {
+                call.load_checkpoint(
+                    &SecurityContext::admin("operator"),
+                    load_request(&checkpoint_id, "loaded"),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                call.checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+                    .await
+                    .map(|_| ())
+            }
+        });
+        let marker = f.root.path().join("A/state.json.gate.reached");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let reached: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+        let original = reached["params"]["operationId"].as_str().unwrap();
+        let calls = mutations(&f).len();
+        let other = f.router(p, true).unwrap();
+        let recovery = app(&f, &other, true);
+        for _ in 0..2 {
+            let (a, b) = tokio::join!(
+                application.reconcile_snapshot_intents(),
+                recovery.reconcile_snapshot_intents()
+            );
+            a.unwrap();
+            b.unwrap();
+        }
+        assert_eq!(calls, mutations(&f).len());
+        let pending = router
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap();
+        assert!(pending
+            .iter()
+            .any(|p| p.native.iter().any(|(n, _)| n.operation_id == original)));
+        std::fs::remove_file(gate).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(15), request)
+            .await
+            .unwrap()
+            .unwrap();
+        if loading {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+        }
+        application.reconcile_snapshot_intents().await.unwrap();
+        let sends = mutations(&f);
+        assert_eq!(
+            sends
+                .iter()
+                .filter(|v| v["params"]["operationId"] == original)
+                .count(),
+            1
+        );
+        assert!(router
+            .repository()
+            .pending_joint_operations()
+            .await
+            .unwrap()
+            .is_empty());
+        eprintln!("candidate native wait loading={loading} recovery=skipped original_uuid={original} sends=1");
+    }
+}
+
+#[tokio::test]
+async fn permit_is_rechecked_after_waiting_for_the_original_driver() {
+    let mut f = fixture();
+    f.owner_timeout_ms = 30_000;
+    let mut p = profile(&f);
+    p.research_limits.wall_timeout_ms = 30_000;
+    let router = f.router(p, true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let app = Arc::new(app(&f, &router, true));
+    let (_registration, schedule, mut receiver) = schedule(&f, 3);
+    let application = app.clone();
+    let request = tokio::spawn(async move {
+        application
+            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+            .await
+    });
+    let before = event(&mut receiver, "before_append").await;
+    let pending = router
+        .repository()
+        .get_joint_operation(before.admission.clone())
+        .await
+        .unwrap()
+        .operation;
+    schedule.before.add_permits(1);
+    event(&mut receiver, "after_append").await;
+    let repo = router.repository();
+    let source = pending
+        .request
+        .candidate
+        .as_ref()
+        .unwrap()
+        .source_snapshot
+        .clone();
+    let mut replay = Box::pin(router.checkpoint(pending.request.context, source, repo));
+    tokio::select! {biased; result=&mut replay=>panic!("driver should be busy: {result:?}"), _=tokio::time::sleep(Duration::from_millis(50))=>{}}
+    f.clock.0.store(1001, Ordering::SeqCst);
+    schedule.after.add_permits(1);
+    request.await.unwrap().unwrap();
+    assert!(replay.await.is_err());
+    assert!(published(&router.repository(), &before.admission)
+        .await
+        .publication
+        .is_some());
+}
+
+#[tokio::test]
+async fn recovery_drives_first_and_waiting_request_reads_the_original_publication() {
     let mut f = fixture();
     f.owner_timeout_ms = 30_000;
     let mut p = profile(&f);
@@ -83,256 +360,108 @@ async fn overlap(seq: u32, winner: usize) {
     let router = f.router(p, true).unwrap();
     f.open(&router, "A", "source").await.unwrap();
     let application = Arc::new(app(&f, &router, true));
-    let (events, mut receiver) = mpsc::unbounded_channel();
-    let schedule = Arc::new(Schedule {
-        seq,
-        events,
-        before: std::array::from_fn(|_| Semaphore::new(0)),
-        after: std::array::from_fn(|_| Semaphore::new(0)),
-    });
-    let key = f.configurations["A"].runtime_root.clone();
-    assert!(schedules()
-        .lock()
+    control(&f, json!({"drop_method":"checkpoint.create"}));
+    assert!(application
+        .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
+        .await
+        .is_err());
+    control(&f, json!({}));
+    let pending = router
+        .repository()
+        .pending_joint_operations()
+        .await
         .unwrap()
-        .insert(key.clone(), schedule.clone())
-        .is_none());
-    let _registration = Registration(key);
-    let request_app = application.clone();
-    let request = tokio::spawn(DRIVER.scope(0, async move {
-        request_app
-            .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
-            .await
-            .map(|_| ())
-    }));
-    let first = event(&mut receiver, 0, "before_append").await;
-    let recovery_app = application.clone();
-    let recovery =
-        tokio::spawn(DRIVER.scope(
-            1,
-            async move { recovery_app.reconcile_snapshot_intents().await },
-        ));
-    let second = event(&mut receiver, 1, "before_append").await;
-    let identities = [first, second];
-    let a = &identities[0].admission;
-    let x = &identities[0].native;
-    let y = &identities[1].native;
-    assert_eq!(
-        serde_json::to_value(a).unwrap(),
-        serde_json::to_value(&identities[1].admission).unwrap()
-    );
-    assert_eq!(x.step, y.step);
-    assert_eq!(x.method, y.method);
-    assert_eq!(x.params, y.params);
-    assert_eq!(x.digest, y.digest);
-    assert_eq!(
-        x.journal.as_ref().unwrap().target,
-        y.journal.as_ref().unwrap().target
-    );
-    assert_ne!(x.operation_id, y.operation_id);
-    assert_ne!(
-        x.journal.as_ref().unwrap().domain_request_id,
-        y.journal.as_ref().unwrap().domain_request_id
-    );
-    let repo = router.repository();
-    let before = repo.get_joint_operation(a.clone()).await.unwrap();
-    assert!(!before
-        .operation
-        .native
-        .iter()
-        .any(|(n, _)| n.step == x.step));
-    assert!(before.operation.native.iter().all(|(_, o)| o
+        .into_iter()
+        .find(|p| p.request.candidate.is_some())
+        .unwrap();
+    let context = pending.request.context.clone();
+    let source = pending
+        .request
+        .candidate
         .as_ref()
-        .is_some_and(|o| o.state == NativeOperationState::Completed)));
-    schedule.before[winner].add_permits(1);
-    let accepted = event(&mut receiver, winner, "after_append").await;
-    assert!(accepted.error.is_none());
-    let loser = 1 - winner;
-    schedule.before[loser].add_permits(1);
-    let rejected = event(&mut receiver, loser, "after_append").await;
-    let error = rejected.error.as_ref().unwrap();
-    assert!(error.contains("candidate step changed"), "{error}");
-    schedule.after[loser].add_permits(1);
-    let (winner_task, loser_task) = if winner == 0 {
-        (request, recovery)
-    } else {
-        (recovery, request)
-    };
-    let loser_error = tokio::time::timeout(Duration::from_secs(10), loser_task)
+        .unwrap()
+        .source_snapshot
+        .clone();
+    let (_registration, schedule, mut receiver) = schedule(&f, 1);
+    let recovery = application.clone();
+    let task = tokio::spawn(async move { recovery.reconcile_snapshot_intents().await });
+    let before = event(&mut receiver, "before_append").await;
+    schedule.before.add_permits(1);
+    event(&mut receiver, "after_append").await;
+    let repository = router.repository();
+    let mut request = Box::pin(router.checkpoint(context, source, repository));
+    tokio::select! {biased; r=&mut request=>panic!("recovery owns the driver: {r:?}"), _=tokio::time::sleep(Duration::from_millis(50))=>{}}
+    schedule.after.add_permits(1);
+    let saved = request.await.unwrap();
+    task.await.unwrap().unwrap();
+    let done = router
+        .repository()
+        .get_joint_operation(before.admission)
         .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert!(
-        matches!(loser_error, SessionDomainError::Conflict { ref message } if message == "candidate step changed")
-    );
-    let stored = repo.get_joint_operation(a.clone()).await.unwrap();
-    let rows: Vec<_> = stored
-        .operation
-        .native
-        .iter()
-        .filter(|(n, _)| n.step == x.step)
-        .collect();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, accepted.native);
-    assert!(rows[0].1.is_none());
-    assert!(stored.publication.is_none());
-    let db = rusqlite::Connection::open(f.root.path().join("db")).unwrap();
-    let fences: u64 = db
-        .query_row(
-            "SELECT count(*) FROM joint_fences WHERE kind IN ('source','candidate') AND holder=?1",
-            [&a.intent_id],
-            |r| r.get(0),
-        )
         .unwrap();
-    let reserved: u64 = db
-        .query_row(
-            "SELECT count(*) FROM joint_reservations WHERE intent_id=?1 AND state='reserved'",
-            [&a.intent_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(fences, 2);
-    assert_eq!(reserved, 1);
-    let trace = mutations(&f);
-    assert!(!trace.iter().any(
-        |v| v["params"]["operationId"] == accepted.native.operation_id
-            || v["params"]["operationId"] == rejected.native.operation_id
-    ));
-    eprintln!(
-        "CANDIDATE_INTERLEAVING {}",
-        json!({
-            "seq":seq,"winner":(["request","recovery"][winner]),
-            "admission":a,"accepted":accepted.native,"rejected":rejected.native,
-            "append_error":error,"caller_error":loser_error.to_string(),
-            "predecessors":before.operation.native,"stored":rows[0],
-            "held_fences":fences,"reserved_checkpoints":reserved,"published":false,
-            "sent_before_release":false
-        })
-    );
-    drop(db);
-    schedule.after[winner].add_permits(1);
-    tokio::time::timeout(Duration::from_secs(15), winner_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let trace = mutations(&f);
+    assert!(matches!(done.publication,Some(JointPublication::Checkpoint{record}) if record==saved));
     assert_eq!(
-        trace
+        mutations(&f)
             .iter()
-            .filter(|v| v["params"]["operationId"] == accepted.native.operation_id)
+            .filter(|v| v["params"]["operationId"] == before.native.operation_id)
             .count(),
         1
     );
-    assert_eq!(
-        trace
-            .iter()
-            .filter(|v| v["params"]["operationId"] == rejected.native.operation_id)
-            .count(),
-        0
-    );
-    let published = repo.get_joint_operation(a.clone()).await.unwrap();
-    assert!(published.publication.is_some());
-    eprintln!(
-        "CANDIDATE_INTERLEAVING_FINISHED {}",
-        json!({
-            "intent_id":a.intent_id,"winner_sends":1,"loser_sends":0,
-            "published_after_winner_release":true
-        })
-    );
 }
 
 #[tokio::test]
-async fn request_and_recovery_generate_different_fork_identities_before_append() {
-    overlap(1, 0).await;
-    overlap(1, 1).await;
-}
-#[tokio::test]
-async fn request_and_recovery_generate_different_capture_identities_before_append() {
-    overlap(3, 0).await;
-    overlap(3, 1).await;
-}
-
-#[tokio::test]
-async fn recovery_after_append_reuses_identity_and_rejects_the_stale_request() {
-    for seq in [1, 3] {
-        let mut f = fixture();
-        f.owner_timeout_ms = 30_000;
-        let mut p = profile(&f);
-        p.research_limits.wall_timeout_ms = 30_000;
-        let router = f.router(p, true).unwrap();
-        f.open(&router, "A", "source").await.unwrap();
-        let application = Arc::new(app(&f, &router, true));
-        let (events, mut receiver) = mpsc::unbounded_channel();
-        let schedule = Arc::new(Schedule {
-            seq,
-            events,
-            before: std::array::from_fn(|_| Semaphore::new(0)),
-            after: std::array::from_fn(|_| Semaphore::new(0)),
-        });
-        let key = f.configurations["A"].runtime_root.clone();
-        assert!(schedules()
-            .lock()
-            .unwrap()
-            .insert(key.clone(), schedule.clone())
-            .is_none());
-        let _registration = Registration(key);
-        let request_app = application.clone();
-        let request = tokio::spawn(DRIVER.scope(0, async move {
-            request_app
-                .checkpoint(&SecurityContext::admin("operator"), checkpoint("source"))
-                .await
-        }));
-        let before = event(&mut receiver, 0, "before_append").await;
-        schedule.before[0].add_permits(1);
-        let accepted = event(&mut receiver, 0, "after_append").await;
-        assert!(accepted.error.is_none());
+async fn http_waiter_timeout_leaves_the_admitted_candidate_driver_running() {
+    let mut f = fixture();
+    f.owner_timeout_ms = 120_000;
+    let mut p = profile(&f);
+    p.research_limits.wall_timeout_ms = 120_000;
+    let router = f.router(p, true).unwrap();
+    f.open(&router, "A", "source").await.unwrap();
+    let application = app(&f, &router, true);
+    let ctx = SecurityContext::admin("operator");
+    let http = xgovernor_server::create_router(
+        xgovernor_server::SessionHttpState::new(application.clone()),
+        Some(xgovernor_server::TokenTable::new(
+            std::collections::HashMap::from([("synthetic-admin-bearer".into(), ctx)]),
+        )),
+        Some(Role::Admin),
+        None,
+    );
+    let (_registration, schedule, mut receiver) = schedule(&f, 1);
+    let request = tokio::spawn(async move {
         tokio::time::timeout(
-            Duration::from_secs(15),
-            DRIVER.scope(1, application.reconcile_snapshot_intents()),
+            Duration::from_secs(30),
+            call(
+                &http,
+                "POST",
+                "/api/v1/sessions/checkpoint",
+                Some("synthetic-admin-bearer"),
+                json!({"runtime_id":"source"}),
+            ),
         )
         .await
-        .unwrap()
-        .unwrap();
-        let state = router
-            .repository()
-            .get_joint_operation(before.admission.clone())
-            .await
-            .unwrap();
-        assert!(state.publication.is_some());
-        assert!(receiver.try_recv().is_err());
-        schedule.after[0].add_permits(1);
-        let stale_error = tokio::time::timeout(Duration::from_secs(15), request)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(
-            matches!(stale_error, SessionDomainError::Conflict { ref message } if message == "candidate owner changed")
-        );
-        let trace = mutations(&f);
-        assert_eq!(
-            trace
-                .iter()
-                .filter(|v| v["params"]["operationId"] == accepted.native.operation_id)
-                .count(),
-            1
-        );
-        let identities: Vec<_> = state
-            .operation
-            .native
+    });
+    let before = event(&mut receiver, "before_append").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    assert!(request.await.unwrap().is_err());
+    application.reconcile_snapshot_intents().await.unwrap();
+    assert!(receiver.try_recv().is_err());
+    schedule.before.add_permits(1);
+    event(&mut receiver, "after_append").await;
+    schedule.after.add_permits(1);
+    let done = published(&router.repository(), &before.admission).await;
+    assert!(done.publication.is_some());
+    assert_eq!(
+        mutations(&f)
             .iter()
-            .filter(|(n, _)| n.step == accepted.native.step)
-            .collect();
-        assert_eq!(identities.len(), 1);
-        assert_eq!(identities[0].0, accepted.native);
-        eprintln!(
-            "CANDIDATE_APPEND_CONTROL {}",
-            json!({
-                "seq":seq,"admission":before.admission,"stored":identities[0],
-                "identity_count":1,"sends":1,"published":true,"recovery_generated_identity":false,
-                "stale_request_error":stale_error.to_string()
-            })
-        );
-    }
+            .filter(|v| v["params"]["operationId"] == before.native.operation_id)
+            .count(),
+        1
+    );
+    eprintln!(
+        "HTTP waiter deadline=30s admitted_driver=continued original_uuid={} sends=1",
+        before.native.operation_id
+    );
 }

@@ -443,6 +443,7 @@ impl ExecutionProfile {
 }
 
 /// One frozen adapter and its safe server-side references.
+#[derive(Clone)]
 pub struct ProfileRevision {
     profile: ExecutionProfile,
     digest: String,
@@ -663,6 +664,7 @@ impl ProfileRevision {
     }
 }
 /// Explicit test/research assembly. It does not register a production backend.
+#[derive(Clone)]
 pub struct ProfileRouter {
     guard: Arc<DeploymentGuard>,
     revisions: BTreeMap<String, ProfileRevision>,
@@ -985,76 +987,18 @@ impl SessionEnvironmentNormalizer for ProfileRouter {
         })
     }
 }
-#[async_trait]
-impl JointSessionLifecycle for ProfileRouter {
-    fn owner_kind(&self) -> &str {
-        &self.revisions[&self.default_revision].profile.owner_kind
+impl ProfileRevision {
+    fn driver_budget(&self) -> (std::time::Duration, std::time::Duration) {
+        use std::time::Duration;
+        let wait = self.management.connect_timeout.min(Duration::from_secs(1));
+        let budget = Duration::from_millis(self.profile.research_limits.wall_timeout_ms)
+            .saturating_add(self.management.connect_timeout.saturating_mul(4))
+            .saturating_add(Duration::from_secs(15));
+        (wait, budget)
     }
-    fn configuration_revision(&self) -> &str {
-        &self.default_revision
-    }
-    async fn open(
-        &self,
-        context: JointOperationContext,
-        input: JointOpenInput,
-        repository: Arc<dyn SessionRepository>,
-    ) -> Result<SessionRecord, SessionDomainError> {
-        self.check_repository(&repository)?;
-        let selected = self.revision(&context.configuration_revision)?;
-        if context.configuration_revision != self.default_revision {
-            return Err(denied());
-        }
-        self.guard.check_default(
-            &selected.profile.owner_kind,
-            &selected.profile.runtime_kind,
-            &selected.profile.revision,
-            &selected.digest,
-        )?;
-        selected.context(&context, self.clock.now_ms(), true, &Capability::Message)?;
-        self.guard
-            .validate_bytes(&serde_json::to_vec(&input.request).map_err(|_| denied())?)?;
-        selected.profile.normalize_request(&input.request)?;
-        if selected
-            .profile
-            .required_capabilities
-            .iter()
-            .any(|c| !matches!(c, Capability::Message))
-        {
-            return Err(denied());
-        }
-        selected.owner.open(context, input, repository).await
-    }
-    async fn submit_turn(
-        &self,
-        context: JointOperationContext,
-        session: SessionRecord,
-        request: session_protocol::SessionTurnRequest,
-        turn_id: String,
-        repository: Arc<dyn SessionRepository>,
-    ) -> Result<JointTurnSubmission, SessionDomainError> {
-        self.check_repository(&repository)?;
-        let selected = self.record(&session)?;
-        selected.context(&context, self.clock.now_ms(), false, &Capability::Message)?;
-        if request.llm.is_some()
-            || request.reasoning_effort.is_some()
-            || !request.ext.is_empty()
-            || request.entry != Default::default()
-            || selected
-                .profile
-                .required_capabilities
-                .iter()
-                .any(|c| !matches!(c, Capability::Message))
-        {
-            return Err(denied());
-        }
-        self.guard
-            .validate_bytes(&serde_json::to_vec(&request).map_err(|_| denied())?)?;
-        selected
-            .owner
-            .submit_turn(context, session, request, turn_id, repository)
-            .await
-    }
-    async fn checkpoint(
+}
+impl ProfileRouter {
+    async fn checkpoint_driven(
         &self,
         context: JointOperationContext,
         session: SessionRecord,
@@ -1064,6 +1008,39 @@ impl JointSessionLifecycle for ProfileRouter {
         let selected = self.record(&session)?;
         let p = &selected.profile;
         let permit = self.candidate_permit(selected, &context, &repository, false)?;
+        if let Some(saved) = repository
+            .get_joint_checkpoint(context.checkpoint_id.as_deref().ok_or_else(denied)?)
+            .await?
+        {
+            let binding = repository
+                .get_joint_binding(saved.binding.clone())
+                .await?
+                .ok_or_else(denied)?;
+            if serde_json::to_value(&binding.creation.context).map_err(|_| denied())?
+                != serde_json::to_value(&context).map_err(|_| denied())?
+            {
+                return Err(denied());
+            }
+            return Ok(saved);
+        }
+        if let Some(pending) = repository
+            .pending_joint_operations()
+            .await?
+            .into_iter()
+            .find(|p| p.admission.intent_id == context.intent_id)
+        {
+            if serde_json::to_value(&pending.request.context).map_err(|_| denied())?
+                != serde_json::to_value(&context).map_err(|_| denied())?
+                || pending
+                    .request
+                    .candidate
+                    .as_ref()
+                    .is_none_or(|c| c.source_snapshot != session)
+            {
+                return Err(denied());
+            }
+            return Err(crate::candidate_save::failure());
+        }
         crate::candidate_save::save(
             &selected.management,
             selected
@@ -1081,7 +1058,7 @@ impl JointSessionLifecycle for ProfileRouter {
         )
         .await
     }
-    async fn load(
+    async fn load_driven(
         &self,
         context: JointOperationContext,
         checkpoint: JointCheckpointRecord,
@@ -1200,6 +1177,210 @@ impl JointSessionLifecycle for ProfileRouter {
             p.research_limits.wall_timeout_ms,
         ))
         .await
+    }
+    async fn reconcile_driven(
+        &self,
+        pending: JointPendingOperation,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<(), SessionDomainError> {
+        self.check_repository(&repository)?;
+        let selected = match self.revision(&pending.admission.binding.configuration_revision) {
+            Ok(selected) => selected,
+            Err(error) => {
+                if pending.request.context.operation == "close" {
+                    crate::close::block(&pending, repository, "configuration_changed").await?;
+                }
+                return Err(error);
+            }
+        };
+        if pending.request.context.operation == "close"
+            && selected
+                .profile
+                .candidate_startup
+                .as_ref()
+                .is_some_and(|s| s.validate_sources().is_err())
+        {
+            crate::close::block(&pending, repository, "configuration_changed").await?;
+            return Err(denied());
+        }
+        if selected.recovery_only
+            && pending.request.candidate.is_none()
+            && pending.request.candidate_load.is_none()
+        {
+            if pending.request.context.operation == "close" {
+                crate::close::block(&pending, repository, "configuration_changed").await?;
+            }
+            return Err(denied());
+        }
+        if pending.request.candidate.is_some() || pending.request.candidate_load.is_some() {
+            let actual = repository
+                .get_joint_operation(pending.admission.clone())
+                .await?
+                .operation;
+            let binding = repository
+                .get_joint_binding(pending.admission.binding.clone())
+                .await?
+                .ok_or_else(denied)?;
+            if serde_json::to_value(&actual.request).map_err(|_| denied())?
+                != serde_json::to_value(&pending.request).map_err(|_| denied())?
+                || binding.creation.context.intent_id != actual.admission.intent_id
+                || serde_json::to_value(&binding.creation).map_err(|_| denied())?
+                    != serde_json::to_value(&actual.request).map_err(|_| denied())?
+                || binding.generation != actual.admission.generation
+                || actual.request.context.configuration_revision != selected.profile.revision
+            {
+                return Err(denied());
+            }
+        }
+        if pending.request.candidate_load.is_some() {
+            return Box::pin(crate::candidate_load::reconcile(
+                &selected.management,
+                selected
+                    .profile
+                    .candidate_startup
+                    .as_ref()
+                    .ok_or_else(denied)?,
+                &selected.profile.tt_profile_ref,
+                pending,
+                repository,
+                selected.profile.research_limits.wall_timeout_ms,
+            ))
+            .await;
+        }
+        if pending.request.candidate.is_some() {
+            return Box::pin(crate::candidate_save::reconcile(
+                &selected.management,
+                selected
+                    .profile
+                    .candidate_startup
+                    .as_ref()
+                    .ok_or_else(denied)?,
+                &selected.profile.tt_profile_ref,
+                pending,
+                repository,
+                self.clock.now_ms(),
+                selected.profile.research_limits.wall_timeout_ms,
+            ))
+            .await;
+        }
+        if pending.request.context.operation.starts_with("host_") {
+            return selected
+                .host_owner()?
+                .recover_host(pending.admission.intent_id, repository)
+                .await
+                .map(|_| ());
+        }
+        selected.owner.reconcile(pending, repository).await
+    }
+}
+
+#[async_trait]
+impl JointSessionLifecycle for ProfileRouter {
+    fn owner_kind(&self) -> &str {
+        &self.revisions[&self.default_revision].profile.owner_kind
+    }
+    fn configuration_revision(&self) -> &str {
+        &self.default_revision
+    }
+    async fn open(
+        &self,
+        context: JointOperationContext,
+        input: JointOpenInput,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        self.check_repository(&repository)?;
+        let selected = self.revision(&context.configuration_revision)?;
+        if context.configuration_revision != self.default_revision {
+            return Err(denied());
+        }
+        self.guard.check_default(
+            &selected.profile.owner_kind,
+            &selected.profile.runtime_kind,
+            &selected.profile.revision,
+            &selected.digest,
+        )?;
+        selected.context(&context, self.clock.now_ms(), true, &Capability::Message)?;
+        self.guard
+            .validate_bytes(&serde_json::to_vec(&input.request).map_err(|_| denied())?)?;
+        selected.profile.normalize_request(&input.request)?;
+        if selected
+            .profile
+            .required_capabilities
+            .iter()
+            .any(|c| !matches!(c, Capability::Message))
+        {
+            return Err(denied());
+        }
+        selected.owner.open(context, input, repository).await
+    }
+    async fn submit_turn(
+        &self,
+        context: JointOperationContext,
+        session: SessionRecord,
+        request: session_protocol::SessionTurnRequest,
+        turn_id: String,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<JointTurnSubmission, SessionDomainError> {
+        self.check_repository(&repository)?;
+        let selected = self.record(&session)?;
+        selected.context(&context, self.clock.now_ms(), false, &Capability::Message)?;
+        if request.llm.is_some()
+            || request.reasoning_effort.is_some()
+            || !request.ext.is_empty()
+            || request.entry != Default::default()
+            || selected
+                .profile
+                .required_capabilities
+                .iter()
+                .any(|c| !matches!(c, Capability::Message))
+        {
+            return Err(denied());
+        }
+        self.guard
+            .validate_bytes(&serde_json::to_vec(&request).map_err(|_| denied())?)?;
+        selected
+            .owner
+            .submit_turn(context, session, request, turn_id, repository)
+            .await
+    }
+    async fn checkpoint(
+        &self,
+        context: JointOperationContext,
+        session: SessionRecord,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<JointCheckpointRecord, SessionDomainError> {
+        self.check_repository(&repository)?;
+        let selected = self.record(&session)?;
+        self.candidate_permit(selected, &context, &repository, false)?;
+        let (wait, budget) = selected.driver_budget();
+        let driver = self.clone();
+        self.guard
+            .drive_joint(context.intent_id.clone(), Some(wait), budget, async move {
+                driver.checkpoint_driven(context, session, repository).await
+            })
+            .await?
+            .ok_or_else(denied)
+    }
+    async fn load(
+        &self,
+        context: JointOperationContext,
+        checkpoint: JointCheckpointRecord,
+        request: session_protocol::SessionLoadRequest,
+        repository: Arc<dyn SessionRepository>,
+    ) -> Result<SessionRecord, SessionDomainError> {
+        self.check_repository(&repository)?;
+        let selected = self.revision(&checkpoint.binding.configuration_revision)?;
+        self.candidate_permit(selected, &context, &repository, true)?;
+        let (wait, budget) = selected.driver_budget();
+        let driver = self.clone();
+        self.guard
+            .drive_joint(context.intent_id.clone(), Some(wait), budget, async move {
+                driver
+                    .load_driven(context, checkpoint, request, repository)
+                    .await
+            })
+            .await?
+            .ok_or_else(denied)
     }
     async fn cancel_turn(
         &self,
@@ -1355,93 +1536,21 @@ impl JointSessionLifecycle for ProfileRouter {
         repository: Arc<dyn SessionRepository>,
     ) -> Result<(), SessionDomainError> {
         self.check_repository(&repository)?;
-        let selected = match self.revision(&pending.admission.binding.configuration_revision) {
-            Ok(selected) => selected,
-            Err(error) => {
-                if pending.request.context.operation == "close" {
-                    crate::close::block(&pending, repository, "configuration_changed").await?;
-                }
-                return Err(error);
-            }
-        };
-        if pending.request.context.operation == "close"
-            && selected
-                .profile
-                .candidate_startup
-                .as_ref()
-                .is_some_and(|s| s.validate_sources().is_err())
-        {
-            crate::close::block(&pending, repository, "configuration_changed").await?;
-            return Err(denied());
-        }
-        if selected.recovery_only
-            && pending.request.candidate.is_none()
-            && pending.request.candidate_load.is_none()
-        {
-            if pending.request.context.operation == "close" {
-                crate::close::block(&pending, repository, "configuration_changed").await?;
-            }
-            return Err(denied());
-        }
         if pending.request.candidate.is_some() || pending.request.candidate_load.is_some() {
-            let actual = repository
-                .get_joint_operation(pending.admission.clone())
-                .await?
-                .operation;
-            let binding = repository
-                .get_joint_binding(pending.admission.binding.clone())
-                .await?
-                .ok_or_else(denied)?;
-            if serde_json::to_value(&actual.request).map_err(|_| denied())?
-                != serde_json::to_value(&pending.request).map_err(|_| denied())?
-                || binding.creation.context.intent_id != actual.admission.intent_id
-                || serde_json::to_value(&binding.creation).map_err(|_| denied())?
-                    != serde_json::to_value(&actual.request).map_err(|_| denied())?
-                || binding.generation != actual.admission.generation
-                || actual.request.context.configuration_revision != selected.profile.revision
-            {
-                return Err(denied());
-            }
+            let selected = self.revision(&pending.admission.binding.configuration_revision)?;
+            let (_, budget) = selected.driver_budget();
+            let driver = self.clone();
+            self.guard
+                .drive_joint(
+                    pending.admission.intent_id.clone(),
+                    None,
+                    budget,
+                    async move { driver.reconcile_driven(pending, repository).await },
+                )
+                .await?;
+            return Ok(());
         }
-        if pending.request.candidate_load.is_some() {
-            return Box::pin(crate::candidate_load::reconcile(
-                &selected.management,
-                selected
-                    .profile
-                    .candidate_startup
-                    .as_ref()
-                    .ok_or_else(denied)?,
-                &selected.profile.tt_profile_ref,
-                pending,
-                repository,
-                selected.profile.research_limits.wall_timeout_ms,
-            ))
-            .await;
-        }
-        if pending.request.candidate.is_some() {
-            return Box::pin(crate::candidate_save::reconcile(
-                &selected.management,
-                selected
-                    .profile
-                    .candidate_startup
-                    .as_ref()
-                    .ok_or_else(denied)?,
-                &selected.profile.tt_profile_ref,
-                pending,
-                repository,
-                self.clock.now_ms(),
-                selected.profile.research_limits.wall_timeout_ms,
-            ))
-            .await;
-        }
-        if pending.request.context.operation.starts_with("host_") {
-            return selected
-                .host_owner()?
-                .recover_host(pending.admission.intent_id, repository)
-                .await
-                .map(|_| ());
-        }
-        selected.owner.reconcile(pending, repository).await
+        self.reconcile_driven(pending, repository).await
     }
     async fn close(
         &self,

@@ -10,6 +10,8 @@ pub mod domain;
 pub use deployment::{DeploymentBudgetConfiguration, DeploymentGuard};
 pub mod joint_cancel;
 pub mod joint_candidate;
+#[cfg(unix)]
+mod joint_driver;
 pub mod joint_host;
 pub mod joint_lifecycle;
 pub mod joint_store;
