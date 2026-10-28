@@ -308,3 +308,70 @@ async fn committed_cleanup_failure_reopens_and_releases_without_native_calls() {
 async fn a_write(app: &SessionApplication, ctx: &SecurityContext, id: &str) {
     app.write_file(ctx,serde_json::from_value(json!({"runtime_id":id,"path":"capacity-proof","content_base64":"eA==","create_parents":false})).unwrap()).await.unwrap();
 }
+
+#[tokio::test]
+async fn legacy_loaded_http_wait_uses_the_same_observation_budget_as_execution() {
+    let f = fixture();
+    let mut profile = load_profile(&f);
+    profile.research_limits.wall_timeout_ms = 120_000;
+    let management = f.configurations["A"].clone();
+    let create=serde_json::from_value(json!({"agent":{"kind":"profile","name":"fixture"},"fs":management.fs_root,"allowSharedFs":false})).unwrap();
+    let revision =
+        ProfileRevision::root(profile, &f.manifest("A"), management, create, 2000).unwrap();
+    let router = ProfileRouter::assemble(
+        f.guard.clone(),
+        budget(),
+        vec![revision],
+        "A".into(),
+        true,
+        f.clock.clone(),
+    )
+    .unwrap();
+    let app = app(&f, &router, true);
+    let ctx = SecurityContext::admin("operator");
+    let mut request = f.request();
+    request.runtime_id = Some("source".into());
+    let root = app.open(&ctx, request).await.unwrap();
+    assert!(router
+        .repository()
+        .get(&root.runtime_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .capabilities
+        .sandbox
+        .is_empty());
+    let cp = app.checkpoint(&ctx, checkpoint("source")).await.unwrap();
+    app.load_checkpoint(&ctx, load_request(&cp.checkpoint_id, "loaded"))
+        .await
+        .unwrap();
+    for capability in [
+        SandboxCapability::Exec,
+        SandboxCapability::FileRead,
+        SandboxCapability::FileWrite,
+    ] {
+        let budget = app
+            .host_request_timeout(&ctx, "loaded", &capability)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(budget >= Duration::from_millis(120_000));
+    }
+    control(
+        &f,
+        json!({"reply_delay_method":"thinkthread.write","reply_delay_ms":40000}),
+    );
+    let http = xgovernor_server::create_router(
+        xgovernor_server::SessionHttpState::new(app.clone()),
+        Some(xgovernor_server::TokenTable::new(
+            std::collections::HashMap::from([("synthetic-admin-bearer".into(), ctx)]),
+        )),
+        Some(Role::Admin),
+        None,
+    );
+    let start = std::time::Instant::now();
+    let (status,body)=call(&http,"POST","/api/v1/sessions/files/write",Some("synthetic-admin-bearer"),json!({"runtime_id":"loaded","path":"result","content_base64":"eA==","create_parents":false})).await;
+    assert!(status.is_success(), "{body}");
+    assert!(start.elapsed() >= Duration::from_secs(40));
+    assert_released(&f);
+}

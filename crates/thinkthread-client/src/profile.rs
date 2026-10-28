@@ -622,6 +622,17 @@ impl ProfileRevision {
             host_observation_ms: None,
         })
     }
+    fn host_owner(&self) -> Result<CandidateHostOwner, SessionDomainError> {
+        CandidateHostOwner::new(
+            self.management.clone(),
+            self.profile.owner_kind.clone(),
+            self.profile.revision.clone(),
+            std::time::Duration::from_millis(
+                self.host_observation_ms
+                    .unwrap_or(self.profile.research_limits.wall_timeout_ms),
+            ),
+        )
+    }
     fn context(
         &self,
         context: &JointOperationContext,
@@ -1230,9 +1241,15 @@ impl JointSessionLifecycle for ProfileRouter {
             false,
             &operation,
         )?;
-        selected
-            .owner
-            .host_request_timeout(session, ctx, capability)
+        if selected.can_open {
+            selected
+                .host_owner()?
+                .host_request_timeout(session, ctx, capability)
+        } else {
+            selected
+                .owner
+                .host_request_timeout(session, ctx, capability)
+        }
     }
     async fn prepare_host_operation(
         &self,
@@ -1294,18 +1311,10 @@ impl JointSessionLifecycle for ProfileRouter {
                     .owner
                     .ensure_attached(&session, repository.clone())
                     .await?;
-                return CandidateHostOwner::new(
-                    selected.management.clone(),
-                    selected.profile.owner_kind.clone(),
-                    selected.profile.revision.clone(),
-                    std::time::Duration::from_millis(
-                        selected
-                            .host_observation_ms
-                            .unwrap_or(selected.profile.research_limits.wall_timeout_ms),
-                    ),
-                )?
-                .prepare_host_operation(context, session, request, repository)
-                .await;
+                return selected
+                    .host_owner()?
+                    .prepare_host_operation(context, session, request, repository)
+                    .await;
             }
             selected
                 .owner
@@ -1426,19 +1435,11 @@ impl JointSessionLifecycle for ProfileRouter {
             .await;
         }
         if pending.request.context.operation.starts_with("host_") {
-            return CandidateHostOwner::new(
-                selected.management.clone(),
-                selected.profile.owner_kind.clone(),
-                selected.profile.revision.clone(),
-                std::time::Duration::from_millis(
-                    selected
-                        .host_observation_ms
-                        .unwrap_or(selected.profile.research_limits.wall_timeout_ms),
-                ),
-            )?
-            .recover_host(pending.admission.intent_id, repository)
-            .await
-            .map(|_| ());
+            return selected
+                .host_owner()?
+                .recover_host(pending.admission.intent_id, repository)
+                .await
+                .map(|_| ());
         }
         selected.owner.reconcile(pending, repository).await
     }
