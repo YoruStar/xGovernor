@@ -429,6 +429,30 @@ async fn run(
                     },
                 };
                 let n = native(&client, seq, action, method, params, target, false)?;
+                #[cfg(all(test, unix))]
+                {
+                    crate::profile_tests::candidate_save::append_interleaving::boundary(
+                        config,
+                        &a,
+                        &n,
+                        "before_append",
+                        None,
+                    )
+                    .await;
+                    let appended = repository
+                        .append_joint_native_step(a.clone(), n.clone())
+                        .await;
+                    crate::profile_tests::candidate_save::append_interleaving::boundary(
+                        config,
+                        &a,
+                        &n,
+                        "after_append",
+                        appended.as_ref().err().map(ToString::to_string),
+                    )
+                    .await;
+                    appended?;
+                }
+                #[cfg(not(all(test, unix)))]
                 repository
                     .append_joint_native_step(a.clone(), n.clone())
                     .await?;

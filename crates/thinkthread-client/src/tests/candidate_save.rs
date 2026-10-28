@@ -4046,3 +4046,6 @@ async fn loaded_host_uses_the_original_independent_observation_budget() {
 
 #[path = "host_cleanup.rs"]
 mod host_cleanup_tests;
+
+#[path = "candidate_append_interleaving.rs"]
+pub(crate) mod append_interleaving;
