@@ -452,6 +452,7 @@ pub struct ProfileRevision {
     recovery_only: bool,
     host_sha256: String,
     host_observation_ms: Option<u64>,
+    message_observation_ms: Option<u64>,
 }
 impl ProfileRevision {
     pub fn root(
@@ -462,7 +463,7 @@ impl ProfileRevision {
         timeout_ms: u64,
     ) -> Result<Self, SessionDomainError> {
         Self::root_mode(
-            profile, manifest, management, create, timeout_ms, false, None,
+            profile, manifest, management, create, timeout_ms, false, None, None,
         )
     }
     /// Enables request-bound Host operations for a newly provisioned Root revision.
@@ -485,6 +486,28 @@ impl ProfileRevision {
             timeout_ms,
             false,
             Some(host_observation_ms),
+            None,
+        )
+    }
+    /// Freezes optional Host and Message observation budgets for a new Root revision.
+    pub fn root_with_observation_budgets(
+        profile: ExecutionProfile,
+        manifest: &DeploymentManifest,
+        management: ManagementConfig,
+        create: sdk::ThinkThreadCreateRequest,
+        timeout_ms: u64,
+        host_observation_ms: Option<u64>,
+        message_observation_ms: Option<u64>,
+    ) -> Result<Self, SessionDomainError> {
+        Self::root_mode(
+            profile,
+            manifest,
+            management,
+            create,
+            timeout_ms,
+            false,
+            host_observation_ms,
+            message_observation_ms,
         )
     }
     /// Reconstitutes an existing candidate revision for reconciliation only.
@@ -496,7 +519,7 @@ impl ProfileRevision {
         timeout_ms: u64,
     ) -> Result<Self, SessionDomainError> {
         Self::root_mode(
-            profile, manifest, management, create, timeout_ms, true, None,
+            profile, manifest, management, create, timeout_ms, true, None, None,
         )
     }
     fn root_mode(
@@ -507,7 +530,15 @@ impl ProfileRevision {
         timeout_ms: u64,
         recovery_only: bool,
         host_observation_ms: Option<u64>,
+        message_observation_ms: Option<u64>,
     ) -> Result<Self, SessionDomainError> {
+        if [host_observation_ms, message_observation_ms]
+            .into_iter()
+            .flatten()
+            .any(|ms| !(1..=86_400_000).contains(&ms))
+        {
+            return Err(denied());
+        }
         if recovery_only && profile.candidate_startup.is_none() {
             return Err(denied());
         }
@@ -566,6 +597,9 @@ impl ProfileRevision {
         if let Some(ms) = host_observation_ms {
             identity["root_host"] = serde_json::json!({"observation_timeout_ms":ms});
         }
+        if let Some(ms) = message_observation_ms {
+            identity["root_message"] = serde_json::json!({"observation_timeout_ms":ms});
+        }
         let digest = host_digest(&identity);
         let mut owner = RootSessionOwner::new(
             management.clone(),
@@ -576,6 +610,9 @@ impl ProfileRevision {
             timeout_ms,
         )?;
         owner.candidate_startup = profile.candidate_startup.clone();
+        if let Some(ms) = message_observation_ms {
+            owner.message_observation_ms = ms;
+        }
         if let Some(ms) = host_observation_ms {
             owner.host_policy = Some(host_policy(
                 &profile,
@@ -593,6 +630,7 @@ impl ProfileRevision {
             recovery_only,
             host_sha256: manifest.host_sha256.clone(),
             host_observation_ms,
+            message_observation_ms,
         })
     }
     pub fn host(
@@ -620,6 +658,7 @@ impl ProfileRevision {
             recovery_only: false,
             host_sha256: manifest.host_sha256.clone(),
             host_observation_ms: None,
+            message_observation_ms: None,
         })
     }
     fn context(
@@ -733,6 +772,9 @@ impl ProfileRouter {
             }
             if let Some(ms) = revision.host_observation_ms {
                 references["root_host"] = serde_json::json!({"observation_timeout_ms":ms});
+            }
+            if let Some(ms) = revision.message_observation_ms {
+                references["root_message"] = serde_json::json!({"observation_timeout_ms":ms});
             }
             if let Some(permit) = &profile.experimental_candidate_save {
                 references["experimental_candidate_save"] =

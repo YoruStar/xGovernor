@@ -185,7 +185,8 @@ impl RootSessionOwner {
         {
             return Err(unavailable("Message ownership mismatch"));
         }
-        let observed = tokio::time::timeout(Duration::from_millis(self.timeout_ms), async {
+        let observation_timeout = Duration::from_millis(self.message_observation_ms);
+        let observed = tokio::time::timeout(observation_timeout, async {
             let client = self.connect().await?;
             // Only a never-dispatched Message needs a Ready check before its first send.
             if pending.native[0].1.is_none() {

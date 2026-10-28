@@ -24,6 +24,41 @@ struct Daemon {
     child: Child,
     log: PathBuf,
 }
+
+#[tokio::test]
+async fn message_observation_budget_is_frozen_by_real_server_assembly() {
+    let mut deployment = Deployment::new();
+    deployment.config["revisions"][0]["message_observation_timeout_ms"] = json!(3_630_000);
+    let daemon = deployment.ready().await;
+    let read = || -> (String, String) {
+        let db =
+            rusqlite::Connection::open(deployment.root.path().join("data/xgovernor.db")).unwrap();
+        db.query_row(
+            "SELECT digest,references_json FROM execution_configurations WHERE revision='revision/A'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let original = read();
+    assert_eq!(
+        serde_json::from_str::<Value>(&original.1).unwrap()["root_message"]
+            ["observation_timeout_ms"],
+        3_630_000
+    );
+    drop(daemon);
+    let restarted = deployment.ready().await;
+    assert_eq!(read(), original);
+    drop(restarted);
+    deployment.config["revisions"][0]["message_observation_timeout_ms"] = json!(3_630_001);
+    deployment.refused("deployment_profiles");
+    for invalid in [0, 86_400_001u64] {
+        let mut invalid_deployment = Deployment::new();
+        invalid_deployment.config["revisions"][0]["message_observation_timeout_ms"] =
+            json!(invalid);
+        invalid_deployment.refused("profile/manifest/revision");
+    }
+}
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();

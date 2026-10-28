@@ -23,6 +23,7 @@ pub(crate) struct RootSessionOwner {
     pub(crate) candidate_startup: Option<crate::profile::CandidateStartupV1>,
     pub(crate) host_policy: Option<HostCapabilityPolicyV1>,
     pub(crate) host_observation_ms: u64,
+    pub(crate) message_observation_ms: u64,
 }
 impl RootSessionOwner {
     pub(crate) fn host_capabilities(&self) -> std::collections::BTreeSet<SandboxCapability> {
@@ -65,6 +66,7 @@ impl RootSessionOwner {
             candidate_startup: None,
             host_policy: None,
             host_observation_ms: timeout_ms,
+            message_observation_ms: timeout_ms,
         })
     }
 

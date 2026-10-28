@@ -68,6 +68,17 @@ revision identities. Preserve original environment, create template, profile,
 manifest and observation budget across restarts; changed inputs require a new
 revision. A newer default never rebinds existing Sessions or unknown operations.
 
+Set `message_observation_timeout_ms` on a new revision to give joint turns an
+independent terminal observation budget, from 1 to 86400000 ms. For a client
+configured to wait 3600 seconds per turn, use 3630000 ms to include observation
+margin. This is an observation window, not an execution timeout or a public turn
+limit. Requests and restart reconciliation use the original revision's value;
+expiry retains execution protection, the original operation identity and fences.
+Root lifecycle and Host operation deadlines remain independent. Omit this field
+when reconstituting a legacy revision to preserve its digest and its original
+Root lifecycle timeout for Message observation. Changing the budget requires a
+new revision.
+
 This layout is for a newly provisioned research deployment. An existing shared
 Session database containing provider ledger rows is refused; no data is migrated.
 The provider ledger cannot alias the Session database through a path, symlink or

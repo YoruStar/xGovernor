@@ -4860,5 +4860,7 @@ async fn failed_joint_message_reactivates_through_joint_transactions_after_resta
         }
     }
 }
+#[path = "message_budget.rs"]
+mod message_budget;
 #[path = "root_host.rs"]
 mod root_host;

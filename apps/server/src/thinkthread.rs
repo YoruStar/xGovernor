@@ -75,6 +75,8 @@ struct Revision {
     root_timeout_ms: u64,
     #[serde(default)]
     host_observation_timeout_ms: Option<u64>,
+    #[serde(default)]
+    message_observation_timeout_ms: Option<u64>,
     endside_executable: PathBuf,
     endside_sha256: String,
 }
@@ -179,23 +181,15 @@ fn assemble(
         ] {
             resources.insert(path.clone());
         }
-        let profile = match revision.host_observation_timeout_ms {
-            Some(observation) => ProfileRevision::root_with_host(
-                revision.profile,
-                &revision.manifest,
-                management,
-                revision.create,
-                revision.root_timeout_ms,
-                observation,
-            ),
-            None => ProfileRevision::root(
-                revision.profile,
-                &revision.manifest,
-                management,
-                revision.create,
-                revision.root_timeout_ms,
-            ),
-        }
+        let profile = ProfileRevision::root_with_observation_budgets(
+            revision.profile,
+            &revision.manifest,
+            management,
+            revision.create,
+            revision.root_timeout_ms,
+            revision.host_observation_timeout_ms,
+            revision.message_observation_timeout_ms,
+        )
         .map_err(|_| "profile/manifest/revision".to_string())?;
         revisions.push(profile);
     }
