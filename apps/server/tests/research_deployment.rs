@@ -307,3 +307,182 @@ async fn failed_first_assembly_can_retry_but_missing_original_ledger_is_refused(
     fs::remove_file(f.config["provider_ledger_path"].as_str().unwrap()).unwrap();
     f.refused("provider_ledger_path.original");
 }
+
+impl Deployment {
+    fn candidates(&mut self) {
+        let p = self.root.path();
+        let host = p.join("management-host");
+        fs::write(
+            &host,
+            include_bytes!("../../../crates/thinkthread-client/tests/support/paired_save_host.py"),
+        )
+        .unwrap();
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            p.join("config/config.toml"),
+            "[lsp]\nenabled=false\n[hooker]\ndefault='None'\nenabled=[]\ndisabled=[]\nplugins=[]\n",
+        )
+        .unwrap();
+        let tt_profile = p.join("config/fixture-profile.toml");
+        fs::write(&tt_profile,"schemaVersion=4\n[agent]\nname='xiaoo'\nexecutable='xiaoo'\nargs=[]\n[agent.extension]\nschemaVersion=1\nname='xiaoo'\n[agent.extension.loader]\nkind='process'\ncommand=['thinkthread-extension-xiaoo']\n").unwrap();
+        for (key, path) in [
+            ("XG_TEST_STATE", p.join("native.json")),
+            ("XG_TEST_TRACE", p.join("trace")),
+            ("XG_TEST_DB", p.join("data/xgovernor.db")),
+            ("XG_TEST_FS", p.join("fs")),
+        ] {
+            self.environment
+                .insert(key.into(), path.to_str().unwrap().into());
+        }
+        let revision = &mut self.config["revisions"][0];
+        revision["management"]["host_executable"] = json!(host);
+        revision["management"]["environment_keys"] =
+            json!(self.environment.keys().collect::<Vec<_>>());
+        revision["manifest"]["host_sha256"] = json!(host_bytes_digest(&fs::read(host).unwrap()));
+        revision["create"]["agent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("executableOverride");
+        let startup = json!({"schema_version":1,"agent":"xiaoo","native_config":p.join("config/config.toml"),"native_config_sha256":host_bytes_digest(&fs::read(p.join("config/config.toml")).unwrap()),"tt_profile_toml":tt_profile,"tt_profile_sha256":host_bytes_digest(&fs::read(tt_profile).unwrap()),"agent_executable":"/usr/bin/true","agent_sha256":host_bytes_digest(&fs::read("/usr/bin/true").unwrap()),"bridge_policy_ref":"builtin-xiaoo/v7","lsp_enabled":false,"hooker_default":"None","hooker_enabled":[],"hooker_plugins":[]});
+        revision["profile"]["candidate_startup"] = startup.clone();
+        revision["manifest"]["candidate_startup"] = startup;
+        revision["profile"]["research_limits"]["wall_timeout_ms"] = json!(30000);
+        let policy = xgovernor_core::JointCandidateCountPolicyV1 {
+            policy_ref: "research/counts".into(),
+            limits: [
+                ("root", 4),
+                ("live_child", 4),
+                ("backing_child", 8),
+                ("proof_checkpoint", 8),
+                ("retained_checkpoint", 8),
+                ("pending_child", 4),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v))
+            .collect(),
+            retained_per_runtime: 16,
+            retained_per_source: 8,
+            active_per_runtime: 2,
+            active_per_target: 1,
+            max_primary_attempts: 8,
+            max_observations: 16,
+        };
+        revision["profile"]["experimental_candidate_save"] = json!({"allow_load":true,"approval_ref":"research/candidates","principal":"tenants.toml:admin","tenant_key":"admin","profile_revision":"revision/A","release_ref":"alpha13","expires_at_ms":4102444800000u64,"environment_scope":"workspace_files_and_agent_session","policy_digest":policy.digest(),"policy":policy});
+        self.refresh_context();
+    }
+    async fn post(&self, route: &str, value: Value) -> (reqwest::StatusCode, Value) {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/api/v1/sessions/{route}", self.address))
+            .bearer_auth(ADMIN)
+            .json(&value)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.json().await.unwrap();
+        (status, body)
+    }
+    async fn success(&self, route: &str, value: Value) -> Value {
+        let (status, body) = self.post(route, value).await;
+        assert!(status.is_success(), "{route}: {body}");
+        body
+    }
+    fn mutations(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.path().join("trace"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["params"]["operationId"].is_string() && v["method"] != "operation.get")
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn main_candidate_registration_and_per_request_permit_are_independent() {
+    for fault in [
+        "absent",
+        "principal",
+        "tenant_key",
+        "profile_revision",
+        "release_ref",
+        "expires_at_ms",
+        "environment_scope",
+        "policy_digest",
+        "allow_load",
+    ] {
+        let mut f = Deployment::new();
+        f.candidates();
+        let permit = &mut f.config["revisions"][0]["profile"]["experimental_candidate_save"];
+        match fault {
+            "absent" => *permit = Value::Null,
+            "expires_at_ms" => permit[fault] = json!(1),
+            "allow_load" => permit[fault] = json!(false),
+            _ => permit[fault] = json!("mismatch"),
+        }
+        let _daemon = f.ready().await;
+        f.success("open",json!({"runtime_kind":"thinkthread-root","runtime_id":"source","conversation_id":"conversation","sender_id":"sender"})).await;
+        let before = f.mutations();
+        if fault == "allow_load" {
+            let cp = f
+                .success("checkpoint", json!({"runtime_id":"source"}))
+                .await;
+            let before = f.mutations();
+            let (status, _) = f
+                .post(
+                    "load",
+                    json!({"checkpoint_id":cp["checkpoint_id"],"runtime_id":"denied"}),
+                )
+                .await;
+            assert!(!status.is_success());
+            assert_eq!(before, f.mutations());
+        } else {
+            let (status, _) = f.post("checkpoint", json!({"runtime_id":"source"})).await;
+            assert!(!status.is_success(), "{fault}");
+            assert_eq!(before, f.mutations(), "{fault}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn main_candidate_chain_and_restart_use_the_original_revision() {
+    let mut f = Deployment::new();
+    f.candidates();
+    let daemon = f.ready().await;
+    f.success("open",json!({"runtime_kind":"thinkthread-root","runtime_id":"source","conversation_id":"conversation","sender_id":"sender"})).await;
+    f.success("files/write",json!({"runtime_id":"source","path":"result","content_base64":"eA==","create_parents":false})).await;
+    let cp = f
+        .success("checkpoint", json!({"runtime_id":"source"}))
+        .await;
+    f.success("close", json!({"runtime_id":"source"})).await;
+    let before = f.mutations();
+    assert!(!f
+        .post("files/read", json!({"runtime_id":"source","path":"result"}))
+        .await
+        .0
+        .is_success());
+    assert_eq!(before, f.mutations());
+    drop(daemon);
+    let mut newer = f.config["revisions"][0].clone();
+    newer["profile"]["revision"] = json!("revision/B");
+    newer["profile"]["experiment_allowlist"][0]["profile_revision"] = json!("revision/B");
+    newer["profile"]["experimental_candidate_save"]["profile_revision"] = json!("revision/B");
+    f.config["revisions"].as_array_mut().unwrap().push(newer);
+    f.config["default_revision"] = json!("revision/B");
+    let _daemon = f.ready().await;
+    for id in ["loaded-first", "loaded-again"] {
+        f.success(
+            "load",
+            json!({"checkpoint_id":cp["checkpoint_id"],"runtime_id":id}),
+        )
+        .await;
+        f.success(
+            "exec",
+            json!({"runtime_id":id,"command":["true"],"timeout_ms":1000}),
+        )
+        .await;
+        f.success("close", json!({"runtime_id":id})).await;
+    }
+    let db = rusqlite::Connection::open(f.root.path().join("data/xgovernor.db")).unwrap();
+    let original:u64=db.query_row("SELECT count(*) FROM joint_sessions WHERE runtime_id IN ('loaded-first','loaded-again') AND json_extract(body,'$.execution_backing.binding.configuration_revision')='revision/A'",[],|r|r.get(0)).unwrap();
+    assert_eq!(original, 2);
+}

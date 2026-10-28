@@ -666,7 +666,8 @@ async fn main() {
                 HashMap::new(),
                 assembly.router.clone(),
             )
-            .with_joint_lifecycle(assembly.router.clone()),
+            .with_joint_lifecycle(assembly.router.clone())
+            .with_experimental_joint_checkpoint(assembly.candidate_checkpoints),
         );
     }
     let application = SessionApplication::with_runtime_registry(

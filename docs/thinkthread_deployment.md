@@ -8,9 +8,10 @@ only; tenant requests cannot open this Host-backed runtime.
 
 This assembly uses the pinned alpha13 Management SDK and matching ARM64 release.
 It does not declare isolation, trusted token usage, hard policy, candidate or
-production readiness. Checkpoint/load enablement is separate; this deployment
-currently refuses candidate permits and leaves the experimental registration
-switch off.
+production readiness. Checkpoint/load enablement is separate and requires an
+explicit administrator-provisioned `profile.experimental_candidate_save` permit.
+Without a permit the experimental registration switch stays off; a permit also
+has to pass the per-request candidate admission checks.
 
 The deployment JSON has these required fields:
 
@@ -26,7 +27,7 @@ The deployment JSON has these required fields:
 Each revision contains `profile` (`ExecutionProfile`), `manifest`
 (`DeploymentManifest`), `management`, `create` (the public SDK create request),
 `root_timeout_ms`, `endside_executable`, and `endside_sha256`. `create` must select
-the built-in `xiaoo` profile, the exact `agent.executableOverride`, a configuration
+the built-in `xiaoo` profile and a configuration
 directory containing `config.toml`, and the fixed exclusive Fs. Provision the
 native xiaoO model configuration and registered provider before starting the
 server. Secrets remain in the environment, never in the profile or manifest. Nonempty
@@ -34,6 +35,26 @@ server. Secrets remain in the environment, never in the profile or manifest. Non
 be forwarded into the selected Host environment. Bearer replacements from SIGHUP
 and tenant administration enter the protection set before activation; previous
 values remain protected for persisted content, diagnostics and audit output.
+
+For an ordinary Host deployment without `candidate_startup`, `create.agent` must
+include the exact `executableOverride` matching `endside_executable`. Candidate
+revisions use the unmodified built-in Profile selector, without that override;
+the existing matching `profile.candidate_startup` and `manifest.candidate_startup`
+freeze the native config, Profile source and endside executable with their hashes.
+The startup executable and hash must match the deployment endside fields.
+
+The candidate permit uses `ExperimentalCandidateSavePermitV1`: `approval_ref`,
+`principal`, `tenant_key` (the admin owner `admin`), `profile_revision`,
+`release_ref`, `expires_at_ms`, `environment_scope`
+(`workspace_files_and_agent_session`), `policy` and its `policy_digest`.
+Loading additionally requires `allow_load: true`. The existing research admission
+and startup evidence checks still apply; a permit does not add public capability
+claims. Budget for retained candidates and unconsumed proof cleanup, including
+recovery reserves. Restart with every original revision before recovery starts;
+a newer default does not replace a candidate's original permit or inputs.
+Closing a Session uses the existing joint close lifecycle. Candidate/proof holds
+may retain its native Root; candidate deletion remains subject to the existing
+reference protection and supported cleanup operations.
 
 `management` supplies `host_executable`, `state_root`, `runtime_root`,
 `config_root`, `cache_root`, `working_directory`, `fs_root`, `home_directory`,

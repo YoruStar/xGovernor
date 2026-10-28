@@ -109,6 +109,7 @@ impl Deployment {
 pub struct Assembly {
     pub router: Arc<ProfileRouter>,
     pub provider_ledger_path: PathBuf,
+    pub candidate_checkpoints: bool,
     provider_owner: Arc<ProviderOwner>,
 }
 
@@ -133,6 +134,10 @@ fn assemble(
     if deployment.revisions.is_empty() {
         return Err("revisions".into());
     }
+    let candidate_checkpoints = deployment
+        .revisions
+        .iter()
+        .any(|r| r.profile.experimental_candidate_save.is_some());
     let mut revisions = Vec::new();
     let mut endsides = Vec::new();
     let mut resources = BTreeSet::new();
@@ -140,10 +145,6 @@ fn assemble(
     for revision in deployment.revisions {
         if revision.profile.tt_profile_ref != "xiaoo" {
             return Err("tt_profile_ref".into());
-        }
-        // Candidate enablement is independent of the ordinary Host deployment.
-        if revision.profile.experimental_candidate_save.is_some() {
-            return Err("experimental_candidate_save".into());
         }
         if !revision.create.agent_args.is_empty() {
             return Err("create.agentArgs".into());
@@ -153,10 +154,18 @@ fn assemble(
         let endside = std::fs::read(&revision.endside_executable)
             .map_err(|_| "endside_executable".to_string())?;
         let template = serde_json::to_value(&revision.create).map_err(|_| "create".to_string())?;
-        if host_bytes_digest(&endside) != revision.endside_sha256
-            || template["agent"]["executableOverride"].as_str()
-                != revision.endside_executable.to_str()
-        {
+        let endside_matches = match &revision.profile.candidate_startup {
+            Some(startup) => {
+                startup.agent_executable == revision.endside_executable
+                    && startup.agent_sha256 == revision.endside_sha256
+                    && template["agent"].get("executableOverride").is_none()
+            }
+            None => {
+                template["agent"]["executableOverride"].as_str()
+                    == revision.endside_executable.to_str()
+            }
+        };
+        if host_bytes_digest(&endside) != revision.endside_sha256 || !endside_matches {
             return Err("endside_sha256/executableOverride".into());
         }
         endsides.push((revision.profile.revision.clone(),serde_json::json!({"executable":revision.endside_executable,"sha256":revision.endside_sha256})));
@@ -253,6 +262,7 @@ fn assemble(
     .map_err(|_| "deployment_profiles".to_string())?;
     Ok(Assembly {
         router,
+        candidate_checkpoints,
         provider_ledger_path: ledger,
         provider_owner: Arc::new(provider_owner),
     })
