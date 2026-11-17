@@ -27,19 +27,14 @@ class SourceLock:
 
 
 def default_tasks_dir() -> Path:
-    """zsoft-l1 tasks/ 目录：环境变量优先，其次仓库内相对路径。"""
-    explicit = os.environ.get("ZSOFT_TASKS_DIR")
-    if explicit:
-        return Path(explicit).resolve()
-    candidate = Path(__file__).resolve().parents[5] / "muyuan-sec" / "benchmarks" / "vulnerability" / "zsoft-l1" / "tasks"
-    if candidate.is_dir():
-        return candidate
-    candidate2 = Path("/home/lcy/muyuan-sec/benchmarks/vulnerability/zsoft-l1/tasks")
-    if candidate2.is_dir():
-        return candidate2
-    raise RuntimeError(
-        "cannot locate zsoft-l1 tasks; set ZSOFT_TASKS_DIR to the tasks/ directory"
-    )
+    """Locate the external zsoft-l1 tasks through explicit configuration."""
+    explicit = os.environ.get("ZSOFT_TASKS_DIR", "").strip()
+    if not explicit:
+        raise RuntimeError("set ZSOFT_TASKS_DIR to the zsoft-l1 tasks/ directory")
+    directory = Path(explicit).expanduser().resolve()
+    if not directory.is_dir():
+        raise RuntimeError(f"ZSOFT_TASKS_DIR is not a directory: {directory}")
+    return directory
 
 
 def _load_source_lock(task_root: Path, bench_root: Path) -> SourceLock | None:

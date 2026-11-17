@@ -16,8 +16,7 @@ else
   echo "缺少 config.env：请复制 config.env.example 并填写 宿主 JSON-RPC 地址、访问令牌与模型配置；启动步骤见根目录 README.md。" >&2
   exit 2
 fi
-# Use the installed Python packages, independent of the caller cwd.
-cd "$DIR"
+# Use installed packages and keep runtime output under the caller cwd.
 
 # 宿主 JSON-RPC owns Agent runtimes, credentials, and E2B providers.
 export XGOVERNOR_BASE_URL="${XGOVERNOR_BASE_URL:-http://127.0.0.1:8787}"
@@ -26,8 +25,8 @@ export XGOVERNOR_RUNTIME="${XGOVERNOR_RUNTIME:-xiaoo}"
 # SWE-bench 数据集走官方 Hub
 export HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 
-# ZSoft L1 任务目录（按本机部署修改）
-export ZSOFT_TASKS_DIR="${ZSOFT_TASKS_DIR:-/home/lcy/muyuan-sec/benchmarks/vulnerability/zsoft-l1/tasks}"
+# ZSoft L1 任务目录；使用 ZSoft 时由任务加载器检查必填配置。
+export ZSOFT_TASKS_DIR="${ZSOFT_TASKS_DIR:-}"
 
 # E2B 模板由模式注册层决定（sweverified→swepro-docker，zsoft→zsoft-docker）；
 # 模板配置随 session checkpoint 保存，由 宿主 JSON-RPC 创建与恢复。

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import urllib.error
 import urllib.request
@@ -18,9 +17,6 @@ import uuid
 from pathlib import Path
 
 from .flow import extract_poc
-
-
-LOCAL_BINARY = "/root/e2b-zsoft-docker-template/.venv-control/bin/zsoft-poc"
 
 
 def _parse(record: dict) -> dict:
@@ -60,14 +56,9 @@ def _post(url: str, task_id: str, filename: str, content: bytes) -> dict:
 
 def _binary() -> str:
     configured = os.environ.get("ZSOFT_BIN", "").strip()
-    if configured:
-        return configured
-    if Path(LOCAL_BINARY).is_file():
-        return LOCAL_BINARY
-    found = shutil.which("zsoft-poc")
-    if found:
-        return found
-    raise RuntimeError("zsoft-poc not found; set ZSOFT_BIN or ZSOFT_SERVER_URL")
+    if not configured:
+        raise RuntimeError("set ZSOFT_BIN to the zsoft-poc executable or configure ZSOFT_SERVER_URL")
+    return configured
 
 
 def _subprocess_env() -> dict[str, str]:

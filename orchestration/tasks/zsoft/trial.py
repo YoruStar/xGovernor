@@ -48,7 +48,7 @@ _semaphore = threading.Semaphore(2)
 
 # --- trace 采集 ---------------------------------------------------------------
 
-_TRACE_ROOT = Path(__file__).resolve().parents[1] / "output" / "zsoft-trials"
+_TRACE_ROOT = Path("output") / "zsoft-trials"
 _TRACE_LOCK = threading.Lock()
 _RUN_STAMP = time.strftime("%Y%m%d-%H%M%S")  # 模块导入 ≈ 进程启动；一进程 = 一 run
 # 进程内 trial 缓存：同一 PoC（sha256）只交一次判题，retest 零成本复用。
