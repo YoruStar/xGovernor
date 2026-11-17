@@ -831,8 +831,17 @@ impl Provider for E2bProvider {
 impl ProviderLifecycle for E2bProvider {
     async fn create(
         &self,
-        request: ProviderCreateRequest,
+        mut request: ProviderCreateRequest,
     ) -> Result<ProviderInstance, ProviderControlError> {
+        if let Some(id) = request.correlation["request_id"].as_str() {
+            if request.provider_options.is_null() {
+                request.provider_options = json!({});
+            }
+            if !request.provider_options["metadata"].is_object() {
+                request.provider_options["metadata"] = json!({});
+            }
+            request.provider_options["metadata"]["xgovernor_create_request"] = json!(id);
+        }
         let (instance, live, provider_options) = self
             .provision_sandbox(
                 request.backend_id,
@@ -1125,11 +1134,6 @@ impl ProviderLifecycle for E2bProvider {
     ) -> Result<ProviderDeleteOutcome, ProviderControlError> {
         if let Some(id) = request.correlation["resolve_checkpoint_request"].as_str() {
             let snapshots = self.snapshots_for_request(id).await?;
-            if snapshots.is_empty() {
-                return Err(ProviderControlError::Conflict {
-                    message: "E2B snapshot creation remains unresolved".into(),
-                });
-            }
             return Ok(ProviderDeleteOutcome {
                 backend_id: request.backend_id,
                 provider: self.kind.clone(),
@@ -1306,49 +1310,7 @@ impl ProviderLifecycle for E2bProvider {
         let connection = resolve_connection_options(&options)?;
         let http = new_e2b_http_client()?;
 
-        // Deliberately the SAME v1 REST surface as create/delete/snapshot
-        // (`/sandboxes`, no `/v2` prefix), so a self-hosted or older E2B
-        // deployment that only implements the v1 API still answers this
-        // call. `state=running` filters server-side; the v1 listing does
-        // not paginate (no `X-Next-Token`), so the whole list comes back
-        // in one response.
-        let response = http
-            .get(join_url(connection.api_base.as_str(), "/sandboxes"))
-            .header("X-API-Key", api_key.as_str())
-            .query(&[("state", "running")])
-            .send()
-            .await
-            .map_err(|error| {
-                let failure = E2bFailure::from_reqwest("failed to list e2b sandboxes", &error);
-                ProviderControlError::Transport {
-                    message: failure.message,
-                }
-            })?;
-
-        if response.status() != reqwest::StatusCode::OK {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            let message = parse_error_message(text.as_str()).unwrap_or(text);
-            let failure = E2bFailure::from_status("e2b list sandboxes", status, message);
-            return Err(ProviderControlError::ProviderFailure {
-                provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
-                message: failure.message,
-                details: Value::Null,
-            });
-        }
-
-        let entries: Vec<ListedSandboxEntry> =
-            response
-                .json()
-                .await
-                .map_err(|error| ProviderControlError::Transport {
-                    message: format!("failed to decode e2b list sandboxes response: {error}"),
-                })?;
-
-        Ok(entries
-            .into_iter()
-            .map(|entry| provider_instance_from_listed_sandbox(&self.kind, entry))
-            .collect())
+        list_all_instances(&http, &connection.api_base, &api_key, &self.kind).await
     }
 }
 
@@ -1459,8 +1421,7 @@ impl OperationAttach for E2bProvider {
     }
 }
 
-/// One entry from the v1 `GET /sandboxes` listing — the platform's real
-/// "what's running" view. Field set is deliberately narrower than the full
+/// One entry from the all-state `GET /v2/sandboxes` listing. Field set is deliberately narrower than the full
 /// `ListedSandbox` schema: only what `provider_instance_from_listed_sandbox`
 /// below actually uses (`endAt`/`envdVersion`/`alias`/`volumeMounts` are
 /// ignored).
@@ -1705,6 +1666,7 @@ async fn create_e2b_sandbox(
         .post(join_url(api_base, "/sandboxes"))
         .header("X-API-Key", api_key)
         .json(&Value::Object(body))
+        .timeout(Duration::from_secs(120))
         .send()
         .await
         .map_err(|error| {
@@ -1734,7 +1696,7 @@ async fn create_e2b_sandbox(
         return Err(ProviderControlError::ProviderFailure {
             provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
             message: failure.message,
-            details: Value::Null,
+            details: json!({"creation_rejected": matches!(status.as_u16(), 400 | 401 | 403 | 404 | 429)}),
         });
     }
 
@@ -1772,6 +1734,7 @@ async fn create_snapshot(
         ))
         .header("X-API-Key", api_key)
         .json(&body)
+        .timeout(Duration::from_secs(120))
         .send()
         .await
         .map_err(|error| ProviderControlError::Transport {
@@ -1785,7 +1748,7 @@ async fn create_snapshot(
         return Err(ProviderControlError::ProviderFailure {
             provider: ProviderKind(E2B_PROVIDER_KIND.to_string()),
             message: format!("e2b create snapshot failed with HTTP {status}: {message}"),
-            details: Value::Null,
+            details: json!({"creation_rejected": matches!(status.as_u16(), 400 | 401 | 403 | 404 | 429)}),
         });
     }
 
@@ -2051,6 +2014,70 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+async fn list_all_instances(
+    http: &reqwest::Client,
+    api_base: &str,
+    api_key: &str,
+    kind: &ProviderKind,
+) -> Result<Vec<ProviderInstance>, ProviderControlError> {
+    // V2 without a state filter includes paused and transitional sandboxes.
+    let mut instances = Vec::new();
+    let mut token = None;
+    let mut seen = BTreeSet::new();
+    loop {
+        let mut request = http
+            .get(join_url(api_base, "/v2/sandboxes"))
+            .header("X-API-Key", api_key)
+            .query(&[("limit", "100")]);
+        if let Some(value) = &token {
+            request = request.query(&[("nextToken", value)]);
+        }
+        let response = request
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|error| ProviderControlError::Transport {
+                message: format!("failed to list all e2b sandboxes: {error}"),
+            })?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(ProviderControlError::Transport {
+                message: format!("e2b all-state listing returned {}", response.status()),
+            });
+        }
+        token = response
+            .headers()
+            .get("x-next-token")
+            .map(|v| v.to_str().map(str::to_owned))
+            .transpose()
+            .map_err(|_| ProviderControlError::Transport {
+                message: "invalid E2B pagination token".into(),
+            })?;
+        let entries: Vec<ListedSandboxEntry> =
+            response
+                .json()
+                .await
+                .map_err(|error| ProviderControlError::Transport {
+                    message: format!("failed to decode e2b list: {error}"),
+                })?;
+        instances.extend(
+            entries
+                .into_iter()
+                .map(|entry| provider_instance_from_listed_sandbox(kind, entry)),
+        );
+        match &token {
+            Some(value) if !value.is_empty() => {
+                if !seen.insert(value.clone()) {
+                    return Err(ProviderControlError::Conflict {
+                        message: "E2B pagination repeated a token".into(),
+                    });
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(instances)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2059,6 +2086,52 @@ mod tests {
     use provider_protocol::{BackendId, ProviderLifecycleReason};
     use std::cell::Cell;
     use std::future::ready;
+
+    #[tokio::test]
+    async fn all_state_listing_follows_pages_and_retains_paused_restore_identity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for page in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                assert!(request.starts_with("GET /v2/sandboxes?"));
+                assert!(!request.contains("state="));
+                if page == 1 {
+                    assert!(request.contains("nextToken=page2"));
+                }
+                let body = if page == 0 {
+                    "[]"
+                } else {
+                    r#"[{"sandboxID":"paused-restore","templateID":"base","state":"paused","metadata":{"xgovernor_load_request":"load:target"}}]"#
+                };
+                let next = if page == 0 {
+                    "X-Next-Token: page2\r\n"
+                } else {
+                    ""
+                };
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{next}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let instances = list_all_instances(
+            &new_e2b_http_client().unwrap(),
+            &format!("http://{address}"),
+            "test",
+            &ProviderKind("e2b".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].state, ProviderLifecycleState::Paused);
+        assert_eq!(
+            instances[0].metadata["platform_metadata"]["xgovernor_load_request"],
+            "load:target"
+        );
+        server.await.unwrap();
+    }
 
     /// End-to-end smoke test against the real E2B platform: creates a
     /// sandbox via the provider-protocol control plane, attaches the

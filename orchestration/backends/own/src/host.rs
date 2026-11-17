@@ -53,7 +53,7 @@ impl OwnBackend {
                     && matches!(backend.run_live(), Ok(false))
                 {
                     if backend
-                        .reclaim_resources(Duration::from_secs(30))
+                        .reclaim_resources(Duration::from_secs(30), true)
                         .await
                         .is_ok_and(|r| r.status == ReclaimStatus::Complete)
                     {
@@ -277,9 +277,13 @@ if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): rais
         );
         Ok(remaining)
     }
-    async fn reclaim_resources(&self, budget: Duration) -> BackendResult<RunReclaimed> {
+    async fn reclaim_resources(
+        &self,
+        budget: Duration,
+        expired_only: bool,
+    ) -> BackendResult<RunReclaimed> {
         let _serial = self.0.reclaim_gate.lock().await;
-        let mut lease = self
+        let lease = self
             .0
             .store
             .get::<LeaseRecord>("lease", "run")?
@@ -287,18 +291,28 @@ if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): rais
                 expires_at: chrono::Utc::now().to_rfc3339(),
                 reclaiming: true,
             });
-        lease.reclaiming = true;
-        self.0.store.put("lease", "run", &lease)?;
+        if expired_only && self.run_live()? {
+            return Ok(RunReclaimed {
+                status: ReclaimStatus::Unknown,
+                remaining: self.remaining_resources().await?,
+                message: "run lease was renewed".into(),
+            });
+        }
         let deadline = tokio::time::Instant::now() + budget;
-        let _gate = match tokio::time::timeout_at(deadline, self.0.run_gate.write()).await {
-            Ok(gate) => gate,
-            Err(_) => {
-                return Ok(RunReclaimed {
-                    status: ReclaimStatus::Unknown,
-                    remaining: self.remaining_resources().await?,
-                    message: "in-flight mutations have not stopped".into(),
-                })
-            }
+        let Some(_gate) = lock_reclamation(
+            &self.0.store,
+            &self.0.run_gate,
+            &lease,
+            expired_only,
+            deadline,
+        )
+        .await?
+        else {
+            return Ok(RunReclaimed {
+                status: ReclaimStatus::Unknown,
+                remaining: self.remaining_resources().await?,
+                message: "in-flight mutations have not stopped or run lease changed".into(),
+            });
         };
         let mut message = String::new();
         loop {
@@ -331,7 +345,7 @@ if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): rais
         let budget = Duration::from_millis(r.context.call.timeout_ms.saturating_sub(100));
         match self
             .mutation(&r.context, "host.reclaim_run", &r, async move {
-                b.reclaim_resources(budget)
+                b.reclaim_resources(budget, false)
                     .await
                     .map(MutationResult::ReclaimRun)
             })
@@ -611,5 +625,84 @@ impl Drop for Destination {
         unsafe {
             libc::unlinkat(self.directory.as_raw_fd(), self.temporary.as_ptr(), 0);
         }
+    }
+}
+
+// Renewals hold a read guard through their durable write. Check only after all
+// admitted mutations have stopped, and mark reclamation under the same gate.
+async fn lock_reclamation<'a>(
+    store: &store::Store,
+    gate: &'a RwLock<()>,
+    expected: &LeaseRecord,
+    expired_only: bool,
+    deadline: tokio::time::Instant,
+) -> BackendResult<Option<tokio::sync::RwLockWriteGuard<'a, ()>>> {
+    let Ok(guard) = tokio::time::timeout_at(deadline, gate.write()).await else {
+        return Ok(None);
+    };
+    if let Some(current) = store.get::<LeaseRecord>("lease", "run")? {
+        if current.reclaiming != expected.reclaiming
+            || current.expires_at != expected.expires_at
+            || (expired_only
+                && !current.reclaiming
+                && chrono::DateTime::parse_from_rfc3339(&current.expires_at)
+                    .is_ok_and(|expiry| expiry > chrono::Utc::now()))
+        {
+            return Ok(None);
+        }
+    }
+    store.put(
+        "lease",
+        "run",
+        &LeaseRecord {
+            expires_at: expected.expires_at.clone(),
+            reclaiming: true,
+        },
+    )?;
+    Ok(Some(guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn renewal_while_reclamation_waits_cancels_stale_cleanup() {
+        let store = store::Store::open(Path::new(":memory:")).unwrap();
+        let gate = RwLock::new(());
+        let expired = LeaseRecord {
+            expires_at: (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339(),
+            reclaiming: false,
+        };
+        store.put("lease", "run", &expired).unwrap();
+        let held = gate.read().await;
+        let mut reclaim = Box::pin(lock_reclamation(
+            &store,
+            &gate,
+            &expired,
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(reclaim.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let renewed = LeaseRecord {
+            expires_at: (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(),
+            reclaiming: false,
+        };
+        store.put("lease", "run", &renewed).unwrap();
+        drop(held);
+        assert!(
+            reclaim.await.unwrap().is_none(),
+            "stale reclamation must not enter cleanup"
+        );
+        assert!(
+            !store
+                .get::<LeaseRecord>("lease", "run")
+                .unwrap()
+                .unwrap()
+                .reclaiming
+        );
     }
 }

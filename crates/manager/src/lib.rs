@@ -355,7 +355,10 @@ impl InstanceManager {
         owner_ref: String,
         provider_options: Value,
     ) -> Result<ProviderInstance, ProviderControlError> {
-        let request_id = uuid::Uuid::new_v4().to_string();
+        let request_id = provider_options["metadata"]["xgovernor_create_request"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut attempt = 0u32;
         let mut delay = self.config.retry.base_delay;
         loop {
@@ -381,7 +384,11 @@ impl InstanceManager {
             match outcome {
                 Ok(instance) => return Ok(instance),
                 Err(error) => {
-                    if attempt >= self.config.retry.max_attempts || !is_retryable(&error) {
+                    if (self.kind.0 == "e2b"
+                        && provider_options["metadata"]["xgovernor_create_request"].is_string())
+                        || attempt >= self.config.retry.max_attempts
+                        || !is_retryable(&error)
+                    {
                         return Err(error);
                     }
                     tracing::warn!(
@@ -739,23 +746,40 @@ impl InstanceManager {
         {
             return Ok(Some(entry.instance));
         }
-        let request = format!("load:{runtime_id}");
+        self.pending_correlated_instance("xgovernor_load_request", &format!("load:{runtime_id}"))
+            .await
+    }
+
+    pub async fn pending_created_instance(
+        &self,
+        runtime_id: &str,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        if self.kind.0 != "e2b" {
+            return Ok(None);
+        }
+        self.pending_correlated_instance(
+            "xgovernor_create_request",
+            &format!("create:{runtime_id}"),
+        )
+        .await
+    }
+
+    async fn pending_correlated_instance(
+        &self,
+        metadata_key: &str,
+        request: &str,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
         let instances = self.lifecycle.list_instances().await?;
-        let mut matching = instances.into_iter().filter(|i| {
-            i.metadata["platform_metadata"]["xgovernor_load_request"].as_str()
-                == Some(request.as_str())
-        });
-        let instance = matching
-            .next()
-            .ok_or_else(|| ProviderControlError::Conflict {
-                message: "E2B restore creation remains unresolved".into(),
-            })?;
+        let mut matching = instances
+            .into_iter()
+            .filter(|i| i.metadata["platform_metadata"][metadata_key].as_str() == Some(request));
+        let instance = matching.next();
         if matching.next().is_some() {
             return Err(ProviderControlError::Conflict {
                 message: "multiple E2B resources match the restore identity".into(),
             });
         }
-        Ok(Some(instance))
+        Ok(instance)
     }
 
     /// Delete only an identity already persisted by the owning restore intent.
