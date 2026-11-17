@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use orchestration_contract::execution::{BackendCapabilities, Isolation, NetworkPolicy};
+use orchestration_contract::execution::{
+    BackendCapabilities, EnvironmentRef, Isolation, NetworkPolicy, RootDescription, WorkspaceSource,
+};
 use orchestration_contract::run::{BackendKind, BackendSelection, CodeSource, StartRequest};
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +16,16 @@ pub struct Configuration {
     pub runs_dir: PathBuf,
     pub algorithms_dir: PathBuf,
     pub models: BTreeMap<String, ModelDescriptor>,
+    #[serde(default)]
+    pub backends: Vec<BackendDescriptor>,
+    #[serde(default = "default_tasks")]
+    pub tasks: BTreeMap<String, TaskDescriptor>,
+    #[serde(default = "default_lease")]
+    pub lease_ttl_ms: u64,
+    #[serde(default = "default_export_limit")]
+    pub export_max_bytes: u64,
+    /// Distribution root containing plugins/opencode and skills/mcts.
+    pub package_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +50,14 @@ impl Configuration {
             if entry.is_relative() {
                 *entry = parent.join(&entry);
             }
+        }
+        if let Some(directory) = &mut config.package_directory {
+            if directory.is_relative() {
+                *directory = parent.join(&directory);
+            }
+        }
+        if config.lease_ttl_ms < 300 {
+            return Err("lease ttl must be at least 300ms".into());
         }
         Ok(config)
     }
@@ -116,5 +136,109 @@ pub fn network_policy(
             _ => Err("task has no registered network default; specify a policy".into()),
         },
         _ => Err("code source requires an explicit network policy".into()),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendDescriptor {
+    pub kind: BackendKind,
+    pub driver: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDescriptor {
+    /// Image naming pattern with {reference} replaced by the task instance ID.
+    pub image: String,
+    pub working_directory: String,
+    pub default_network_policy: NetworkPolicy,
+    #[serde(default)]
+    pub instances: BTreeMap<String, GitWorkspace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitWorkspace {
+    pub repository: String,
+    pub commit: String,
+}
+
+fn default_lease() -> u64 {
+    30_000
+}
+fn default_export_limit() -> u64 {
+    256 * 1024 * 1024
+}
+fn default_tasks() -> BTreeMap<String, TaskDescriptor> {
+    [
+        (
+            "swe_bench",
+            "swebench/sweb.eval.x86_64.{reference}:latest",
+            NetworkPolicy::Offline,
+        ),
+        (
+            "deepswe",
+            "deepswe/{reference}:latest",
+            NetworkPolicy::AllowInternet,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, image, policy)| {
+        (
+            name.into(),
+            TaskDescriptor {
+                image: image.into(),
+                working_directory: "/testbed".into(),
+                default_network_policy: policy,
+                instances: BTreeMap::new(),
+            },
+        )
+    })
+    .collect()
+}
+
+impl Configuration {
+    pub fn root_description(&self, request: &StartRequest) -> Result<RootDescription> {
+        let (environment, workspace, working_directory) = match &request.code_source {
+            CodeSource::Snapshot { state_id } => (
+                EnvironmentRef::Template("existing-snapshot".into()),
+                WorkspaceSource::Snapshot {
+                    state_id: state_id.clone(),
+                },
+                "/testbed".into(),
+            ),
+            CodeSource::Task { task, reference } => {
+                let task = self
+                    .tasks
+                    .get(task)
+                    .ok_or("task description is not configured")?;
+                let source = task
+                    .instances
+                    .get(reference)
+                    .ok_or("task repository and immutable commit are not configured")?;
+                if source.commit.len() != 40
+                    || !source.commit.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("task commit must be a full immutable Git SHA".into());
+                }
+                (
+                    EnvironmentRef::Image(task.image.replace("{reference}", reference)),
+                    WorkspaceSource::Git {
+                        repository: source.repository.clone(),
+                        commit: source.commit.clone(),
+                    },
+                    task.working_directory.clone(),
+                )
+            }
+            CodeSource::WorkspacePackage { .. } => {
+                return Err("workspace upload is unsupported".into())
+            }
+        };
+        Ok(RootDescription {
+            environment,
+            workspace,
+            working_directory,
+            network_policy: request.config.network_policy,
+        })
     }
 }

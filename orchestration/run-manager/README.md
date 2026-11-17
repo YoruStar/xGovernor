@@ -1,11 +1,13 @@
-# Run records and admission
+# Run management
 
 `RunManager` implements the five typed `RunClient` actions used by the MCP
 adapter. It provides durable admission, start-key deduplication, budget approval,
 capability admission, cancellation requests, event cursors and terminal records.
-It does not launch a worker or provide an execution backend. An accepted record
-must be claimed by a separately attached worker within 30 seconds, otherwise a
-query records it as interrupted. This library alone is not a runnable service.
+`service::Service` durably accepts a run and launches a detached worker using
+the assembled executable. `worker::execute` claims it and runs the configured
+algorithm over stdio. An unclaimed run becomes interrupted after 30 seconds.
+The backend is injected as an ExecutionBackend; the library does not implement
+a production backend.
 
 SQLite WAL with full synchronous commits is authoritative. Each run has a
 directory containing `config.json`, `state.json`, `usage.json`, `events.jsonl`
@@ -55,3 +57,58 @@ or passed into an algorithm. No legacy environment or `config.env` is read.
 
 The original session host continues to use its own configuration. This library
 does not modify that host or offer compatibility environment aliases.
+
+## Execution
+
+The worker establishes a backend lease before root provisioning, renews at one
+third of `lease_ttl_ms`, and fails execution if renewal cannot be confirmed.
+Backend-owned expiry handles orphan resources after worker disappearance.
+A backend lacking leases must omit the capability; runs requiring
+`renew_run_lease` are rejected at admission. Runs explicitly permitting such a
+backend receive no orphan guarantee from the manager. Reclamation waits for
+backend-confirmed job stop; unknown/failed cleanup retains `execution.json`
+resource and operation identities plus `cleanup.json`. Cancellation becomes
+effective only after the algorithm is stopped and backend cleanup is complete.
+
+Algorithms run as `python3 -u <algorithms_dir>/<namespace>/__main__.py` with a
+cleared environment and bounded newline JSON frames. The worker negotiates
+`mcts.rpc.v1`, starts the algorithm, dispatches authorized run-owned host calls,
+publishes job terminal notifications after receipts, and deduplicates job usage.
+Calls have a maximum 1000ms deadline. Mutation intents are journaled before
+dispatch; uncertain outcomes are reconciled with the same identity. Unresolved
+operations stay journaled through cleanup. The algorithm process group is
+stopped before recording a terminal. Linux parent-death signaling also stops
+the algorithm leader when its worker is killed.
+
+Budget time starts at worker claim. Limits stop new execution admission and
+request algorithm cancellation; the worker allows a bounded two-second stop
+window and records budget exhaustion without inventing scores. Completed job
+usage is summed once; empty usage is unavailable rather than evidence of zero
+model use. In-flight tail usage is retained when reported before cleanup.
+
+Selection payloads are preserved in `selection.json`. A selected branch or
+snapshot must be owned by this run; snapshots are forked using the recorded
+network policy for diff/export. `workspace.tar`, `workspace-summary.json`,
+`selected.patch` and event records remain in the run directory after backend
+reclamation. Files are never applied to a caller workspace. Artifact IDs are
+relative names scoped to the returned run ID, not arbitrary host paths.
+
+## Task root configuration
+
+The initial task descriptions live in `tasks` in the unified configuration.
+Defaults are `swe_bench` with image
+`swebench/sweb.eval.x86_64.{reference}:latest`, `/testbed`, offline, and `deepswe`
+with image `deepswe/{reference}:latest`, `/testbed`, internet allowed. Deployments
+can replace these image naming rules. Each `instances.<reference>` supplies
+`repository` and full immutable Git `commit`; missing task data fails preparation.
+The independent task layer will supply these descriptions later. Snapshot
+sources use the backend's `existing-snapshot` template reference. Package upload
+is reserved and unsupported.
+
+Additional configuration fields are `backends` (kind and assembled driver),
+`lease_ttl_ms` (default 30000, minimum 300), `export_max_bytes` (default 256 MiB),
+optional `package_directory`, and `tasks`. Named model descriptors remain on the
+host side; the backend assembly is responsible for resolving `credential_ref`
+and injecting credentials into its Agent adapter. No model credential is sent
+to the algorithm or workspace. This distribution has no production backend
+assembly until the own-backend integration is linked.

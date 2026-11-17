@@ -1,0 +1,747 @@
+//! Run-owned stdio algorithm process and execution dispatch.
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use orchestration_contract::event::{EventPayload, EventSource};
+use orchestration_contract::execution::*;
+use orchestration_contract::rpc::*;
+use orchestration_contract::run::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::os::unix::process::CommandExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+
+use crate::config::Configuration;
+use crate::store::{atomic_json, atomic_write};
+use crate::{Result, RunManager, Usage};
+
+const CALL_MS: u64 = 1000;
+const MAX_LINE: u64 = 1024 * 1024;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Resources {
+    states: BTreeSet<String>,
+    branches: BTreeSet<String>,
+    jobs: BTreeMap<String, bool>,
+    operations: BTreeMap<String, OperationIdentity>,
+}
+
+struct Worker<'a> {
+    manager: &'a RunManager,
+    config: &'a Configuration,
+    request: StartRequest,
+    backend: Arc<dyn ExecutionBackend>,
+    run_id: String,
+    directory: PathBuf,
+    resources: Resources,
+    usage: Usage,
+    sequence: u64,
+    next_key: u64,
+    last_renewal: Instant,
+    root: String,
+}
+
+/// Called only in the detached worker. A failed durable claim means another
+/// worker already owns this run; no backend resources have been created yet.
+pub async fn execute(
+    manager: &RunManager,
+    config: &Configuration,
+    backend: Arc<dyn ExecutionBackend>,
+    run_id: &str,
+) -> Result<()> {
+    let request = match manager.claim(run_id) {
+        Ok(request) => request,
+        Err(_) => return Ok(()),
+    };
+    let mut worker = Worker {
+        manager,
+        config,
+        request,
+        backend,
+        run_id: run_id.into(),
+        directory: manager.run_directory(run_id)?,
+        resources: Resources::default(),
+        usage: Usage::default(),
+        sequence: 0,
+        next_key: 0,
+        last_renewal: Instant::now(),
+        root: String::new(),
+    };
+    let outcome = worker.run().await;
+    let mut result = None;
+    let mut status = RunStatus::Failed;
+    match outcome {
+        Ok((state, value)) => {
+            status = state;
+            result = Some(value);
+        }
+        Err(error) => {
+            manager.fail(run_id, error.to_string())?;
+        }
+    }
+    // No algorithm process remains at this point. Backend reclamation is the
+    // authority for job stop and resource release, including unknown mutations.
+    let cleanup = worker.cleanup().await;
+    if manager
+        .result_run(ResultRequest {
+            run_id: run_id.into(),
+        })?
+        .run
+        .status
+        == RunStatus::Cancelling
+    {
+        if result.is_none() {
+            result = Some(stopped_result("user_cancelled"));
+        }
+        status = if cleanup == CleanupStatus::Complete {
+            RunStatus::Cancelled
+        } else {
+            RunStatus::Failed
+        };
+    }
+    manager.finish(run_id, status, cleanup, result)
+}
+
+impl Worker<'_> {
+    fn context(&self) -> CallContext {
+        CallContext {
+            plugin_id: self.request.config.algorithm.namespace.clone(),
+            run_id: self.run_id.clone(),
+            timeout_ms: CALL_MS,
+        }
+    }
+
+    fn mutation(&mut self, name: &str) -> MutationContext {
+        self.next_key += 1;
+        MutationContext {
+            call: self.context(),
+            idempotency_key: format!("manager-{name}-{}", self.next_key),
+        }
+    }
+
+    fn persist(&self) -> Result<()> {
+        atomic_json(&self.directory.join("execution.json"), &self.resources)
+    }
+
+    fn event(&mut self, payload: EventPayload) -> Result<()> {
+        self.sequence += 1;
+        self.manager.record_event(
+            &self.run_id,
+            EventSource {
+                source: "executor".into(),
+                source_sequence: self.sequence,
+            },
+            payload,
+        )
+    }
+
+    async fn mutation_call<T: serde::Serialize, F: Future<Output = BackendResult<T>>>(
+        &mut self,
+        method: &str,
+        context: &MutationContext,
+        call: F,
+    ) -> Result<Value> {
+        let identity = OperationIdentity {
+            run_id: self.run_id.clone(),
+            method: method.into(),
+            idempotency_key: context.idempotency_key.clone(),
+        };
+        let key = format!("{method}:{}", context.idempotency_key);
+        self.resources
+            .operations
+            .insert(key.clone(), identity.clone());
+        self.persist()?;
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(context.call.timeout_ms), call).await;
+        let result = match outcome {
+            Ok(Ok(value)) => Ok(serde_json::to_value(value)?),
+            Ok(Err(BackendError::Rejected { code, message })) => {
+                Err(BackendError::Rejected { code, message })
+            }
+            unknown => {
+                let operation = match unknown {
+                    Ok(Err(BackendError::OutcomeUnknown { operation, .. }))
+                        if operation == identity =>
+                    {
+                        operation
+                    }
+                    _ => identity.clone(),
+                };
+                let resolution = tokio::time::timeout(
+                    Duration::from_millis(CALL_MS),
+                    self.backend.reconcile(self.context(), operation.clone()),
+                )
+                .await;
+                match resolution {
+                    Ok(Ok(OperationResolution::Succeeded(value))) => {
+                        // MutationResult's content is the original typed payload.
+                        Ok(serde_json::to_value(value)?["result"].clone())
+                    }
+                    Ok(Ok(OperationResolution::Rejected { code, message })) => {
+                        Err(BackendError::Rejected { code, message })
+                    }
+                    _ => Err(BackendError::OutcomeUnknown {
+                        operation,
+                        message: "mutation remains unresolved".into(),
+                    }),
+                }
+            }
+        };
+        if !matches!(result, Err(BackendError::OutcomeUnknown { .. })) {
+            self.resources.operations.remove(&key);
+        }
+        // Record new resource identities in the same journal update that removes
+        // the completed operation, before any reply is visible to the algorithm.
+        if let Ok(value) = &result {
+            if let Some(id) = value["state_id"].as_str() {
+                self.resources.states.insert(id.into());
+            }
+            if let Some(id) = value["branch_id"].as_str() {
+                self.resources.branches.insert(id.into());
+            }
+            if let Some(id) = value["job_id"].as_str() {
+                self.resources.jobs.entry(id.into()).or_insert(false);
+            }
+        }
+        self.persist()?;
+        result.map_err(Into::into)
+    }
+
+    async fn renew(&mut self) -> Result<()> {
+        if !self
+            .backend
+            .capabilities()
+            .capabilities
+            .contains(&Capability::RenewRunLease)
+        {
+            return Ok(());
+        }
+        let request = RenewRunLeaseRequest {
+            context: self.mutation("lease"),
+            ttl_ms: self.config.lease_ttl_ms,
+        };
+        let backend = self.backend.clone();
+        self.mutation_call(
+            "host.renew_run_lease",
+            &request.context.clone(),
+            backend.renew_run_lease(request),
+        )
+        .await?;
+        self.last_renewal = Instant::now();
+        Ok(())
+    }
+
+    async fn cleanup(&mut self) -> CleanupStatus {
+        let request = ReclaimRunRequest {
+            context: self.mutation("reclaim"),
+        };
+        let backend = self.backend.clone();
+        let outcome = self
+            .mutation_call(
+                "host.reclaim_run",
+                &request.context.clone(),
+                backend.reclaim_run(request),
+            )
+            .await;
+        match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
+            Ok(reclaimed) => {
+                let _ = atomic_json(&self.directory.join("cleanup.json"), &reclaimed);
+                match reclaimed.status {
+                    ReclaimStatus::Complete if reclaimed.remaining.is_empty() => {
+                        self.resources = Resources::default();
+                        let _ = self.persist();
+                        CleanupStatus::Complete
+                    }
+                    ReclaimStatus::Failed => CleanupStatus::Failed,
+                    _ => CleanupStatus::Unknown,
+                }
+            }
+            Err(error) => {
+                let _ = atomic_json(
+                    &self.directory.join("cleanup.json"),
+                    &json!({"status":"unknown","error":error.to_string()}),
+                );
+                CleanupStatus::Unknown
+            }
+        }
+    }
+
+    async fn run(&mut self) -> Result<(RunStatus, RunResult)> {
+        self.renew().await?;
+        let root = PrepareRootRequest {
+            context: self.mutation("root"),
+            root: self.config.root_description(&self.request)?,
+        };
+        let backend = self.backend.clone();
+        let snapshot: Snapshot = serde_json::from_value(
+            self.mutation_call(
+                "host.prepare_root",
+                &root.context.clone(),
+                backend.prepare_root(root),
+            )
+            .await?,
+        )?;
+        self.root = snapshot.state_id;
+        let entry = self
+            .config
+            .algorithm_entry(&self.request.config.algorithm.namespace)?;
+        let mut command = Command::new("python3");
+        command
+            .arg("-u")
+            .arg(entry)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        // Kill the algorithm if its owning worker disappears unexpectedly.
+        let parent = std::process::id();
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(std::io::Error::other("worker disappeared during spawn"));
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        let outcome = self.algorithm(&mut child).await;
+        // Terminate the complete algorithm process group, including descendants.
+        if let Some(pid) = child.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        let _ = child.wait().await;
+        outcome
+    }
+
+    async fn algorithm(&mut self, child: &mut Child) -> Result<(RunStatus, RunResult)> {
+        let mut input = child.stdin.take().ok_or("algorithm stdin unavailable")?;
+        let output = child.stdout.take().ok_or("algorithm stdout unavailable")?;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
+        let reader = tokio::spawn(async move {
+            let mut output = BufReader::new(output);
+            loop {
+                let mut bytes = Vec::new();
+                let count = (&mut output)
+                    .take(MAX_LINE + 1)
+                    .read_until(b'\n', &mut bytes)
+                    .await?;
+                if count == 0 {
+                    return Ok::<_, std::io::Error>(());
+                }
+                if bytes.len() as u64 > MAX_LINE {
+                    return Err(std::io::Error::other("algorithm frame exceeds limit"));
+                }
+                if sender.send(bytes).await.is_err() {
+                    return Ok(());
+                }
+            }
+        });
+        let outcome = self.conversation(&mut input, &mut receiver).await;
+        reader.abort();
+        outcome
+    }
+
+    async fn conversation(
+        &mut self,
+        input: &mut ChildStdin,
+        receiver: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Result<(RunStatus, RunResult)> {
+        let capabilities = self.backend.capabilities().capabilities;
+        send(input, json!({"jsonrpc":"2.0","id":"manager-initialize","method":"plugin.initialize","params":InitializeParams {
+            plugin_id: self.context().plugin_id, supported_api_versions: vec![API_VERSION.into()], host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
+        }})).await?;
+        let mut started = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut deadline = Instant::now() + Duration::from_secs(10);
+        let mut stop: Option<(&str, Instant)> = None;
+        loop {
+            tokio::select! {
+                bytes = receiver.recv() => {
+                    let bytes = bytes.ok_or("algorithm exited without a confirmed terminal")?;
+                    let value: Value = serde_json::from_slice(&bytes)?;
+                    if value["jsonrpc"] != "2.0" { return Err("invalid algorithm JSON-RPC version".into()); }
+                    if value["id"] == "manager-initialize" && value.get("method").is_none() {
+                        let initialized: InitializeResult = serde_json::from_value(value["result"].clone())?;
+                        if initialized.api_version != API_VERSION || !initialized.required_host_capabilities.is_subset(&capabilities) { return Err("algorithm protocol/capability mismatch".into()); }
+                        let parameters = self.request.config.algorithm.parameters.clone();
+                        if parameters.contains_key("max_time_ms") || parameters.contains_key("max_tokens") { return Err("algorithm parameters cannot override common budget".into()); }
+                        let start = StartParams {
+                            plugin_id: self.context().plugin_id, run_id: self.run_id.clone(), session_id: self.request.source_session.as_ref().map_or(String::new(), |s| s.session_id.clone()),
+                            turn_id: self.request.source_session.as_ref().and_then(|s| s.turn_id.clone()).unwrap_or_default(),
+                            root_state_id: self.root.clone(), goal: self.request.goal.clone(), content: self.request.content.clone(),
+                            budget: WireBudget { max_time_ms: self.request.config.budget.max_time_ms, max_tokens: self.request.config.budget.max_tokens, algorithm_parameters: parameters },
+                            granted_capabilities: capabilities.clone(),
+                        };
+                        send(input, json!({"jsonrpc":"2.0","id":"manager-start","method":"plugin.start","params":start})).await?;
+                        started = true;
+                        deadline = Instant::now() + Duration::from_secs(10);
+                    } else if value.get("method").is_some() && value.get("id").is_some() {
+                        let id = value["id"].clone();
+                        let response = self.dispatch(&value).await;
+                        let envelope = match response {
+                            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                            Err(error) => {
+                                let rpc = error.downcast_ref::<BackendError>().cloned().map(RpcError::from).unwrap_or(RpcError { code: -32602, message: error.to_string(), data: Value::Null });
+                                json!({"jsonrpc":"2.0","id":id,"error":rpc})
+                            }
+                        };
+                        send(input, envelope).await?;
+                    } else if let Some(method) = value["method"].as_str() {
+                        if !method.starts_with("plugin.") { return Err("unsupported algorithm notification".into()); }
+                        let event: AlgorithmEvent = serde_json::from_value(value["params"].clone())?;
+                        if event.run_id != self.run_id || event.plugin_id != self.context().plugin_id { return Err("algorithm notification ownership mismatch".into()); }
+                        self.manager.record_event(&self.run_id, EventSource { source: "algorithm".into(), source_sequence: event.sequence }, EventPayload::Extension {
+                            namespace: self.request.config.algorithm.namespace.clone(), version: self.request.config.algorithm.version.clone(), schema: self.request.config.algorithm.schema.clone(),
+                            name: method.into(), data: serde_json::to_value(&event.payload)?,
+                        })?;
+                        match method {
+                            "plugin.completed" if stop.is_none() => {
+                                let result = value["params"]["result"].clone();
+                                return Ok((RunStatus::Completed, self.deliver(result).await?));
+                            }
+                            "plugin.cancelled" => return Ok((if stop.is_some_and(|s| s.0 == "budget_exhausted") { RunStatus::Failed } else { RunStatus::Cancelled }, stopped_result(stop.map_or("algorithm_cancelled", |s| s.0)))),
+                            "plugin.failed" => return Err(format!("algorithm failed: {}", value["params"]["failure"]).into()),
+                            _ => {}
+                        }
+                    } else if value.get("error").is_some() { return Err(format!("algorithm lifecycle rejected: {}", value["error"]).into()); }
+                }
+                _ = tick.tick() => {
+                    if self.last_renewal.elapsed().as_millis() >= u128::from(self.config.lease_ttl_ms / 3) { self.renew().await?; }
+                    let state = self.manager.result_run(ResultRequest { run_id: self.run_id.clone() })?.run.status;
+                    let within_budget = self.manager.account_usage(&self.run_id, self.usage.clone())?;
+                    if stop.is_none() && (state == RunStatus::Cancelling || !within_budget) {
+                        let reason = if state == RunStatus::Cancelling { "user_cancelled" } else { "budget_exhausted" };
+                        stop = Some((reason, Instant::now()));
+                        send(input, json!({"jsonrpc":"2.0","id":"manager-cancel","method":"plugin.cancel","params":CancelParams {plugin_id:self.context().plugin_id,run_id:self.run_id.clone(),reason:reason.into()}})).await?;
+                    }
+                    if let Some((reason, since)) = stop {
+                        if since.elapsed() >= Duration::from_secs(2) { return Ok((if reason == "user_cancelled" { RunStatus::Cancelled } else { RunStatus::Failed }, stopped_result(reason))); }
+                    }
+                    self.jobs(input).await?;
+                    if !started && Instant::now() > deadline { return Err("algorithm initialization timed out".into()); }
+                }
+            }
+        }
+    }
+
+    async fn jobs(&mut self, input: &mut ChildStdin) -> Result<()> {
+        let jobs: Vec<_> = self
+            .resources
+            .jobs
+            .iter()
+            .filter(|(_, done)| !**done)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for job in jobs {
+            let mut context = self.context();
+            context.timeout_ms = 100;
+            let state = tokio::time::timeout(
+                Duration::from_millis(100),
+                self.backend.wait_job(context, &job),
+            )
+            .await;
+            let (method, payload, usage) = match state {
+                Ok(Ok(JobState::Completed(value))) => (
+                    "host.job.completed",
+                    serde_json::to_value(&value)?,
+                    value.usage,
+                ),
+                Ok(Ok(JobState::Failed(value))) => (
+                    "host.job.failed",
+                    serde_json::to_value(&value)?,
+                    value.usage,
+                ),
+                Ok(Err(error)) => return Err(error.into()),
+                _ => continue,
+            };
+            self.usage.tokens = self.usage.tokens.saturating_add(
+                usage
+                    .get("total_tokens")
+                    .copied()
+                    .or_else(|| usage.get("tokens").copied())
+                    .unwrap_or(0),
+            );
+            self.usage.cost_microunits = self
+                .usage
+                .cost_microunits
+                .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
+            self.manager
+                .account_usage(&self.run_id, self.usage.clone())?;
+            self.resources.jobs.insert(job.clone(), true);
+            self.persist()?;
+            let mut params = payload.as_object().ok_or("invalid job payload")?.clone();
+            params.insert("run_id".into(), json!(self.run_id));
+            params.insert("job_id".into(), json!(job));
+            params.insert("sequence".into(), json!(2));
+            self.event(EventPayload::Execution {
+                method: method.into(),
+                branch_id: None,
+                job_id: Some(job),
+                status: "terminal".into(),
+            })?;
+            send(
+                input,
+                json!({"jsonrpc":"2.0","method":method,"params":params}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn dispatch(&mut self, value: &Value) -> Result<Value> {
+        let method = value["method"].as_str().ok_or("missing host method")?;
+        let params = &value["params"];
+        let context: CallContext = serde_json::from_value(params.clone())?;
+        if context.run_id != self.run_id
+            || context.plugin_id != self.context().plugin_id
+            || context.timeout_ms == 0
+            || context.timeout_ms > CALL_MS
+        {
+            return Err("host context is not authorized or deadline exceeds 1000ms".into());
+        }
+        if let Some(branch) = params["branch_id"].as_str() {
+            if !self.resources.branches.contains(branch) {
+                return Err("branch is not owned by this run".into());
+            }
+        }
+        if let Some(state) = params["parent_state_id"]
+            .as_str()
+            .or_else(|| params["base_state_id"].as_str())
+        {
+            if !self.resources.states.contains(state) {
+                return Err("state is not owned by this run".into());
+            }
+        }
+        if let Some(job) = params["job_id"].as_str() {
+            if !self.resources.jobs.contains_key(job) {
+                return Err("job is not owned by this run".into());
+            }
+        }
+        let capability: Capability = serde_json::from_value(json!(method
+            .strip_prefix("host.")
+            .ok_or("not a host method")?))?;
+        if !self
+            .backend
+            .capabilities()
+            .capabilities
+            .contains(&capability)
+        {
+            return Err("host capability unavailable".into());
+        }
+        if matches!(
+            capability,
+            Capability::AgentTurn
+                | Capability::Exec
+                | Capability::Fork
+                | Capability::FileWrite
+                | Capability::Snapshot
+        ) && !self
+            .manager
+            .account_usage(&self.run_id, self.usage.clone())?
+        {
+            return Err(BackendError::Rejected {
+                code: ErrorCode::BudgetExhausted,
+                message: "run is no longer accepting execution".into(),
+            }
+            .into());
+        }
+        let backend = self.backend.clone();
+        macro_rules! mutation {
+            ($ty:ty, $call:ident) => {{
+                let request: $ty = serde_json::from_value(params.clone())?;
+                self.mutation_call(method, &request.context.clone(), backend.$call(request))
+                    .await
+            }};
+        }
+        macro_rules! query {
+            ($ty:ty, $call:ident) => {{
+                let request: $ty = serde_json::from_value(params.clone())?;
+                Ok(serde_json::to_value(
+                    tokio::time::timeout(
+                        Duration::from_millis(context.timeout_ms),
+                        backend.$call(request),
+                    )
+                    .await??,
+                )?)
+            }};
+        }
+        let result = match method {
+            "host.fork" => {
+                let params: HostForkParams = serde_json::from_value(params.clone())?;
+                let request = self.manager.fork_request(params)?;
+                self.mutation_call(method, &request.context.clone(), backend.fork(request))
+                    .await
+            }
+            "host.snapshot" => mutation!(SnapshotRequest, snapshot),
+            "host.agent_turn" => mutation!(AgentTurnRequest, agent_turn),
+            "host.cancel_job" => mutation!(CancelJobRequest, cancel_job),
+            "host.exec" => mutation!(ExecRequest, exec),
+            "host.file_write" => mutation!(FileWriteRequest, file_write),
+            "host.release" => mutation!(ReleaseRequest, release),
+            "host.inspect" => query!(InspectRequest, inspect),
+            "host.file_read" => query!(FileReadRequest, file_read),
+            "host.diff" => query!(DiffRequest, diff),
+            _ => Err("unknown host method".into()),
+        };
+        if result.is_ok() {
+            self.event(EventPayload::Execution {
+                method: method.into(),
+                branch_id: params["branch_id"].as_str().map(Into::into),
+                job_id: result
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v["job_id"].as_str())
+                    .map(Into::into),
+                status: "returned".into(),
+            })?;
+        }
+        result
+    }
+
+    async fn deliver(&mut self, value: Value) -> Result<RunResult> {
+        atomic_json(&self.directory.join("selection.json"), &value)?;
+        let mut result = RunResult {
+            summary: value["summary"]
+                .as_str()
+                .unwrap_or("algorithm completed")
+                .into(),
+            answer: value["answer"].as_str().unwrap_or("").into(),
+            stop_reason: "completed".into(),
+            selected_candidate_id: value["selected_candidate_id"].as_str().map(Into::into),
+            artifacts: vec![],
+            continuation: None,
+            limitations: vec![],
+        };
+        let branch = value["branch_id"]
+            .as_str()
+            .or_else(|| value["apply_plan"]["source_branch_id"].as_str());
+        let state = value["state_id"]
+            .as_str()
+            .or_else(|| value["apply_plan"]["state_id"].as_str());
+        if let Some(branch) = branch {
+            if !self.resources.branches.contains(branch) {
+                return Err("selected branch is not owned by run".into());
+            }
+            let patch = tokio::time::timeout(
+                Duration::from_millis(CALL_MS),
+                self.backend.diff(DiffRequest {
+                    context: self.context(),
+                    branch_id: branch.into(),
+                    base_state_id: self.root.clone(),
+                }),
+            )
+            .await??;
+            atomic_write(
+                &self.directory.join("selected.patch"),
+                patch.content.as_bytes(),
+            )?;
+            result
+                .artifacts
+                .push(artifact("selected.patch", "patch", "text/x-diff"));
+        }
+        let source = if let Some(branch) = branch {
+            Some(WorkspaceRef::Branch(branch.into()))
+        } else if let Some(state) = state {
+            if !self.resources.states.contains(state) {
+                return Err("selected snapshot is not owned by run".into());
+            }
+            let context = self.mutation("selected");
+            let request = self
+                .request
+                .config
+                .fork_request(context, state.into(), true);
+            let backend = self.backend.clone();
+            let branch: Branch = serde_json::from_value(
+                self.mutation_call("host.fork", &request.context.clone(), backend.fork(request))
+                    .await?,
+            )?;
+            let patch = tokio::time::timeout(
+                Duration::from_millis(CALL_MS),
+                self.backend.diff(DiffRequest {
+                    context: self.context(),
+                    branch_id: branch.branch_id.clone(),
+                    base_state_id: self.root.clone(),
+                }),
+            )
+            .await??;
+            atomic_write(
+                &self.directory.join("selected.patch"),
+                patch.content.as_bytes(),
+            )?;
+            result
+                .artifacts
+                .push(artifact("selected.patch", "patch", "text/x-diff"));
+            Some(WorkspaceRef::Branch(branch.branch_id))
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            let request = ExportWorkspaceRequest {
+                context: self.mutation("export"),
+                source,
+                run_directory: self.directory.to_string_lossy().into(),
+                path: "workspace.tar".into(),
+                max_bytes: self.config.export_max_bytes,
+                include_vcs_metadata: false,
+            };
+            let backend = self.backend.clone();
+            let summary = self
+                .mutation_call(
+                    "host.export_workspace",
+                    &request.context.clone(),
+                    backend.export_workspace(request),
+                )
+                .await?;
+            atomic_json(&self.directory.join("workspace-summary.json"), &summary)?;
+            result
+                .artifacts
+                .push(artifact("workspace.tar", "workspace", "application/x-tar"));
+        }
+        result
+            .artifacts
+            .push(artifact("selection.json", "selection", "application/json"));
+        result
+            .artifacts
+            .push(artifact("events.jsonl", "record", "application/x-ndjson"));
+        Ok(result)
+    }
+}
+
+fn artifact(id: &str, kind: &str, media_type: &str) -> ArtifactRef {
+    ArtifactRef {
+        artifact_id: id.into(),
+        kind: kind.into(),
+        media_type: media_type.into(),
+        expires_at: None,
+    }
+}
+fn stopped_result(reason: &str) -> RunResult {
+    RunResult {
+        summary: reason.into(),
+        answer: String::new(),
+        stop_reason: reason.into(),
+        selected_candidate_id: None,
+        artifacts: vec![],
+        continuation: None,
+        limitations: vec![],
+    }
+}
+async fn send(input: &mut ChildStdin, value: Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&value)?;
+    bytes.push(b'\n');
+    tokio::time::timeout(Duration::from_secs(1), input.write_all(&bytes)).await??;
+    Ok(())
+}

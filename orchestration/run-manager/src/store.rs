@@ -63,6 +63,8 @@ struct Record {
     started_ms: Option<u64>,
     usage: Usage,
     result: Option<RunResult>,
+    #[serde(default)]
+    failure: Option<orchestration_contract::execution::Failure>,
 }
 
 /// SQLite is authoritative. Per-run JSON files are crash-repairable projections
@@ -149,6 +151,7 @@ impl RunManager {
             started_ms: None,
             usage: Usage::default(),
             result: None,
+            failure: None,
         };
         tx.execute(
             "INSERT INTO runs(id,start_key,record) VALUES(?1,?2,?3)",
@@ -172,12 +175,17 @@ impl RunManager {
     /// after the launch grace period; first implementation never resumes it.
     pub fn claim(&self, run_id: &str) -> Result<StartRequest> {
         self.update(run_id, |tx, record| {
-            if record.summary.status != RunStatus::Accepted {
+            if !matches!(
+                record.summary.status,
+                RunStatus::Accepted | RunStatus::Cancelling
+            ) {
                 return Err("run cannot be claimed in its current state".into());
             }
             record.owner = Some(ProcessIdentity::read(std::process::id())?);
             record.started_ms = Some(now_ms());
-            record.summary.status = RunStatus::Running;
+            if record.summary.status != RunStatus::Cancelling {
+                record.summary.status = RunStatus::Running;
+            }
             record.summary.summary = "worker running".into();
             append_lifecycle(tx, record)?;
             Ok(record.request.clone())
@@ -233,7 +241,7 @@ impl RunManager {
             if terminal(record.summary.status) {
                 return Ok(());
             }
-            if record.summary.status == RunStatus::Cancelling && status != RunStatus::Cancelled {
+            if record.summary.status == RunStatus::Cancelling && status == RunStatus::Completed {
                 return Err("cancelling run requires confirmed cancellation".into());
             }
             record.summary.status = status;
@@ -251,7 +259,7 @@ impl RunManager {
             Ok(ResultResponse {
                 run: record.summary.clone(),
                 result: record.result.clone(),
-                failure: None,
+                failure: record.failure.clone(),
             })
         })
     }
@@ -337,6 +345,26 @@ impl RunManager {
                 return Err("run is not accepting execution requests".into());
             }
             Ok(params.into_backend_request(&record.request.config))
+        })
+    }
+
+    pub fn request(&self, run_id: &str) -> Result<StartRequest> {
+        self.update(run_id, |_, record| Ok(record.request.clone()))
+    }
+
+    pub fn run_directory(&self, run_id: &str) -> Result<PathBuf> {
+        self.request(run_id)?;
+        Ok(self.root.join(run_id))
+    }
+
+    pub fn fail(&self, run_id: &str, message: String) -> Result<()> {
+        self.update(run_id, |_, record| {
+            require_owner(record)?;
+            record.failure = Some(orchestration_contract::execution::Failure {
+                code: "execution_failed".into(),
+                message,
+            });
+            Ok(())
         })
     }
 
@@ -489,11 +517,11 @@ fn append_event(
     Ok(())
 }
 
-fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let operation = || -> Result<()> {
         let mut file = OpenOptions::new()
