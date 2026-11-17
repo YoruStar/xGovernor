@@ -1,90 +1,132 @@
-"""Installed CLI and OpenCode-plugin entry scenarios, using the explicit test bundle."""
+"""Two opt-in scenarios over an installed production E2B/OpenCode distribution."""
+import base64
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
-import tempfile
 import time
 import unittest
+import urllib.request
 
 
 class InstalledScenarios(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix='mcts-e2e-', dir=os.environ['TMPDIR'])
-        self.addCleanup(self.directory.cleanup)
-        self.home = Path(self.directory.name)
-        self.env = os.environ.copy()
-        self.env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / '.config'))
-        for key in ['PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV']:
-            self.env.pop(key, None)
-        bundle = Path(os.environ['MCTS_E2E_BUNDLE']).resolve()
-        subprocess.run(['python3', str(bundle / 'install.py')], env=self.env, check=True)
+        required = ['MCTS_E2E_HOME', 'MCTS_E2E_REQUEST', 'MCTS_E2E_CANCEL_REQUEST', 'MCTS_E2E_OPENCODE']
+        missing = [name for name in required if not os.environ.get(name)]
+        if missing:
+            self.skipTest('real E2B/model installation not configured: ' + ', '.join(missing))
+        self.home = Path(os.environ['MCTS_E2E_HOME']).resolve()
+        self.env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / '.config'))
         self.prefix = self.home / '.local/share/mcts'
-        self.env['PATH'] = str(self.prefix / 'bin') + ':' + os.environ['PATH']
-        subprocess.run(['mcts', '--help'], env=self.env, check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(['mcts', 'install', '--target', 'opencode'], env=self.env, check=True)
-        # Verify the installed packages and their resources outside the checkout.
-        subprocess.run([str(self.prefix / 'python/bin/python3'), '-c',
-                        "from importlib.metadata import version; from importlib.resources import files; "
-                        "assert version('xgovernor-mcts') == version('xgovernor-tasks') == '0.1.0'; "
-                        "assert files('xgovernor_mcts').joinpath('bridge/plugin_manifest.json').is_file()"],
-                       env=self.env, cwd=self.home, check=True)
+        self.env['PATH'] = str(self.prefix / 'bin') + ':' + self.env['PATH']
+        self.config = json.loads((self.home / '.config/mcts/config.json').read_text())
+        self.assertTrue(all(b['driver'] == 'own' for b in self.config['backends']))
+        self.assertTrue(self.config.get('swebench_python'), 'official harness Python is required')
+        self.timeout = int(os.environ.get('MCTS_E2E_TIMEOUT', '3000'))
 
-    def call(self, *arguments):
-        return json.loads(subprocess.check_output(['mcts', *arguments], env=self.env, cwd=self.home))
+    def call(self, *args):
+        return json.loads(subprocess.check_output(['mcts', *args], cwd=self.home, env=self.env))
 
-    def check_artifacts(self, run_id):
-        directory = self.prefix / 'runs' / run_id
-        self.assertIn('+one', (directory / 'selected.patch').read_text())
-        self.assertTrue((directory / 'workspace.tar').is_file())
-        self.assertEqual(json.loads((directory / 'state.json').read_text())['cleanup'], 'complete')
+    def terminal(self, run_id):
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            self.call('status', run_id)
+            result = self.call('result', run_id)
+            if result['run']['status'] in ['completed', 'failed', 'cancelled', 'interrupted']:
+                return result
+            time.sleep(5)
+        self.fail('run did not terminate: ' + run_id)
 
     def test_command_line_entry(self):
-        request = self.prefix / 'examples/memory-request.json'
-        run_id = self.call('run', '--request', str(request))['run_id']
-        for _ in range(100):
-            result = self.call('result', run_id)
-            if result['run']['status'] in ['completed', 'failed', 'interrupted']:
+        request = Path(os.environ['MCTS_E2E_REQUEST']).resolve()
+        # The start command exits. Its worker lives in an independent persistent
+        # unit, so a failed monitor cannot kill execution through its own cgroup.
+        unit = 'mcts-e2e-cli-' + str(os.getpid())
+        acceptance = self.home / 'acceptance.json'
+        launcher = subprocess.Popen(['systemd-run', '--quiet', '--pipe', '--unit=' + unit,
+                        '-p', 'CPUQuota=200%', '-p', 'MemoryMax=6G', '-p', 'MemorySwapMax=0',
+                        '-p', 'TasksMax=512', '-p', 'RuntimeMaxSec=' + str(self.timeout),
+                        'python3', '-c',
+                        'import json,os,subprocess,sys,time; p=json.loads(sys.stdin.readline()); '
+                        'os.environ.update(p["env"]); o=subprocess.check_output(p["command"]); '
+                        'open(p["acceptance"],"wb").write(o); time.sleep(3600)'], stdin=subprocess.PIPE)
+        launcher.stdin.write(json.dumps({'env':self.env, 'command':['mcts','run','--request',str(request)],
+                                         'acceptance':str(acceptance)}).encode() + b'\n')
+        launcher.stdin.close()
+        for _ in range(120):
+            if acceptance.exists():
                 break
-            time.sleep(.1)
-        self.assertEqual(result['run']['status'], 'completed', result)
-        self.assertEqual(result['result']['answer'], 'one')
-        self.check_artifacts(run_id)
+            time.sleep(1)
+        self.assertTrue(acceptance.exists(), 'launcher did not return durable acceptance')
+        run_id = json.loads(acceptance.read_text())['run_id']
+        result = self.terminal(run_id)
         print('CLI_SCENARIO', json.dumps(result), flush=True)
+        self.assertEqual(result['run']['status'], 'completed', result)
+        self.assertEqual(result['run']['cleanup'], 'complete', result)
+        directory = Path(self.config['runs_dir']) / run_id
+        for name in ['selected.patch', 'workspace.tar', 'events.jsonl', 'usage.json']:
+            self.assertTrue((directory / name).is_file(), name)
+        official = list(directory.rglob('official_result.json'))
+        self.assertTrue(official, 'missing official evaluation')
+        self.assertIn(json.loads(official[0].read_text())['status'], ['passed', 'failed'])
+        self.assertEqual(json.loads((directory / 'config.json').read_text())['config']['network_policy'], 'offline')
+        subprocess.run(['systemctl','stop',unit],check=True)
+        launcher.wait(timeout=30)
 
     def test_opencode_plugin_entry(self):
-        # Load the installed V2 plugin and exercise the MCP command it registers.
-        # The real OpenCode process and E2B/solver are substituted in this skeleton.
-        node = os.environ.get('MCTS_E2E_NODE', 'node')
-        output = subprocess.check_output([node, '--input-type=module', '-e', r'''
-import {readFileSync} from 'node:fs';
-import {spawn} from 'node:child_process';
-const root=process.env.HOME+'/.config/opencode';
-const plugin=await import('data:text/javascript;base64,'+Buffer.from(readFileSync(root+'/plugins/mcts.js')).toString('base64'));
-if(!readFileSync(root+'/skills/mcts/SKILL.md','utf8').includes('mcts_start'))throw Error('Missing skill');
-let registration;
-await plugin.default.setup({mcp:{transform:async edit=>edit({get:()=>undefined,set:(name,value)=>{if(name!=='mcts')throw Error(name);registration=value;}})}});
-if(JSON.stringify(registration.command)!==JSON.stringify(['mcts','mcp']))throw Error('Wrong MCP command');
-const server=spawn(registration.command[0],registration.command.slice(1),{stdio:['pipe','pipe','inherit']});
-const pending=new Map();let sequence=0,buffer='';
-server.stdout.on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\n'))>=0){const value=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);const pair=pending.get(value.id);if(pair){pending.delete(value.id);value.error?pair.reject(Error(JSON.stringify(value.error))):pair.resolve(value.result);}}});
-server.on('exit',code=>{for(const pair of pending.values())pair.reject(Error('MCP exited '+code));});
-function rpc(method,params){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});server.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});}
-async function call(name,arguments_){const result=await rpc('tools/call',{name,arguments:arguments_});if(result.isError)throw Error(JSON.stringify(result));return JSON.parse(result.content.find(c=>c.type==='text').text);}
-try{
- await rpc('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'plugin-entry-scenario',version:'1'}});
- const tools=(await rpc('tools/list',{})).tools;if(!tools.some(t=>t.name==='mcts_start'))throw Error('Missing tools');
- const request=JSON.parse(readFileSync(process.env.HOME+'/.local/share/mcts/examples/memory-request.json','utf8'));
- const start=await call('mcts_start',request);
- let result;
- for(let i=0;i<100;i++){result=await call('mcts_result',{run_id:start.run_id});if(['completed','failed','interrupted'].includes(result.run.status))break;await new Promise(r=>setTimeout(r,100));}
- if(result.run.status!=='completed'||result.run.cleanup!=='complete'||result.result.answer!=='one')throw Error(JSON.stringify(result));
- console.log(JSON.stringify(result));
-}finally{server.stdin.end();server.kill();}
-'''], env=self.env, cwd=self.home, timeout=30)
-        result = json.loads(output)
-        self.check_artifacts(result['run']['run_id'])
-        print('PLUGIN_SCENARIO', json.dumps(result), flush=True)
+        subprocess.run(['mcts','install','--target','opencode'],env=self.env,check=True)
+        config_dir = self.home / '.config/opencode'
+        probe = config_dir / 'plugins/entry-check.js'
+        probe.write_text(Path(__file__).with_name('opencode_entry.js').read_text())
+        self.addCleanup(probe.unlink)
+        evidence = self.home / 'opencode-entry'
+        evidence.mkdir(exist_ok=False)
+        env = dict(self.env, MCTS_ENTRY_DIRECTORY=str(evidence),
+                   MCTS_ENTRY_REQUEST=str(Path(os.environ['MCTS_E2E_CANCEL_REQUEST']).resolve()),
+                   OPENCODE_CONFIG_DIR=str(config_dir))
+        log = (evidence / 'opencode.log').open('w')
+        unit = 'mcts-e2e-opencode-' + str(os.getpid())
+        process = subprocess.Popen(['systemd-run', '--quiet', '--pipe', '--unit=' + unit,
+                                    '-p','CPUQuota=200%', '-p','MemoryMax=6G', '-p','MemorySwapMax=0',
+                                    '-p','TasksMax=512', '-p','RuntimeMaxSec=' + str(self.timeout),
+                                    'python3','-c','import json,os,sys; p=json.loads(sys.stdin.readline()); '
+                                    'os.environ.update(p["env"]); os.chdir(p["cwd"]); '
+                                    'os.execv(p["command"][0],p["command"])'],
+                                   stdin=subprocess.PIPE,stdout=log,stderr=log)
+        process.stdin.write(json.dumps({'env':env,'cwd':str(self.home),
+                                        'command':[os.environ['MCTS_E2E_OPENCODE'],'serve','--hostname','127.0.0.1','--port','18276']}).encode() + b'\n')
+        process.stdin.close()
+        try:
+            deadline = time.monotonic() + self.timeout
+            while time.monotonic() < deadline:
+                if (evidence / 'failure.txt').exists():
+                    self.fail((evidence / 'failure.txt').read_text())
+                if (evidence / 'result.json').exists():
+                    break
+                self.assertIsNone(process.poll(), 'OpenCode exited early')
+                match = re.search(r'server password (\S+)', (evidence / 'opencode.log').read_text())
+                if match:
+                    auth = base64.b64encode(('opencode:' + match[1]).encode()).decode()
+                    request = urllib.request.Request('http://127.0.0.1:18276/api/mcp', headers={'Authorization':'Basic ' + auth})
+                    try:
+                        with urllib.request.urlopen(request, timeout=5) as response:
+                            response.read()
+                    except OSError:
+                        pass
+                time.sleep(1)
+            self.assertTrue((evidence / 'result.json').exists(), 'OpenCode MCP scenario timed out')
+            result = json.loads((evidence / 'result.json').read_text())
+            print('PLUGIN_SCENARIO',json.dumps(result),flush=True)
+            self.assertEqual(result['run']['status'],'cancelled',result)
+            self.assertEqual(result['run']['cleanup'],'complete',result)
+        finally:
+            subprocess.run(["systemctl","stop",unit],check=True)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait()
+            log.close()
 
 
 if __name__ == '__main__':

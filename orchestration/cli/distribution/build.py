@@ -34,7 +34,7 @@ def main():
         shutil.copy2(target / 'mcts', package / 'bin/mcts')
         shutil.copy2(Path(__file__).with_name('install.py'), package / 'install.py')
         shutil.copytree(root / 'orchestration/cli/examples', package / 'examples')
-        for directory in ['plugins/opencode', 'skills/mcts']:
+        for directory in ['plugins/opencode', 'plugins/xiaoo', 'plugins/dsh', 'skills/mcts']:
             shutil.copytree(root / 'orchestration' / directory, package / directory, ignore=shutil.ignore_patterns('__pycache__'))
         (package / 'wheelhouse').mkdir()
         # Registration still imports the legacy DeepSWE task adapter.

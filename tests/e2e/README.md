@@ -1,26 +1,30 @@
 # Installed entry scenarios
 
-Build the explicit test distribution as described in the [installation guide](../../orchestration/README.md).
-Unpack it, set `MCTS_E2E_BUNDLE` to its `mcts` directory and `TMPDIR` to a writable
-scratch directory, then run:
+These two opt-in tests require a production bundle installed into a private
+`MCTS_E2E_HOME`, an E2B template for each task, host Docker instance images,
+OpenCode 2.3.0, a model credential in the environment and a configured host
+`swebench_python`. They never substitute a backend, algorithm or OpenCode.
+Missing explicit inputs skip both scenarios with a reason.
+
+Set `MCTS_E2E_REQUEST` and `MCTS_E2E_CANCEL_REQUEST` to two distinct approved
+SWE-bench Verified requests, and `MCTS_E2E_OPENCODE` to the absolute OpenCode
+executable. Set `MCTS_E2E_TIMEOUT` to the allowed monitor duration in seconds
+(default 3000), then run:
 
 ```sh
 python3 -m unittest discover -s tests/e2e -v
 ```
 
-Python 3.11+ with venv and Node.js 22+ are required. `MCTS_E2E_NODE` can select
-an absolute Node executable. Each of the two scenarios installs into a fresh
-HOME, checks the bundled Python packages, installs the OpenCode files, and
-retrieves a completed run with its patch and workspace. No model or cloud
-credentials are used. Test directories are removed on exit.
+The CLI scenario starts a worker in a persistent systemd unit, waits for the
+launcher to exit, polls status/result, and checks patch, workspace, record,
+official verdict and complete cleanup. The OpenCode scenario installs the
+production plugin, starts the real OpenCode server and creates a session. A
+local probe invokes its discovered MCP tools to start the second task, observe
+backend execution, cancel, and retrieve confirmed cleanup. The probe makes no
+entry-model call; the solver uses the configured real model.
 
-The CLI scenario invokes the installed command. The plugin scenario loads the
-actual installed JavaScript V2 entry with a minimal OpenCode context, uses its
-registered MCP command, and invokes the real stdio MCP service. This is a plugin
-entry skeleton, not evidence of a real OpenCode session or E2B search.
-
-For real execution, replace the explicit test bundle's memory driver and minimal
-algorithm with the assembled own backend and MCTS, supply a SWE-bench task and
-approved model budget, and replace the plugin context with an installed OpenCode
-session. Keep both entry scenarios and inspect selected artifacts and cleanup;
-never treat the memory result as an actual benchmark score.
+The host needs permission to create and stop systemd units. Hold the server's
+heavy lock for both scenarios, limit the worker and monitoring units together
+to the available CPU/memory, and keep worker units separate from monitor units.
+Keep the private home and run records until evidence and resource identities
+have been collected; the tests do not remove them on failure.

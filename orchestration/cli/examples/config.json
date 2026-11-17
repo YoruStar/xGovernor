@@ -47,5 +47,6 @@
       "default_network_policy": "allow_internet",
       "instances": {}
     }
-  }
+  },
+  "swebench_python": null
 }
