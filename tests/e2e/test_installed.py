@@ -61,6 +61,8 @@ class InstalledScenarios(unittest.TestCase):
         self.assertTrue(acceptance.exists(), 'launcher did not return durable acceptance')
         run_id = json.loads(acceptance.read_text())['run_id']
         result = self.terminal(run_id)
+        subprocess.run(['systemctl','stop',unit],check=True)
+        launcher.wait(timeout=30)
         print('CLI_SCENARIO', json.dumps(result), flush=True)
         self.assertEqual(result['run']['status'], 'completed', result)
         self.assertEqual(result['run']['cleanup'], 'complete', result)
@@ -71,8 +73,6 @@ class InstalledScenarios(unittest.TestCase):
         self.assertTrue(official, 'missing official evaluation')
         self.assertIn(json.loads(official[0].read_text())['status'], ['passed', 'failed'])
         self.assertEqual(json.loads((directory / 'config.json').read_text())['config']['network_policy'], 'offline')
-        subprocess.run(['systemctl','stop',unit],check=True)
-        launcher.wait(timeout=30)
 
     def test_opencode_plugin_entry(self):
         subprocess.run(['mcts','install','--target','opencode'],env=self.env,check=True)
