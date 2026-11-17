@@ -44,6 +44,7 @@ struct Worker<'a> {
     next_key: u64,
     last_renewal: Instant,
     root: String,
+    notified_jobs: BTreeSet<String>,
 }
 
 /// Called only in the detached worker. A failed durable claim means another
@@ -71,6 +72,7 @@ pub async fn execute(
         next_key: 0,
         last_renewal: Instant::now(),
         root: String::new(),
+        notified_jobs: BTreeSet::new(),
     };
     let outcome = worker.run().await;
     let mut result = None;
@@ -248,6 +250,30 @@ impl Worker<'_> {
                 backend.reclaim_run(request),
             )
             .await;
+        let pending: Vec<_> = self
+            .resources
+            .jobs
+            .iter()
+            .filter(|(_, done)| !**done)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in pending {
+            let state = tokio::time::timeout(
+                Duration::from_millis(100),
+                self.backend.wait_job(self.context(), &id),
+            )
+            .await;
+            let usage = match state {
+                Ok(Ok(JobState::Completed(value))) => Some(value.usage),
+                Ok(Ok(JobState::Failed(value))) => Some(value.usage),
+                _ => None,
+            };
+            if let Some(usage) = usage {
+                self.add_usage(&usage);
+                self.resources.jobs.insert(id, true);
+            }
+        }
+        let _ = self.manager.account_usage(&self.run_id, self.usage.clone());
         match outcome.and_then(|value| Ok(serde_json::from_value::<RunReclaimed>(value)?)) {
             Ok(reclaimed) => {
                 let _ = atomic_json(&self.directory.join("cleanup.json"), &reclaimed);
@@ -350,6 +376,8 @@ impl Worker<'_> {
             }
         });
         let outcome = self.conversation(&mut input, &mut receiver).await;
+        let _ = send(&mut input, json!({"jsonrpc":"2.0","id":"manager-shutdown","method":"plugin.shutdown","params":ShutdownParams {plugin_id:self.context().plugin_id,grace_period_ms:100}})).await;
+        let _ = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
         reader.abort();
         outcome
     }
@@ -398,7 +426,13 @@ impl Worker<'_> {
                                 json!({"jsonrpc":"2.0","id":id,"error":rpc})
                             }
                         };
+                        let job = envelope["result"]["job_id"].as_str().map(str::to_owned);
                         send(input, envelope).await?;
+                        if let Some(job) = job {
+                            if self.notified_jobs.insert(job.clone()) {
+                                send(input, json!({"jsonrpc":"2.0","method":"host.job.started","params":{"run_id":self.run_id,"job_id":job,"sequence":1}})).await?;
+                            }
+                        }
                     } else if let Some(method) = value["method"].as_str() {
                         if !method.starts_with("plugin.") { return Err("unsupported algorithm notification".into()); }
                         let event: AlgorithmEvent = serde_json::from_value(value["params"].clone())?;
@@ -437,6 +471,20 @@ impl Worker<'_> {
         }
     }
 
+    fn add_usage(&mut self, usage: &BTreeMap<String, u64>) {
+        self.usage.tokens = self.usage.tokens.saturating_add(
+            usage
+                .get("total_tokens")
+                .copied()
+                .or_else(|| usage.get("tokens").copied())
+                .unwrap_or(0),
+        );
+        self.usage.cost_microunits = self
+            .usage
+            .cost_microunits
+            .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
+    }
+
     async fn jobs(&mut self, input: &mut ChildStdin) -> Result<()> {
         let jobs: Vec<_> = self
             .resources
@@ -467,17 +515,7 @@ impl Worker<'_> {
                 Ok(Err(error)) => return Err(error.into()),
                 _ => continue,
             };
-            self.usage.tokens = self.usage.tokens.saturating_add(
-                usage
-                    .get("total_tokens")
-                    .copied()
-                    .or_else(|| usage.get("tokens").copied())
-                    .unwrap_or(0),
-            );
-            self.usage.cost_microunits = self
-                .usage
-                .cost_microunits
-                .saturating_add(usage.get("cost_microunits").copied().unwrap_or(0));
+            self.add_usage(&usage);
             self.manager
                 .account_usage(&self.run_id, self.usage.clone())?;
             self.resources.jobs.insert(job.clone(), true);

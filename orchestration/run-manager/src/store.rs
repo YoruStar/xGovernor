@@ -241,9 +241,25 @@ impl RunManager {
             if terminal(record.summary.status) {
                 return Ok(());
             }
-            if record.summary.status == RunStatus::Cancelling && status == RunStatus::Completed {
-                return Err("cancelling run requires confirmed cancellation".into());
-            }
+            let status = if record.summary.status == RunStatus::Cancelling
+                && status == RunStatus::Completed
+            {
+                if cleanup == CleanupStatus::Complete {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Failed
+                }
+            } else {
+                status
+            };
+            let result = if status == RunStatus::Cancelled {
+                result.map(|mut value| {
+                    value.stop_reason = "user_cancelled".into();
+                    value
+                })
+            } else {
+                result
+            };
             record.summary.status = status;
             record.summary.cleanup = cleanup;
             record.summary.summary = result
