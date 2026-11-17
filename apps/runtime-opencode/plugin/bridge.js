@@ -4,11 +4,16 @@ export default {
   id: "xgovernor.operation-bridge",
   async setup(ctx) {
     const bindings = new Map();
+    const url = process.env.XG_OPERATION_URL;
+    const token = process.env.XG_OPERATION_TOKEN;
+    delete process.env.XG_OPERATION_TOKEN;
+    delete process.env.XG_OPERATION_URL;
+    delete process.env.OPENCODE_PASSWORD;
     const call = async (path, body, signal) => {
-      const response = await fetch(`${process.env.XG_OPERATION_URL}${path}`, {
+      const response = await fetch(`${url}${path}`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${process.env.XG_OPERATION_TOKEN}`,
+          authorization: `Bearer ${token}`,
           "content-type": "application/json",
         },
         body: JSON.stringify(body),
@@ -23,6 +28,10 @@ export default {
       if (event.prompt.files?.length || event.prompt.agents?.length || event.prompt.skills?.length) {
         throw new Error("Only text prompts are supported");
       }
+    });
+    await ctx.session.hook("http.request", (event) => {
+      if (!event.request.url.startsWith(`${url}/model/`)) throw new Error("Model endpoint is disabled");
+      event.request.headers.set("authorization", `Bearer ${token}`);
     });
     await ctx.session.hook("title", (event) => { event.result = "Workspace session"; });
     await ctx.session.hook("context", (event) => {

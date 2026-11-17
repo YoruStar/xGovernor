@@ -34,12 +34,20 @@ pub(crate) struct Bridge {
     mutations: Mutex<()>,
     pub ready: AtomicBool,
     pub model_key: String,
+    control_password: String,
+    #[cfg(test)]
+    pub model_tools: Mutex<Vec<String>>,
     pub model_base: String,
     pub client: reqwest::Client,
 }
 
 impl Bridge {
-    pub fn new(backend: Arc<dyn OperationBackend>, key: String, base: String) -> Arc<Self> {
+    pub fn new(
+        backend: Arc<dyn OperationBackend>,
+        key: String,
+        base: String,
+        control_password: String,
+    ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             token: uuid::Uuid::new_v4().to_string(),
@@ -49,6 +57,9 @@ impl Bridge {
             mutations: Mutex::new(()),
             ready: AtomicBool::new(false),
             model_key: key,
+            control_password,
+            #[cfg(test)]
+            model_tools: Mutex::new(Vec::new()),
             model_base: base,
             client: reqwest::Client::new(),
         })
@@ -306,17 +317,64 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
     if !b.authorized(&h) || b.turn.read().await.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let response = b
-        .client
-        .post(format!(
-            "{}/chat/completions",
-            b.model_base.trim_end_matches('/')
-        ))
-        .bearer_auth(&b.model_key)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await;
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if [&b.token, &b.control_password, &b.model_key]
+        .iter()
+        .any(|s| !s.is_empty() && body.windows(s.len()).any(|w| w == s.as_bytes()))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Model context failed credential boundary",
+        )
+            .into_response();
+    }
+    let names: Vec<&str> = value["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    if names.iter().any(|name| !TOOLS.contains(name)) {
+        return (StatusCode::FORBIDDEN, "Model tool is disabled").into_response();
+    }
+    #[cfg(test)]
+    {
+        *b.model_tools.lock().await = names.iter().map(|s| s.to_string()).collect();
+    }
+    let mut attempt = 0;
+    let response = loop {
+        let result = b
+            .client
+            .post(format!(
+                "{}/chat/completions",
+                b.model_base.trim_end_matches('/')
+            ))
+            .bearer_auth(&b.model_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+            .await;
+        if let Ok(r) = &result {
+            if r.status() == StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
+                let delay = r
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(60)
+                    .max(1);
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                if b.turn.read().await.is_none() {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                attempt += 1;
+                continue;
+            }
+        }
+        break result;
+    };
     match response {
         Ok(r) if r.status().is_success() => {
             let content_type = r.headers().get(header::CONTENT_TYPE).cloned();

@@ -2,7 +2,7 @@ mod bridge;
 
 use agent_runtime_protocol::*;
 use async_trait::async_trait;
-use backend::execution::OperationExecutionExt;
+use backend::{execution::OperationExecutionExt, process_group};
 use bridge::{Bridge, TOOLS};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -14,11 +14,50 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, watch, Mutex, RwLock},
 };
 
 pub const OPENCODE_VERSION: &str = "2.3.0";
+const ACTIVE_PLUGINS: &[&str] = &[
+    "opencode.provider.opencode",
+    "opencode.config.policy",
+    "opencode.agent",
+    "opencode.config.provider",
+    "opencode.config.agent",
+    "opencode.tool.shell",
+    "opencode.tool.read",
+    "opencode.tool.write",
+    "opencode.tool.edit",
+    "opencode.tool.glob",
+    "opencode.tool.grep",
+    "xgovernor.operation-bridge",
+];
+const DISABLED_PLUGINS: &[&str] = &[
+    "opencode.mcp.codemode.defaults",
+    "opencode.tool.webfetch",
+    "opencode.tool.websearch",
+    "opencode.tool.patch",
+    "opencode.tool.subagent",
+    "opencode.tool.skill",
+    "opencode.tool.schedule",
+    "opencode.tool.question",
+    "opencode.browser",
+    "opencode.provider.dynamic",
+    "opencode.config.shell",
+    "opencode.config.mcp",
+    "opencode.skill",
+    "opencode.config.skill",
+    "opencode.vcs.git",
+    "opencode.vcs.hg",
+    "opencode.config.worktree",
+    "opencode.tools",
+    "opencode.tools.mcp-events",
+    "opencode.tools.mcp-resources",
+    "opencode.config.instruction",
+    "opencode.config.reference",
+];
 const PLUGIN: &str = include_str!("../plugin/bridge.js");
 
 /// Each runtime owns a separate OpenCode server, database and operation binding.
@@ -29,22 +68,110 @@ pub struct OpenCodeRuntime {
     starting: Arc<Mutex<HashSet<String>>>,
 }
 struct Session {
-    child: Mutex<Child>,
+    child: Mutex<ManagedChild>,
+    _background: Background,
+    output_leaked: Arc<std::sync::atomic::AtomicBool>,
     root: tempfile::TempDir,
     api: Api,
     bridge: Arc<Bridge>,
-    bridge_task: tokio::task::JoinHandle<()>,
     gate: Arc<Mutex<()>>,
     cancel: watch::Sender<bool>,
     model: Value,
     poisoned: std::sync::atomic::AtomicBool,
     cancellation: Mutex<()>,
 }
-impl Drop for Session {
+struct Background(Vec<tokio::task::JoinHandle<()>>);
+impl Drop for Background {
     fn drop(&mut self) {
-        self.bridge_task.abort();
+        for task in &self.0 {
+            task.abort();
+        }
     }
 }
+struct ManagedChild {
+    child: Child,
+    pgid: i32,
+    stopped: bool,
+}
+impl ManagedChild {
+    async fn terminate(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let pgid = self.pgid;
+        let _ =
+            tokio::task::spawn_blocking(move || process_group::terminate_process_group(pgid)).await;
+        let _ = self.child.wait().await;
+        self.stopped = true;
+    }
+}
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if !self.stopped {
+            let _ = process_group::terminate_process_group(self.pgid);
+        }
+    }
+}
+
+fn capture_output<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    secrets: Vec<String>,
+    leaked: Arc<std::sync::atomic::AtomicBool>,
+    announcement: mpsc::Sender<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(reader);
+        loop {
+            let mut line = Vec::new();
+            // Bound individual lines without retaining raw process output.
+            use tokio::io::AsyncReadExt;
+            match (&mut reader)
+                .take(65_537)
+                .read_until(b'\n', &mut line)
+                .await
+            {
+                Ok(0) => break,
+                Ok(_) if line.len() <= 65_536 => {}
+                _ => {
+                    leaked.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            let line = String::from_utf8_lossy(&line);
+            if secrets.iter().any(|s| !s.is_empty() && line.contains(s)) {
+                leaked.store(true, Ordering::Release);
+            }
+            if let Some(url) = line.trim().strip_prefix("server listening on ") {
+                let _ = announcement.try_send(url.to_owned());
+            }
+        }
+    })
+}
+
+fn validate_plugins(value: &Value) -> Result<(), RuntimeError> {
+    let plugins = value["data"]
+        .as_array()
+        .ok_or_else(|| failure("OpenCode omitted plugin inventory"))?;
+    let mut active = BTreeSet::new();
+    for plugin in plugins {
+        if plugin["state"]["status"] == "active" {
+            let id = plugin["id"]
+                .as_str()
+                .ok_or_else(|| failure("Invalid plugin identity"))?;
+            if !ACTIVE_PLUGINS.contains(&id) {
+                return Err(invalid("Unexpected active OpenCode plugin"));
+            }
+            active.insert(id);
+        } else if plugin["state"]["status"] == "failed" {
+            return Err(failure("OpenCode plugin activation failed"));
+        }
+    }
+    if ACTIVE_PLUGINS.iter().any(|id| !active.contains(id)) {
+        return Err(failure("Required controlled plugin is not active"));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct Api {
     client: reqwest::Client,
@@ -191,7 +318,7 @@ impl OpenCodeRuntime {
         tokio::fs::create_dir_all(root.path().join("workspace"))
             .await
             .map_err(|_| failure("Cannot prepare runtime directory"))?;
-        for name in ["home", "xdg-config", "data", "cache", "state"] {
+        for name in ["home", "xdg-config", "data", "cache", "state", "tmp"] {
             tokio::fs::create_dir_all(root.path().join(name))
                 .await
                 .map_err(|_| failure("Cannot prepare private runtime directories"))?;
@@ -199,34 +326,26 @@ impl OpenCodeRuntime {
         tokio::fs::write(config_dir.join("plugins/bridge.js"), PLUGIN)
             .await
             .map_err(|_| failure("Cannot prepare bundled plugin"))?;
-        let bridge = Bridge::new(context.operation_backend, key, base.clone());
+        let password = uuid::Uuid::new_v4().to_string();
+        let bridge = Bridge::new(
+            context.operation_backend,
+            key,
+            base.clone(),
+            password.clone(),
+        );
         let (bridge_url, bridge_task) = bridge
             .listen()
             .await
             .map_err(|_| failure("Cannot start operation bridge"))?;
-        let socket = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|_| failure("Cannot select server port"))?;
-        let port = socket
-            .local_addr()
-            .map_err(|_| failure("Cannot select server port"))?
-            .port();
-        drop(socket);
-        let password = uuid::Uuid::new_v4().to_string();
+        let mut background = Background(vec![bridge_task]);
         let config = controlled_config(
             &model,
             &bridge_url,
-            &bridge.token,
             &config_dir.join("plugins/bridge.js").to_string_lossy(),
         );
         let mut command = Command::new(&self.executable);
         command
-            .args([
-                "serve",
-                "--hostname",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-            ])
+            .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
             .current_dir(root.path().join("workspace"))
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -235,7 +354,7 @@ impl OpenCodeRuntime {
             .env("XDG_DATA_HOME", root.path().join("data"))
             .env("XDG_CACHE_HOME", root.path().join("cache"))
             .env("XDG_STATE_HOME", root.path().join("state"))
-            .env("TMPDIR", root.path())
+            .env("TMPDIR", root.path().join("tmp"))
             .env("OPENCODE_CONFIG_DIR", &config_dir)
             .env("OPENCODE_CONFIG_CONTENT", config.to_string())
             .env("OPENCODE_PASSWORD", &password)
@@ -248,27 +367,78 @@ impl OpenCodeRuntime {
             .env("XG_OPERATION_URL", &bridge_url)
             .env("XG_OPERATION_TOKEN", &bridge.token)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true);
-        let child = match command.spawn() {
+        let mut child = match command.spawn() {
             Ok(c) => c,
             Err(_) => {
-                bridge_task.abort();
                 return Err(failure("Cannot start OpenCode"));
             }
         };
+        let pgid = child
+            .id()
+            .ok_or_else(|| failure("OpenCode process identity unavailable"))?
+            as i32;
+        process_group::register_pgid(pgid);
+        let output_leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (announcement, mut announcements) = mpsc::channel(2);
+        let secrets = vec![
+            password.clone(),
+            bridge.token.clone(),
+            bridge.model_key.clone(),
+        ];
+        background.0.extend([
+            capture_output(
+                child.stdout.take().unwrap(),
+                secrets.clone(),
+                output_leaked.clone(),
+                announcement.clone(),
+            ),
+            capture_output(
+                child.stderr.take().unwrap(),
+                secrets,
+                output_leaked.clone(),
+                announcement,
+            ),
+        ]);
+        let child = ManagedChild {
+            child,
+            pgid,
+            stopped: false,
+        };
+        let url = match tokio::time::timeout(Duration::from_secs(25), announcements.recv()).await {
+            Ok(Some(url)) => url,
+            _ => {
+                return Err(failure("OpenCode listen announcement unavailable"));
+            }
+        };
+        let parsed =
+            reqwest::Url::parse(&url).map_err(|_| failure("Invalid OpenCode listen address"))?;
+        if parsed.scheme() != "http"
+            || parsed.host_str() != Some("127.0.0.1")
+            || parsed.port().is_none_or(|p| p == 0)
+            || parsed.path() != "/"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(invalid("OpenCode must listen on a private loopback port"));
+        }
         let (cancel, _) = watch::channel(false);
         let session = Arc::new(Session {
             child: Mutex::new(child),
+            _background: background,
+            output_leaked,
             root,
             api: Api {
                 client: reqwest::Client::new(),
-                url: format!("http://127.0.0.1:{port}"),
+                url,
                 password,
             },
             bridge,
-            bridge_task,
             gate: Arc::new(Mutex::new(())),
             cancel,
             poisoned: std::sync::atomic::AtomicBool::new(false),
@@ -277,16 +447,18 @@ impl OpenCodeRuntime {
         });
         let result=async {
             for attempt in 0..100 {
-                if session.child.lock().await.try_wait().map_err(|_|failure("Cannot inspect OpenCode"))?.is_some(){return Err(failure("OpenCode exited during startup"));}
+                if session.child.lock().await.child.try_wait().map_err(|_|failure("Cannot inspect OpenCode"))?.is_some(){return Err(failure("OpenCode exited during startup"));}
                 if let Ok(info)=session.api.get("/api/info").await {
-                    if info["version"]!=OPENCODE_VERSION{return Err(invalid("OpenCode server version mismatch"));}
-                    // Boot the location and wait for the bundled plugin to confirm its catalog.
-                    let _=session.api.get("/api/plugin").await;
-                    if session.bridge.ready.load(Ordering::Acquire){break;}
+                    session.validate_info(&info).await?;
+                    let plugins = session.api.get("/api/plugin").await?;
+                    if session.bridge.ready.load(Ordering::Acquire) { validate_plugins(&plugins)?; break; }
                 }
                 if attempt==99{return Err(failure("Controlled OpenCode plugin was not ready"));}
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            let unauthenticated = session.api.client.get(format!("{}/api/info", session.api.url)).send().await.map_err(|_| failure("Cannot check OpenCode authentication"))?;
+            if unauthenticated.status() != reqwest::StatusCode::UNAUTHORIZED { return Err(invalid("OpenCode control plane requires authentication")); }
+            session.check_logs().await?;
             let created=session.api.post("/api/session",json!({"location":{"directory":session.root.path().join("workspace")},"model":{"providerID":"xgovernor","id":session.model["model"]},"title":"Workspace session"})).await?;
             let id=created["data"]["id"].as_str().ok_or_else(||failure("OpenCode omitted session identity"))?.to_owned();
             *session.bridge.session.write().await=id;
@@ -294,7 +466,7 @@ impl OpenCodeRuntime {
             Ok(())
         }.await;
         if let Err(e) = result {
-            let _ = session.child.lock().await.kill().await;
+            session.child.lock().await.terminate().await;
             return Err(e);
         }
         Ok(session)
@@ -318,19 +490,106 @@ pub struct Continuation {
     pub password: String,
 }
 
-fn controlled_config(model: &str, bridge: &str, token: &str, plugin: &str) -> Value {
+fn controlled_config(model: &str, bridge: &str, plugin: &str) -> Value {
     let mut permissions = vec![json!({"action":"*","resource":"*","effect":"deny"})];
     for t in TOOLS {
         permissions.push(json!({"action":t,"resource":"*","effect":"allow"}));
     }
     json!({"update":"disable","share":"disabled","snapshots":false,"lsp":false,"formatter":false,"warming":false,
         "permissions":permissions,"model":format!("xgovernor/{model}"),
-        "plugins":["-*","opencode.agent","opencode.tool.shell","opencode.tool.read","opencode.tool.write","opencode.tool.edit","opencode.tool.glob","opencode.tool.grep","opencode.config.provider","opencode.config.agent","xgovernor.operation-bridge"],
+        "plugins":std::iter::once("-*".to_owned()).chain(DISABLED_PLUGINS.iter().map(|id|format!("-{id}"))).chain(ACTIVE_PLUGINS.iter().map(|id|id.to_string())).collect::<Vec<_>>(),
         "policies":[{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"plugin.use","resource":plugin,"effect":"allow"},{"action":"mcp.use","resource":"*","effect":"deny"},{"action":"skill.use","resource":"*","effect":"deny"},{"action":"integration.connect","resource":"*","effect":"deny"},{"action":"integration.use","resource":"*","effect":"deny"},{"action":"integration.use","resource":"xgovernor","effect":"allow"},{"action":"websearch.use","resource":"*","effect":"deny"}],
         "agents":{"build":{"steps":16,"system":"Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available."}},
-        "providers":{"xgovernor":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":format!("{bridge}/model"),"apiKey":token},"models":{model:{"name":model,"limit":{"context":65536,"output":4096},"capabilities":{"tools":true}}}}}})
+        "providers":{"xgovernor":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":format!("{bridge}/model"),"apiKey":"local-proxy"},"models":{model:{"name":model,"limit":{"context":65536,"output":4096},"capabilities":{"tools":true}}}}}})
 }
 impl Session {
+    async fn validate_info(&self, info: &Value) -> Result<(), RuntimeError> {
+        if info["version"] != OPENCODE_VERSION
+            || !info["capabilities"]["persistentPty"].is_boolean()
+        {
+            return Err(invalid("OpenCode server identity or capability mismatch"));
+        }
+        if info["urls"]
+            .as_array()
+            .is_none_or(|urls| urls.len() != 1 || urls[0].as_str() != Some(&self.api.url))
+        {
+            return Err(invalid(
+                "OpenCode listener does not match private loopback address",
+            ));
+        }
+        let root = self
+            .root
+            .path()
+            .canonicalize()
+            .map_err(|_| failure("Cannot inspect private root"))?;
+        let tmp = info["paths"]["tmp"]
+            .as_str()
+            .ok_or_else(|| failure("OpenCode omitted temporary directory"))?;
+        for path in [PathBuf::from(tmp), self.root.path().join("data/opencode")] {
+            let path = path
+                .canonicalize()
+                .map_err(|_| failure("Cannot inspect OpenCode private directory"))?;
+            if !path.starts_with(&root) || path == root {
+                return Err(invalid("OpenCode directory escaped private root"));
+            }
+        }
+        Ok(())
+    }
+    async fn check_logs(&self) -> Result<(), RuntimeError> {
+        if self.output_leaked.load(Ordering::Acquire) {
+            return Err(failure(
+                "OpenCode process output failed credential boundary",
+            ));
+        }
+        let mut pending = vec![self.root.path().join("data")];
+        let secrets = [
+            &self.api.password,
+            &self.bridge.token,
+            &self.bridge.model_key,
+        ];
+        while let Some(path) = pending.pop() {
+            let mut entries = tokio::fs::read_dir(path)
+                .await
+                .map_err(|_| failure("Cannot inspect OpenCode logs"))?;
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(|_| failure("Cannot inspect OpenCode logs"))?
+            {
+                let kind = entry
+                    .file_type()
+                    .await
+                    .map_err(|_| failure("Cannot inspect OpenCode logs"))?;
+                if kind.is_symlink() {
+                    return Err(invalid("Unexpected link in OpenCode data directory"));
+                }
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if entry.path().extension().is_some_and(|e| e == "log") {
+                    if entry
+                        .metadata()
+                        .await
+                        .map_err(|_| failure("Cannot inspect OpenCode logs"))?
+                        .len()
+                        > 8 * 1024 * 1024
+                    {
+                        return Err(failure("OpenCode log exceeded inspection limit"));
+                    }
+                    let bytes = tokio::fs::read(entry.path())
+                        .await
+                        .map_err(|_| failure("Cannot inspect OpenCode logs"))?;
+                    if secrets
+                        .iter()
+                        .any(|s| !s.is_empty() && bytes.windows(s.len()).any(|w| w == s.as_bytes()))
+                    {
+                        return Err(failure("OpenCode log failed credential boundary"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn snapshot(&self) -> Result<RuntimeStateSnapshot, RuntimeError> {
         let id = self.bridge.session.read().await.clone();
         let value = self
@@ -465,6 +724,7 @@ impl AgentRuntime for OpenCodeRuntime {
                 .child
                 .lock()
                 .await
+                .child
                 .try_wait()
                 .map_err(|_| failure("Cannot inspect OpenCode"))?
                 .is_none()),
@@ -479,12 +739,7 @@ impl AgentRuntime for OpenCodeRuntime {
         })
         .await?;
         let _gate = s.gate.lock().await;
-        s.child
-            .lock()
-            .await
-            .kill()
-            .await
-            .map_err(|_| failure("Cannot stop OpenCode"))?;
+        s.child.lock().await.terminate().await;
         self.sessions.write().await.remove(id);
         Ok(())
     }
@@ -524,7 +779,8 @@ impl AgentRuntime for OpenCodeRuntime {
                     .api
                     .post(&format!("/api/session/{id}/interrupt"), json!({}))
                     .await;
-                let _ = s.child.lock().await.kill().await;
+                *s.bridge.turn.write().await = None;
+                s.child.lock().await.terminate().await;
                 let _ = s.bridge.backend.cancel_turn(&request.turn_id).await;
             }
             // Fence new calls before draining existing backend work and publishing a terminal event.
@@ -580,11 +836,10 @@ impl AgentRuntime for OpenCodeRuntime {
             .post(&format!("/api/session/{id}/interrupt"), json!({}))
             .await;
         let cleanup = s.bridge.backend.cancel_turn(&active).await;
-        if interrupt.is_err() || cleanup.is_err() {
-            s.poisoned.store(true, Ordering::Release);
-            let _ = s.child.lock().await.kill().await;
-        }
+        let _activity = s.bridge.activity.write().await;
         s.cancel.send_replace(true);
+        s.poisoned.store(true, Ordering::Release);
+        s.child.lock().await.terminate().await;
         interrupt?;
         cleanup.map_err(|_| failure("Sandbox cancellation cleanup is unconfirmed"))?;
         Ok(())
@@ -629,9 +884,13 @@ async fn drive_turn(
         .post(&format!("/api/session/{id}/prompt"), json!({"text":r.text}))
         .await?;
     let mut cancelled = s.cancel.subscribe();
+    if *cancelled.borrow() {
+        return Ok((SessionTurnOutcome::Cancelled, SessionUsage::default()));
+    }
     let mut buffer = Vec::new();
     let mut sequence = 0;
     let mut names = HashMap::<String, String>::new();
+    let mut pending_text = String::new();
     let outcome = 'events: loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
@@ -651,8 +910,40 @@ async fn drive_turn(
             let text =
                 std::str::from_utf8(&frame).map_err(|_| failure("Invalid OpenCode event"))?;
             for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
-                let event: Value =
+                let mut event: Value =
                     serde_json::from_str(line).map_err(|_| failure("Invalid OpenCode event"))?;
+                let relevant = event["data"]["sessionID"]
+                    .as_str()
+                    .or_else(|| event["data"]["form"]["sessionID"].as_str())
+                    == Some(&id);
+                if !relevant {
+                    continue;
+                }
+                if matches!(
+                    event["type"].as_str(),
+                    Some("form.created" | "permission.asked" | "question.asked")
+                ) {
+                    return Err(failure("OpenCode requested unsupported user interaction"));
+                }
+                if event["type"] == "session.text.delta" {
+                    pending_text.push_str(event["data"]["delta"].as_str().unwrap_or(""));
+                    let secrets = [&s.bridge.model_key, &s.bridge.token, &s.api.password];
+                    for secret in secrets {
+                        if !secret.is_empty() {
+                            pending_text = pending_text.replace(secret, "[redacted]");
+                        }
+                    }
+                    let keep = secrets.iter().map(|s| s.len()).max().unwrap_or(0);
+                    let mut end = pending_text.len().saturating_sub(keep);
+                    while !pending_text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    event["data"]["delta"] = pending_text.drain(..end).collect::<String>().into();
+                }
+                sanitize(
+                    &mut event,
+                    &[&s.bridge.model_key, &s.bridge.token, &s.api.password],
+                );
                 let data = &event["data"];
                 if data["sessionID"].as_str() != Some(&id) {
                     continue;
@@ -714,6 +1005,25 @@ async fn drive_turn(
             }
         }
     };
+    if !pending_text.is_empty() {
+        let mut delta = Value::String(pending_text);
+        sanitize(
+            &mut delta,
+            &[&s.bridge.model_key, &s.bridge.token, &s.api.password],
+        );
+        sequence += 1;
+        tx.send(RuntimeEvent::OutputDelta {
+            stream_id: r.turn_id.clone(),
+            sequence,
+            delta: delta.as_str().unwrap_or("").into(),
+        })
+        .await
+        .map_err(|_| failure("Runtime receiver closed"))?;
+    }
+    if outcome == SessionTurnOutcome::Cancelled {
+        return Ok((outcome, SessionUsage::default()));
+    }
+    s.check_logs().await?;
     let messages = s
         .api
         .get(&format!("/api/experimental/session/{id}/export"))

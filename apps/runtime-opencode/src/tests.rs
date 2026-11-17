@@ -146,7 +146,12 @@ async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
 async fn operation_binding_rejects_stale_and_cross_session_requests() {
     let dir = tempfile::tempdir().unwrap();
     let backend = backend::local::local_backend(dir.path().into(), None, None, None).unwrap();
-    let bridge = Bridge::new(backend, "secret".into(), "http://localhost".into());
+    let bridge = Bridge::new(
+        backend,
+        "secret".into(),
+        "http://localhost".into(),
+        "control-password".into(),
+    );
     *bridge.session.write().await = "branch-a".into();
     *bridge.turn.write().await = Some("current".into());
     let (url, task) = bridge.listen().await.unwrap();
@@ -161,4 +166,92 @@ async fn operation_binding_rejects_stale_and_cross_session_requests() {
     }
     assert!(!dir.path().join("forbidden").exists());
     task.abort();
+}
+
+async fn controlled_session() -> TestResultSession {
+    let dir = tempfile::tempdir()?;
+    let backend = backend::local::local_backend(dir.path().into(), None, None, None)?;
+    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
+    checked(
+        runtime
+            .start(
+                request("boundary", None),
+                RuntimeExecutionContext {
+                    operation_backend: backend,
+                },
+            )
+            .await,
+    )?;
+    let session = checked(runtime.session("boundary").await)?;
+    Ok((runtime, session, dir))
+}
+type TestResultSession =
+    Result<(OpenCodeRuntime, Arc<Session>, tempfile::TempDir), Box<dyn std::error::Error>>;
+
+#[tokio::test]
+#[ignore = "requires OpenCode 2.3.0 and the configured real model"]
+async fn controlled_active_plugins_and_model_tools() -> TestResult {
+    let (runtime, s, _dir) = controlled_session().await?;
+    let inventory = checked(s.api.get("/api/plugin").await)?;
+    checked(validate_plugins(&inventory))?;
+    println!("active plugin inventory: {inventory}");
+    let mut unexpected = inventory.clone();
+    unexpected["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"opencode.browser","state":{"status":"active"}}));
+    assert!(validate_plugins(&unexpected).is_err());
+    let mut rx = checked(
+        runtime
+            .submit_turn(RuntimeTurnRequest {
+                runtime_id: "boundary".into(),
+                turn_id: "catalog".into(),
+                text: "Reply boundary-ok without using tools.".into(),
+                entry: Default::default(),
+                llm: None,
+                reasoning_effort: None,
+                ext: Default::default(),
+            })
+            .await,
+    )?;
+    let mut complete = false;
+    while let Some(event) = rx.recv().await {
+        if let RuntimeEvent::Completed {
+            outcome: SessionTurnOutcome::Complete,
+            ..
+        } = event
+        {
+            complete = true;
+        }
+        if let RuntimeEvent::Failed { error, .. } = event {
+            return Err(error.message.into());
+        }
+    }
+    assert!(complete);
+    let names: BTreeSet<_> = s.bridge.model_tools.lock().await.iter().cloned().collect();
+    assert_eq!(names, TOOLS.iter().map(|s| s.to_string()).collect());
+    println!("actual model request tools: {names:?}; credential boundary passed");
+    checked(runtime.stop("boundary").await)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires OpenCode 2.3.0"]
+async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
+    let (runtime, s, _dir) = controlled_session().await?;
+    let info = checked(s.api.get("/api/info").await)?;
+    checked(s.validate_info(&info).await)?;
+    checked(validate_plugins(&checked(s.api.get("/api/plugin").await)?))?;
+    assert_eq!(info["capabilities"]["persistentPty"], true);
+    let response = s
+        .api
+        .client
+        .get(format!("{}/api/info", s.api.url))
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    checked(s.check_logs().await)?;
+    println!("authenticated loopback info: {info}; unauthenticated=401; private data/tmp and startup logs checked");
+    checked(runtime.stop("boundary").await)?;
+    Ok(())
 }
