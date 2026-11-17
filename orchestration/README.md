@@ -113,12 +113,13 @@ Create a separate private harness environment and set top-level
 
 ```sh
 python3 -m venv "$HOME/.local/share/swebench-harness"
-"$HOME/.local/share/swebench-harness/bin/pip" install swebench
+"$HOME/.local/share/swebench-harness/bin/pip" install 'swebench==4.1.0'
 ```
 
 This installs the harness and its Python dependencies; do not download task
 images as part of installation. Keep the harness separate from the bundled
-algorithm environment. Missing harness, Docker or instance images produce an
+algorithm environment. Version 4.1.0 supports the image namespace and cache
+options used by the official evaluator. Missing harness, Docker or instance images produce an
 explicit `not_run` reason, rather than a passing evaluation. See
 [task guide](tasks/README.md) for result semantics.
 

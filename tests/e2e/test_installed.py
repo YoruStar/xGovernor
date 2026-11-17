@@ -6,13 +6,14 @@ import re
 from pathlib import Path
 import subprocess
 import time
+import tempfile
 import unittest
 import urllib.request
 
 
 class InstalledScenarios(unittest.TestCase):
     def setUp(self):
-        required = ['MCTS_E2E_HOME', 'MCTS_E2E_REQUEST', 'MCTS_E2E_CANCEL_REQUEST', 'MCTS_E2E_OPENCODE']
+        required = ['MCTS_E2E_HOME', 'MCTS_E2E_REQUEST', 'MCTS_E2E_OPENCODE_REQUEST', 'MCTS_E2E_OPENCODE']
         missing = [name for name in required if not os.environ.get(name)]
         if missing:
             self.skipTest('real E2B/model installation not configured: ' + ', '.join(missing))
@@ -44,8 +45,9 @@ class InstalledScenarios(unittest.TestCase):
         # unit, so a failed monitor cannot kill execution through its own cgroup.
         unit = 'mcts-e2e-cli-' + str(os.getpid())
         acceptance = self.home / 'acceptance.json'
+        acceptance.unlink(missing_ok=True)
         launcher = subprocess.Popen(['systemd-run', '--quiet', '--pipe', '--unit=' + unit,
-                        '-p', 'CPUQuota=200%', '-p', 'MemoryMax=6G', '-p', 'MemorySwapMax=0',
+                        '-p', 'CPUQuota=100%', '-p', 'MemoryMax=3G', '-p', 'MemorySwapMax=0',
                         '-p', 'TasksMax=512', '-p', 'RuntimeMaxSec=' + str(self.timeout),
                         'python3', '-c',
                         'import json,os,subprocess,sys,time; p=json.loads(sys.stdin.readline()); '
@@ -64,6 +66,9 @@ class InstalledScenarios(unittest.TestCase):
         subprocess.run(['systemctl','stop',unit],check=True)
         launcher.wait(timeout=30)
         print('CLI_SCENARIO', json.dumps(result), flush=True)
+        self.check_delivery(run_id, result)
+
+    def check_delivery(self, run_id, result):
         self.assertEqual(result['run']['status'], 'completed', result)
         self.assertEqual(result['run']['cleanup'], 'complete', result)
         directory = Path(self.config['runs_dir']) / run_id
@@ -80,15 +85,15 @@ class InstalledScenarios(unittest.TestCase):
         probe = config_dir / 'plugins/entry-check.js'
         probe.write_text(Path(__file__).with_name('opencode_entry.js').read_text())
         self.addCleanup(probe.unlink)
-        evidence = self.home / 'opencode-entry'
-        evidence.mkdir(exist_ok=False)
+        evidence = Path(tempfile.mkdtemp(prefix='opencode-entry-', dir=self.home))
+        print('OPENCODE_EVIDENCE', str(evidence), flush=True)
         env = dict(self.env, MCTS_ENTRY_DIRECTORY=str(evidence),
-                   MCTS_ENTRY_REQUEST=str(Path(os.environ['MCTS_E2E_CANCEL_REQUEST']).resolve()),
+                   MCTS_ENTRY_REQUEST=str(Path(os.environ['MCTS_E2E_OPENCODE_REQUEST']).resolve()),
                    OPENCODE_CONFIG_DIR=str(config_dir))
         log = (evidence / 'opencode.log').open('w')
         unit = 'mcts-e2e-opencode-' + str(os.getpid())
         process = subprocess.Popen(['systemd-run', '--quiet', '--pipe', '--unit=' + unit,
-                                    '-p','CPUQuota=200%', '-p','MemoryMax=6G', '-p','MemorySwapMax=0',
+                                    '-p','CPUQuota=100%', '-p','MemoryMax=3G', '-p','MemorySwapMax=0',
                                     '-p','TasksMax=512', '-p','RuntimeMaxSec=' + str(self.timeout),
                                     'python3','-c','import json,os,sys; p=json.loads(sys.stdin.readline()); '
                                     'os.environ.update(p["env"]); os.chdir(p["cwd"]); '
@@ -118,8 +123,7 @@ class InstalledScenarios(unittest.TestCase):
             self.assertTrue((evidence / 'result.json').exists(), 'OpenCode MCP scenario timed out')
             result = json.loads((evidence / 'result.json').read_text())
             print('PLUGIN_SCENARIO',json.dumps(result),flush=True)
-            self.assertEqual(result['run']['status'],'cancelled',result)
-            self.assertEqual(result['run']['cleanup'],'complete',result)
+            self.check_delivery(result['run']['run_id'], result)
         finally:
             subprocess.run(["systemctl","stop",unit],check=True)
             try:

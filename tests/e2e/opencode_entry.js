@@ -14,7 +14,7 @@ export default {
       const directory = process.env.MCTS_ENTRY_DIRECTORY;
       const transcript = [];
       try {
-        const session = await ctx.session.create({ title: 'MCTS cancellation', permissions: [{ action: '*', resource: '*', effect: 'allow' }] });
+        const session = await ctx.session.create({ title: 'MCTS task delivery', permissions: [{ action: '*', resource: '*', effect: 'allow' }] });
         async function call(name, input) {
           const tool = tools.find(t => t.id === 'mcts_' + name);
           const output = await tool.execute(input, { sessionID: session.id, messageID: 'msg_entry', id: 'call_entry', agent: 'build', signal: new AbortController().signal, progress: () => {} });
@@ -28,24 +28,17 @@ export default {
         }
         const request = JSON.parse(readFileSync(process.env.MCTS_ENTRY_REQUEST, 'utf8'));
         const start = await call('mcts_start', request);
-        let status;
-        for (let i = 0; i < 180; i++) {
-          status = await call('mcts_status', { run_id: start.run_id, after_sequence: 0, limit: 1000 });
-          if (status.events.some(e => e.type === 'execution')) break;
-          if (['failed', 'interrupted'].includes(status.run.status)) throw Error(JSON.stringify(status));
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-        if (!status.events.some(e => e.type === 'execution')) throw Error('No real backend execution before cancellation');
-        await call('mcts_cancel', { run_id: start.run_id, reason: 'cancel after real backend execution' });
-        for (let i = 0; i < 300; i++) {
+        const deadline = Date.now() + Number(process.env.MCTS_E2E_TIMEOUT ?? 3000) * 1000;
+        while (Date.now() < deadline) {
+          await call('mcts_status', { run_id: start.run_id, after_sequence: 0, limit: 1000 });
           const result = await call('mcts_result', { run_id: start.run_id });
-          if (['cancelled', 'failed', 'interrupted'].includes(result.run.status)) {
+          if (['completed', 'cancelled', 'failed', 'interrupted'].includes(result.run.status)) {
             writeFileSync(directory + '/result.json', JSON.stringify(result));
             return;
           }
-          await new Promise(resolve => setTimeout(resolve, 1000));
+          await new Promise(resolve => setTimeout(resolve, 5000));
         }
-        throw Error('Cancellation did not terminate');
+        throw Error('Task did not terminate');
       } catch (error) {
         writeFileSync(directory + '/failure.txt', inspect(error, { depth: 8 }));
       }
