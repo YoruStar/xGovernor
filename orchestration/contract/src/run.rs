@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::execution::{Capability, Failure, Isolation, NetworkPolicy};
+use crate::execution::{
+    Capability, Failure, ForkRequest, Isolation, MutationContext, NetworkPolicy,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetLimits {
@@ -60,6 +62,25 @@ pub struct RunConfig {
     pub backend: BackendSelection,
     pub requirements: ExecutionRequirements,
     pub algorithm: AlgorithmConfig,
+}
+
+impl RunConfig {
+    /// Construct every host-initiated branch, including scoring and official
+    /// evaluation, from this persisted effective configuration. Task defaults
+    /// and user overrides must already have been resolved before persistence.
+    pub fn fork_request(
+        &self,
+        context: MutationContext,
+        parent_state_id: String,
+        inherit_history: bool,
+    ) -> ForkRequest {
+        ForkRequest {
+            context,
+            parent_state_id,
+            network_policy: self.network_policy,
+            inherit_history,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

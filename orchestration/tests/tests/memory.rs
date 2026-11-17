@@ -107,7 +107,7 @@ impl ExecutionBackend for Backend {
     async fn fork(&self, r: ForkRequest) -> BackendResult<Branch> {
         let mut m = self.0.lock().unwrap();
         let result = m.mutation("host.fork", &r.context, &r, |m| {
-            if !r.offline {
+            if r.network_policy != NetworkPolicy::Offline {
                 return Err(rejected(ErrorCode::Unsupported));
             }
             let files = m

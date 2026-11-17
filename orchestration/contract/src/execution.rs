@@ -82,26 +82,11 @@ pub struct ForkRequest {
     #[serde(flatten)]
     pub context: MutationContext,
     pub parent_state_id: String,
-    /// Legacy wire spelling for the network policy. Absent means allow internet.
-    #[serde(default)]
-    pub offline: bool,
+    /// Required effective policy from the persisted run configuration, possibly
+    /// tightened by the RPC mapper. There is no backend default or wire boolean.
+    pub network_policy: NetworkPolicy,
     /// False copies the workspace but starts an empty Agent conversation.
-    #[serde(default = "inherit_history_default")]
     pub inherit_history: bool,
-}
-
-fn inherit_history_default() -> bool {
-    true
-}
-
-impl ForkRequest {
-    pub fn network_policy(&self) -> NetworkPolicy {
-        if self.offline {
-            NetworkPolicy::Offline
-        } else {
-            NetworkPolicy::AllowInternet
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

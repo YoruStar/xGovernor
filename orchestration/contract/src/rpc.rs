@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::execution::*;
-use crate::run::RunStatus;
+use crate::run::{RunConfig, RunStatus};
 
 pub const API_VERSION: &str = "mcts.rpc.v1";
 
@@ -87,13 +87,42 @@ impl From<BackendError> for RpcError {
     }
 }
 
+/// Legacy algorithm wire input only. Never pass this boolean to a backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostForkParams {
+    #[serde(flatten)]
+    pub context: MutationContext,
+    pub parent_state_id: String,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default = "inherit_history_default")]
+    pub inherit_history: bool,
+}
+
+fn inherit_history_default() -> bool {
+    true
+}
+
+impl HostForkParams {
+    /// The caller loads the run record identified by context.call.run_id after
+    /// authorization. Algorithm input can tighten, never relax, that policy.
+    pub fn into_backend_request(self, recorded_config: &RunConfig) -> ForkRequest {
+        let mut request =
+            recorded_config.fork_request(self.context, self.parent_state_id, self.inherit_history);
+        if self.offline {
+            request.network_policy = NetworkPolicy::Offline;
+        }
+        request
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum HostCall {
     #[serde(rename = "host.snapshot")]
     Snapshot(SnapshotRequest),
     #[serde(rename = "host.fork")]
-    Fork(ForkRequest),
+    Fork(HostForkParams),
     #[serde(rename = "host.agent_turn")]
     AgentTurn(AgentTurnRequest),
     #[serde(rename = "host.cancel_job")]

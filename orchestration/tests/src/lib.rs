@@ -25,7 +25,7 @@ impl Fixture<'_> {
         ForkRequest {
             context: self.mutation(key),
             parent_state_id: state.into(),
-            offline: self.network_policy == NetworkPolicy::Offline,
+            network_policy: self.network_policy,
             inherit_history: true,
         }
     }
