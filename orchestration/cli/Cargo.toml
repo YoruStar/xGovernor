@@ -8,9 +8,6 @@ license.workspace = true
 name = "mcts"
 path = "src/main.rs"
 
-[features]
-test-support = ["dep:orchestration-compat"]
-
 [dependencies]
 orchestration-contract = { path = "../contract" }
 orchestration-run-manager = { path = "../run-manager" }
@@ -25,7 +22,6 @@ async-trait.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 xgovernor-mcp = { path = "../mcp" }
-orchestration-compat = { path = "../tests", features = ["test-support"], optional = true }
 clap.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "io-std"] }

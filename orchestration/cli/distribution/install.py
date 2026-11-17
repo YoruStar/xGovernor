@@ -34,13 +34,14 @@ def main():
         prefix_created = True
         for name in ['bin', 'wheelhouse', 'plugins', 'skills', 'examples']:
             shutil.copytree(source / name, prefix / name)
-        if manifest['test_support']:
-            shutil.copytree(source / 'algorithms', prefix / 'algorithms')
         shutil.copy2(source / 'distribution.json', prefix / 'distribution.json')
         subprocess.run([sys.executable, '-m', 'venv', str(prefix / 'python')], check=True)
         python = prefix / 'python/bin/python3'
         subprocess.run([str(python), '-m', 'pip', 'install', '--no-index', '--find-links', str(prefix / 'wheelhouse'),
                         'xgovernor-mcts==0.1.0', 'xgovernor-tasks==0.1.0', 'xgovernor-opencode-host==0.1.0'], check=True)
+        algorithm = prefix / 'algorithms/mcts'
+        algorithm.mkdir(parents=True)
+        (algorithm / '__main__.py').write_text('from xgovernor_mcts.bridge.managed import main\nmain()\n')
         launcher = prefix / 'bin/mcts'
         launcher.rename(prefix / 'bin/mcts-native')
         launcher.write_text('#!/bin/sh\nexport PATH=' + shlex.quote(str(prefix / 'python/bin')) + ':"$PATH"\nexec ' +
@@ -49,8 +50,6 @@ def main():
         configuration = json.loads((prefix / 'examples/config.json').read_text())
         configuration.update(runs_dir=str(prefix / 'runs'), algorithms_dir=str(prefix / 'algorithms'),
                              python_executable=str(python), package_directory=str(prefix))
-        if manifest['test_support']:
-            configuration['backends'] = [{'kind': 'e2b', 'driver': 'memory-test'}]
         config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(config_path, 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
             config_created = True
@@ -61,7 +60,7 @@ def main():
         if prefix_created:
             shutil.rmtree(prefix)
         raise
-    print('Installed ' + ('TEST-ONLY ' if manifest['test_support'] else '') + 'mcts into ' + str(prefix))
+    print('Installed mcts into ' + str(prefix))
     print('Add to your shell: export PATH=' + shlex.quote(str(prefix / 'bin')) + ':"$PATH"')
     print('Configuration: ' + str(config_path))
 

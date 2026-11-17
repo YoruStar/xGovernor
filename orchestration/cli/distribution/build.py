@@ -14,7 +14,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--profile', choices=['dev', 'release'], default='release')
-    parser.add_argument('--test-support', action='store_true', help='include memory driver and minimal algorithm; never deploy')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     output = args.output.resolve()
@@ -22,8 +21,6 @@ def main():
     if output.exists():
         parser.error('output already exists')
     command = ['cargo', 'build', '--locked', '-p', 'orchestration-cli', '--profile', args.profile]
-    if args.test_support:
-        command += ['--features', 'test-support']
     subprocess.run(command, cwd=root, check=True)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=root))
     target = Path(metadata['target_directory']) / ('debug' if args.profile == 'dev' else 'release')
@@ -45,13 +42,9 @@ def main():
                             ignore=shutil.ignore_patterns('__pycache__', '*.egg-info', 'build'))
             sources.append(str(destination))
         subprocess.run([os.sys.executable, '-m', 'pip', 'wheel', '--wheel-dir', str(package / 'wheelhouse'), *sources], check=True)
-        if args.test_support:
-            shutil.copytree(root / 'orchestration/cli/tests/fixtures/minimal', package / 'algorithms/minimal',
-                            ignore=shutil.ignore_patterns('__pycache__'))
         (package / 'distribution.json').write_text(json.dumps({
             'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
             'machine': os.uname().machine, 'python': list(os.sys.version_info[:2]),
-            'test_support': args.test_support,
         }, indent=2) + '\n')
         with tarfile.open(output, 'w:gz') as archive:
             archive.add(package, arcname='mcts')

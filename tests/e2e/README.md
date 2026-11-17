@@ -28,3 +28,6 @@ heavy lock for both scenarios, limit the worker and monitoring units together
 to the available CPU/memory, and keep worker units separate from monitor units.
 Keep the private home and run records until evidence and resource identities
 have been collected; the tests do not remove them on failure.
+
+The contract compatibility crate retains its small in-memory backend for isolated
+interface unit tests. It is not a CLI driver or a distributable execution option.

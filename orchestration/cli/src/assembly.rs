@@ -19,12 +19,6 @@ pub fn assemble(
     policy: NetworkPolicy,
     resolve_files: bool,
 ) -> Result<Arc<dyn ExecutionBackend>> {
-    #[cfg(feature = "test-support")]
-    if descriptor.driver == "memory-test" {
-        return Ok(Arc::new(orchestration_compat::memory::MemoryBackend::new(
-            false,
-        )));
-    }
     if descriptor.driver != "own" || descriptor.kind != BackendKind::E2b {
         return Err("backend kind/driver is not supported by this distribution".into());
     }
@@ -211,7 +205,8 @@ impl SessionEnvironmentNormalizer for Environment {
             _ => return Err(invalid()),
         };
         let mut options = self.options.clone();
-        if let Some(supplied) = request.deployment.options["provider_options"].as_object() {
+        if let Some(supplied) = request.deployment.options.get("provider_options") {
+            let supplied = supplied.as_object().ok_or_else(invalid)?;
             for (key, value) in supplied {
                 match key.as_str() {
                     "workspace_root" | "template_id" => {
