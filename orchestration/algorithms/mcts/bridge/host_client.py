@@ -34,7 +34,9 @@ class RpcHostCapabilities:
         require_capability(self.granted, capability)
         common = {"plugin_id": self.plugin_id, "run_id": self.run_id}
         if getattr(self, "operation_timeout_ms", None) is not None:
-            params = {**params, "timeout_ms": min(params.get("timeout_ms", 30000), self.operation_timeout_ms)}
+            limit = 120_000 if method in {"host.fork", "host.snapshot"} else 30_000
+            remaining = self.operation_timeout_ms()
+            params = {**params, "timeout_ms": min(params.get("timeout_ms", 30000), remaining, limit)}
         response = self.peer.call(method, {**common, **params}, timeout=params.get("timeout_ms", 30000) / 1000)
         if "error" in response:
             error = response["error"]

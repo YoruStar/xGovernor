@@ -23,6 +23,46 @@ use crate::{Result, RunManager, Usage};
 const CALL_MS: u64 = 1000;
 const MAX_LINE: u64 = 1024 * 1024;
 
+struct EventValidator {
+    _child: Child,
+    input: ChildStdin,
+    output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl EventValidator {
+    fn start() -> Result<Self> {
+        let mut child = Command::new("python3")
+            .args(["-u", "-m", "xgovernor_mcts.bridge.event_validator"])
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let input = child.stdin.take().ok_or("validator stdin unavailable")?;
+        let output =
+            BufReader::new(child.stdout.take().ok_or("validator stdout unavailable")?).lines();
+        Ok(Self {
+            _child: child,
+            input,
+            output,
+        })
+    }
+
+    async fn validate(&mut self, value: &Value) -> Result<()> {
+        send(&mut self.input, value.clone()).await?;
+        let line = tokio::time::timeout(Duration::from_secs(5), self.output.next_line())
+            .await??
+            .ok_or("event validator exited")?;
+        let response: Value = serde_json::from_str(&line)?;
+        if response["valid"] != true {
+            return Err("algorithm event does not match MCTS events schema".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Resources {
     states: BTreeSet<String>,
@@ -301,10 +341,11 @@ impl Worker<'_> {
 
     async fn run(&mut self) -> Result<(RunStatus, RunResult)> {
         self.renew().await?;
-        let root = PrepareRootRequest {
+        let mut root = PrepareRootRequest {
             context: self.mutation("root"),
             root: self.config.root_description(&self.request)?,
         };
+        root.context.call.timeout_ms = self.call_timeout("host.prepare_root");
         let backend = self.backend.clone();
         let snapshot: Snapshot = serde_json::from_value(
             self.mutation_call(
@@ -385,6 +426,22 @@ impl Worker<'_> {
         outcome
     }
 
+    fn remaining_time_ms(&self) -> u64 {
+        self.request
+            .config
+            .budget
+            .max_time_ms
+            .saturating_sub(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+
+    fn call_timeout(&self, method: &str) -> u64 {
+        let limit = match method {
+            "host.prepare_root" | "host.fork" | "host.snapshot" => 120_000,
+            _ => 30_000,
+        };
+        self.remaining_time_ms().min(limit).max(1)
+    }
+
     fn non_token_budget_available(&self) -> bool {
         self.started.elapsed().as_millis() < u128::from(self.request.config.budget.max_time_ms)
             && self
@@ -410,6 +467,11 @@ impl Worker<'_> {
         send(input, json!({"jsonrpc":"2.0","id":"manager-initialize","method":"plugin.initialize","params":InitializeParams {
             plugin_id: self.context().plugin_id, supported_api_versions: vec![API_VERSION.into()], host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
         }})).await?;
+        let mut validator = if self.request.config.algorithm.namespace == "mcts" {
+            Some(EventValidator::start()?)
+        } else {
+            None
+        };
         let mut started = false;
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut deadline = Instant::now() + Duration::from_secs(10);
@@ -436,7 +498,7 @@ impl Worker<'_> {
                             plugin_id: self.context().plugin_id, run_id: self.run_id.clone(), session_id: self.request.source_session.as_ref().map_or(String::new(), |s| s.session_id.clone()),
                             turn_id: self.request.source_session.as_ref().and_then(|s| s.turn_id.clone()).unwrap_or_default(),
                             root_state_id: self.root.clone(), goal: self.request.goal.clone(), content: self.request.content.clone(),
-                            budget: WireBudget::from_config(&self.request.config)?,
+                            budget: { let mut budget = WireBudget::from_config(&self.request.config)?; budget.max_time_ms = self.remaining_time_ms(); budget },
                             granted_capabilities: capabilities.clone(),
                         };
                         send(input, json!({"jsonrpc":"2.0","id":"manager-start","method":"plugin.start","params":start})).await?;
@@ -480,7 +542,9 @@ impl Worker<'_> {
                             .and_then(|summary| summary.strip_prefix("mcts.event.v1 "));
                         let payload = if self.request.config.algorithm.namespace == "mcts" {
                             if let Some(encoded) = structured {
-                                let payload: EventPayload = serde_json::from_str(encoded)?;
+                                let raw: Value = serde_json::from_str(encoded)?;
+                                validator.as_mut().ok_or("event validator unavailable")?.validate(&raw).await?;
+                                let payload: EventPayload = serde_json::from_value(raw)?;
                                 if !matches!(payload, EventPayload::Node { .. } | EventPayload::Score { .. }
                                     | EventPayload::Selection { .. } | EventPayload::Artifact { .. }
                                     | EventPayload::Extension { .. }) {
@@ -500,6 +564,11 @@ impl Worker<'_> {
                                 name: method.into(), data: serde_json::to_value(&event.payload)?,
                             }
                         };
+                        if structured.is_none() {
+                            if let Some(validator) = validator.as_mut() {
+                                validator.validate(&serde_json::to_value(&payload)?).await?;
+                            }
+                        }
                         self.manager.record_event(&self.run_id, EventSource { source: "algorithm".into(), source_sequence: event.sequence }, payload)?;
                         match method {
                             "plugin.completed" if stop.is_none() => {
@@ -608,15 +677,16 @@ impl Worker<'_> {
 
     async fn dispatch(&mut self, value: &Value) -> Result<Value> {
         let method = value["method"].as_str().ok_or("missing host method")?;
-        let params = &value["params"];
-        let context: CallContext = serde_json::from_value(params.clone())?;
+        let mut params = value["params"].clone();
+        let mut context: CallContext = serde_json::from_value(params.clone())?;
         if context.run_id != self.run_id
             || context.plugin_id != self.context().plugin_id
             || context.timeout_ms == 0
-            || context.timeout_ms > CALL_MS
         {
-            return Err("host context is not authorized or deadline exceeds 1000ms".into());
+            return Err("host context is not authorized or deadline is zero".into());
         }
+        context.timeout_ms = context.timeout_ms.min(self.call_timeout(method));
+        params["timeout_ms"] = json!(context.timeout_ms);
         if let Some(branch) = params["branch_id"].as_str() {
             if !self.resources.branches.contains(branch) {
                 return Err("branch is not owned by this run".into());

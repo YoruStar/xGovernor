@@ -36,19 +36,38 @@ Search and evaluation continue to use the existing task implementations.
 
 Run management owns the budget. In managed runs, remaining tokens equal the
 `plugin.start` budget minus usage from distinct `host.job.completed/failed`
-notifications, the same source used by the manager. There is no environment
+notifications, the same source used by the manager. Each managed job has one
+immutable terminal usage record, so its job ID is charged once even if the
+notification or receipt is replayed; legacy hosts retain sequence-based accounting. There is no environment
 fallback or separate algorithm token allowance. Expansion stops when remaining
-tokens reach the finishing reserve (default 10%, configurable from 0 to 1).
+tokens or remaining time reach the finishing reserve (default 10% of each
+starting allowance, configurable from 0 to 1 via `finish_reserve_ratio`). The
+manager subtracts root preparation and startup time before sending the time
+allowance in `plugin.start`; the algorithm reserves time from that allowance.
 Already admitted work may report tail usage. Selection, export and official
 evaluation continue; the manager refuses new model turns at the token hard
 limit, while file/command/snapshot operations remain available for finishing.
 Selection retains its existing fallback if a model turn is refused. The run's
 time limit and cancellation remain authoritative, including during finishing.
 
-Structured events use the existing progress summary transport with the prefix
-`mcts.event.v1 ` followed by a JSON contract event payload. The manager persists
+The first stdio version transports structured events in the existing progress
+summary with the prefix
+`mcts.event.v1 ` followed by a JSON contract event payload. A dedicated event
+transport awaits a future protocol version. Before persistence the manager
+strictly validates the entire envelope against the installed events schema;
+invalid or unknown payloads fail the run and are never written as public events.
+The manager persists
 node, score, selection and artifact events using the common contract types;
 MCTS expansion, oracle revisions and stop details use version 1 of the
 [MCTS event extension schema](resources/events-v1.schema.json). Legacy progress
 notifications remain namespaced extensions. Lifecycle events belong to the
 manager. Artifact references are published by the manager after export.
+
+Managed host call deadlines are bounded by the run's remaining time: forks and
+snapshots allow up to 120 seconds, other calls up to 30 seconds. These are RPC
+operation deadlines; accepted jobs still run under the overall time budget.
+The manager prepares the root with up to 120 seconds within that same budget.
+The hard time deadline cancels execution, including finishing; the reserve is
+an early expansion stop, not an extension of the approved deadline. Already
+admitted work can consume that reserve, so export is not guaranteed after the
+hard deadline or explicit cancellation.

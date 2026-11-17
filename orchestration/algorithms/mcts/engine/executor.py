@@ -645,14 +645,14 @@ class RunExecutor:
         self.reason = "cancelled by host"
         self.deadline = 0.0
         self.tokens = 0
-        self._accounted_jobs: set[str] = set()
+        self._accounted_jobs: set[str | tuple[str, int]] = set()
         self._usage_lock = threading.Lock()
         self._search_lock = threading.Lock()
         self._search_events: list[tuple[str, str, float, int | None]] = []
         self.official_started = False
         self.official_done = False
         if self.managed_parameters is not None:
-            self.host.operation_timeout_ms = 1000
+            self.host.operation_timeout_ms = self.remaining_ms
             managed_host = self.host
             previous = managed_host.peer.on_notification
 
@@ -711,13 +711,15 @@ class RunExecutor:
     def _record_job_usage(self, job_id: str, job) -> None:
         """Count one terminal host job's usage exactly once per run.
 
-        The registry already drops out-of-order notifications, but a defensive
-        dedup here prevents the same terminal event from being charged twice
-        when a caller polls the same receipt more than once.
+        Managed jobs have one immutable terminal usage record, deduplicated by
+        job ID. Legacy hosts retain their sequence-based accounting convention.
         """
-        key = job_id
+        key = job_id if self.managed_parameters is not None else (job_id, getattr(job, "sequence", 0))
         usage = job.usage or {}
-        delta = int(usage.get("total_tokens", usage.get("tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0))))
+        fallback = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+        if self.managed_parameters is not None:
+            fallback = usage.get("tokens", fallback)
+        delta = int(usage.get("total_tokens", fallback))
         with self._usage_lock:
             if key in self._accounted_jobs:
                 return
@@ -747,6 +749,21 @@ class RunExecutor:
             reserve = math.ceil(limit * self.managed_parameters.get("finish_reserve_ratio", 0.1))
             return self.remaining_tokens <= reserve
         return limit is not None and self.tokens >= limit
+
+    def _time_exhausted(self) -> bool:
+        if self.managed_parameters is None:
+            return False
+        reserve_ms = math.ceil(self.params["budget"]["max_time_ms"] *
+                               self.managed_parameters.get("finish_reserve_ratio", 0.1))
+        return (self.deadline - time.monotonic()) * 1000 <= reserve_ms
+
+    def _exploration_exhausted(self) -> bool:
+        return self._token_exhausted() or self._time_exhausted()
+
+    def _stop_reason(self) -> str:
+        if self._token_exhausted():
+            return "token_budget"
+        return "time_budget" if self._time_exhausted() else "node_budget"
 
     @property
     def remaining_tokens(self) -> int:
@@ -993,7 +1010,8 @@ class RunExecutor:
 
     def run(self):
         max_time_ms = self.params["budget"]["max_time_ms"]
-        self.deadline = time.monotonic() + max_time_ms / 1000 if max_time_ms else math.inf
+        self.deadline = (time.monotonic() + max_time_ms / 1000
+                         if max_time_ms or self.managed_parameters is not None else math.inf)
         try:
             self.check()
             if self.strategy is None:
@@ -1029,7 +1047,7 @@ class RunExecutor:
                 root, host=self.host, run_context=self.context, step=self.step,
                 max_expansions=self.params["budget"]["max_iters"] + 1,
                 branching=self.params["budget"]["branching"],
-                should_stop=lambda: self._token_exhausted(),
+                should_stop=self._exploration_exhausted,
                 max_concurrent=(self.managed_parameters.get("max_concurrent", 3)
                                 if self.managed_parameters is not None else max_concurrent_from_env()),
                 timeout_ms=self.remaining_ms(),
@@ -1063,7 +1081,7 @@ class RunExecutor:
                     )
             self.event("selection", candidate_ids=[selected.node_id] if selected else [],
                        reason="highest score; submission selector with stable fallback")
-            self.extension("search_stopped", reason="token_budget" if self._token_exhausted() else "node_budget",
+            self.extension("search_stopped", reason=self._stop_reason(),
                            remaining_tokens=self.remaining_tokens if self.managed_parameters is not None else None)
             final_artifact = ""
             final_files = {}
@@ -1096,7 +1114,7 @@ class RunExecutor:
             result = ResultBuilder(root_state_id=self.context.root_state_id).build(
                 answer=final_artifact or (selected.solution if selected else ""),
                 summary=f"Evaluated {len(nodes)} candidates",
-                stop_reason="token_budget" if self._token_exhausted() else "node_budget",
+                stop_reason=self._stop_reason(),
                 candidates=candidates, evidence=evidence,
                 selected_candidate_id=selected.node_id if selected else None,
                 apply_plan={"kind": "continue_from_state", "state_id": selected.state_id, "base_state_id": root.state_id} if selected else None,

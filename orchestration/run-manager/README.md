@@ -74,7 +74,9 @@ Algorithms run as `python3 -u <algorithms_dir>/<namespace>/__main__.py` with a
 cleared environment and bounded newline JSON frames. The worker negotiates
 `mcts.rpc.v1`, starts the algorithm, dispatches authorized run-owned host calls,
 publishes job terminal notifications after receipts, and deduplicates job usage.
-Calls have a maximum 1000ms deadline. Mutation intents are journaled before
+RPC deadlines are clamped to remaining run time and an operation ceiling:
+120 seconds for root preparation, fork and snapshot; 30 seconds for other calls.
+Internal lease, reconciliation and cleanup control calls retain bounded deadlines. Mutation intents are journaled before
 dispatch; uncertain outcomes are reconciled with the same identity. Unresolved
 operations stay journaled through cleanup. The algorithm process group is
 stopped before recording a terminal. Linux parent-death signaling also stops
@@ -128,5 +130,19 @@ at the hard token limit; commands, files, forks, snapshots and export remain
 available for selection and evaluation. Time/cost exhaustion and user
 cancellation retain the bounded cancellation window. MCTS reserves a configured
 fraction of its start budget before stopping expansion, using the same terminal
-job usage notifications as the manager. The worker runs the algorithm in its
+job usage notifications as the manager. The time limit includes root preparation and startup. The worker passes only
+the remaining time in `plugin.start`. MCTS stops expansion when remaining time
+reaches its finishing reserve (the same configurable ratio as the token reserve,
+default 10% of the starting remaining time). The manager's hard time deadline
+still cancels the algorithm, with the existing two-second stop window; finishing
+must fit inside the approved time, and already admitted work may spend the reserve.
+The worker runs the algorithm in its
 private run directory, which contains the persisted startup configuration.
+
+MCTS structured events use the first-version `plugin.progress.summary` carrier:
+`mcts.event.v1 ` followed by a JSON event envelope. Before recording it, a
+run-owned validator process in the installed algorithm package strictly checks
+`resources/events-v1.schema.json`, including public payloads and MCTS extensions.
+Invalid envelopes fail execution before event persistence; they do not fall back
+to public events. Ordinary MCTS notifications are validated as extensions too.
+A dedicated event transport requires a future RPC protocol version.
