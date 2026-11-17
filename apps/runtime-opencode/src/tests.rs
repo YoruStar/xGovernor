@@ -255,3 +255,56 @@ async fn controlled_pty_is_unreachable_and_paths_are_private() -> TestResult {
     checked(runtime.stop("boundary").await)?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires OpenCode 2.3.0 and the configured real model"]
+async fn turn_step_limit_completes_with_usage() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let backend = backend::local::local_backend(dir.path().into(), None, None, None)?;
+    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
+    let mut start = request("bounded", None);
+    start
+        .ext
+        .insert("opencode".into(), json!({"steps":2,"output_tokens":2048}));
+    checked(
+        runtime
+            .start(
+                start,
+                RuntimeExecutionContext {
+                    operation_backend: backend,
+                },
+            )
+            .await,
+    )?;
+    let result = async {
+        let session = checked(runtime.session("bounded").await)?;
+        let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
+            runtime_id: "bounded".into(), turn_id: "bounded-turn".into(),
+            text: "Use shell to run `printf step` exactly once per model step. Repeat 100 times, making a separate tool call each time and waiting for its result. Start with the first shell call now. Do not read files or inspect the environment.".into(),
+            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+        }).await)?;
+        let mut terminal = None;
+        let mut tools = 0;
+        while let Some(event) = rx.recv().await {
+            match event {
+                RuntimeEvent::Completed { outcome, usage } => terminal = Some((outcome, usage)),
+                RuntimeEvent::Failed { error, .. } => return Err(error.message.into()),
+                RuntimeEvent::ToolActivity { phase: session_protocol::SessionToolActivityPhase::Begin, .. } => tools += 1,
+                _ => {}
+            }
+        }
+        let (outcome, usage) = terminal.ok_or("missing terminal event")?;
+        assert_eq!(outcome, SessionTurnOutcome::MaxTurns);
+        assert_eq!(tools, 1, "only the first step may run tools");
+        assert_eq!(session.bridge.model_requests.load(Ordering::Acquire), 2);
+        assert!(usage.total_tokens > 0);
+        let state = checked(runtime.export_state("bounded").await)?;
+        let assistants: Vec<_> = state.state["export"]["messages"].as_array().unwrap().iter().filter(|m| m["type"] == "assistant").collect();
+        assert_eq!(assistants.len(), 2);
+        assert!(assistants.iter().all(|m| m["tokens"]["output"].as_u64().unwrap() + m["tokens"]["reasoning"].as_u64().unwrap() <= 2048));
+        println!("PASS steps=2 output_tokens=2048 tools={tools} model_requests=2 outcome={outcome:?} usage={usage:?}");
+        Ok(())
+    }.await;
+    checked(runtime.stop("bounded").await)?;
+    result
+}

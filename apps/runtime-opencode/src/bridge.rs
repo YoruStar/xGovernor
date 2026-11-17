@@ -18,7 +18,7 @@ use operation_protocol::{
 };
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
 use tokio::sync::{Mutex, RwLock};
@@ -37,6 +37,10 @@ pub(crate) struct Bridge {
     control_password: String,
     #[cfg(test)]
     pub model_tools: Mutex<Vec<String>>,
+    pub max_requests: AtomicU32,
+    pub model_requests: AtomicU32,
+    pub limit_reached: AtomicBool,
+    pub limit_notify: tokio::sync::Notify,
     pub model_base: String,
     pub client: reqwest::Client,
 }
@@ -60,6 +64,10 @@ impl Bridge {
             control_password,
             #[cfg(test)]
             model_tools: Mutex::new(Vec::new()),
+            max_requests: AtomicU32::new(30),
+            model_requests: AtomicU32::new(0),
+            limit_reached: AtomicBool::new(false),
+            limit_notify: tokio::sync::Notify::new(),
             model_base: base,
             client: reqwest::Client::new(),
         })
@@ -342,6 +350,17 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
     #[cfg(test)]
     {
         *b.model_tools.lock().await = names.iter().map(|s| s.to_string()).collect();
+    }
+    // Count logical requests, not rate-limit retries. The native final step may
+    // request continuations after truncated output; those must not extend a turn.
+    let count = b.model_requests.fetch_add(1, Ordering::AcqRel) + 1;
+    let max = b.max_requests.load(Ordering::Acquire);
+    if count >= max {
+        b.limit_reached.store(true, Ordering::Release);
+    }
+    if count > max {
+        b.limit_notify.notify_one();
+        return (StatusCode::CONFLICT, "Turn model step limit reached").into_response();
     }
     let mut attempt = 0;
     let response = loop {

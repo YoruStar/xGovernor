@@ -20,6 +20,21 @@ use tokio::{
 };
 
 pub const OPENCODE_VERSION: &str = "2.3.0";
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TurnLimits {
+    steps: u32,
+    output_tokens: u32,
+}
+impl Default for TurnLimits {
+    fn default() -> Self {
+        Self {
+            steps: 30,
+            output_tokens: 2048,
+        }
+    }
+}
 const ACTIVE_PLUGINS: &[&str] = &[
     "opencode.provider.opencode",
     "opencode.config.policy",
@@ -256,6 +271,17 @@ impl OpenCodeRuntime {
         context: RuntimeExecutionContext,
     ) -> Result<Arc<Session>, RuntimeError> {
         self.validate_llm_config(request.llm.as_ref())?;
+        let limits: TurnLimits = serde_json::from_value(
+            request
+                .ext
+                .get("opencode")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        )
+        .map_err(|_| invalid("Invalid OpenCode turn limits"))?;
+        if limits.steps == 0 || limits.output_tokens == 0 {
+            return Err(invalid("OpenCode turn limits must be positive"));
+        }
         let llm = request
             .llm
             .as_ref()
@@ -333,6 +359,7 @@ impl OpenCodeRuntime {
             base.clone(),
             password.clone(),
         );
+        bridge.max_requests.store(limits.steps, Ordering::Release);
         let (bridge_url, bridge_task) = bridge
             .listen()
             .await
@@ -342,6 +369,7 @@ impl OpenCodeRuntime {
             &model,
             &bridge_url,
             &config_dir.join("plugins/bridge.js").to_string_lossy(),
+            limits,
         );
         let mut command = Command::new(&self.executable);
         command
@@ -459,6 +487,8 @@ impl OpenCodeRuntime {
             let unauthenticated = session.api.client.get(format!("{}/api/info", session.api.url)).send().await.map_err(|_| failure("Cannot check OpenCode authentication"))?;
             if unauthenticated.status() != reqwest::StatusCode::UNAUTHORIZED { return Err(invalid("OpenCode control plane requires authentication")); }
             session.check_logs().await?;
+            let agent = session.api.get("/api/agent/build").await?;
+            if agent["data"]["steps"].as_u64() != Some(limits.steps as u64) { return Err(invalid("OpenCode agent step limit did not take effect")); }
             let created=session.api.post("/api/session",json!({"location":{"directory":session.root.path().join("workspace")},"model":{"providerID":"xgovernor","id":session.model["model"]},"title":"Workspace session"})).await?;
             let id=created["data"]["id"].as_str().ok_or_else(||failure("OpenCode omitted session identity"))?.to_owned();
             *session.bridge.session.write().await=id;
@@ -490,7 +520,7 @@ pub struct Continuation {
     pub password: String,
 }
 
-fn controlled_config(model: &str, bridge: &str, plugin: &str) -> Value {
+fn controlled_config(model: &str, bridge: &str, plugin: &str, limits: TurnLimits) -> Value {
     let mut permissions = vec![json!({"action":"*","resource":"*","effect":"deny"})];
     for t in TOOLS {
         permissions.push(json!({"action":t,"resource":"*","effect":"allow"}));
@@ -499,8 +529,8 @@ fn controlled_config(model: &str, bridge: &str, plugin: &str) -> Value {
         "permissions":permissions,"model":format!("xgovernor/{model}"),
         "plugins":std::iter::once("-*".to_owned()).chain(DISABLED_PLUGINS.iter().map(|id|format!("-{id}"))).chain(ACTIVE_PLUGINS.iter().map(|id|id.to_string())).collect::<Vec<_>>(),
         "policies":[{"action":"plugin.use","resource":"*","effect":"deny"},{"action":"plugin.use","resource":plugin,"effect":"allow"},{"action":"mcp.use","resource":"*","effect":"deny"},{"action":"skill.use","resource":"*","effect":"deny"},{"action":"integration.connect","resource":"*","effect":"deny"},{"action":"integration.use","resource":"*","effect":"deny"},{"action":"integration.use","resource":"xgovernor","effect":"allow"},{"action":"websearch.use","resource":"*","effect":"deny"}],
-        "agents":{"build":{"steps":16,"system":"Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available."}},
-        "providers":{"xgovernor":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":format!("{bridge}/model"),"apiKey":"local-proxy"},"models":{model:{"name":model,"limit":{"context":65536,"output":4096},"capabilities":{"tools":true}}}}}})
+        "default_agent":"build","agents":{"build":{"steps":limits.steps,"system":"Work only in the remote sandbox through the provided tools. Paths are sandbox paths. No user interaction or background execution is available."}},
+        "providers":{"xgovernor":{"package":"@ai-sdk/openai-compatible","settings":{"baseURL":format!("{bridge}/model"),"apiKey":"local-proxy"},"models":{model:{"name":model,"limit":{"context":65536,"output":limits.output_tokens},"capabilities":{"tools":true}}}}}})
 }
 impl Session {
     async fn validate_info(&self, info: &Value) -> Result<(), RuntimeError> {
@@ -762,6 +792,8 @@ impl AgentRuntime for OpenCodeRuntime {
             .begin_turn(&request.turn_id)
             .await
             .map_err(|_| failure("Sandbox turn could not begin"))?;
+        s.bridge.model_requests.store(0, Ordering::Release);
+        s.bridge.limit_reached.store(false, Ordering::Release);
         *s.bridge.turn.write().await = Some(request.turn_id.clone());
         s.cancel.send_replace(false);
         let (tx, rx) = mpsc::channel(64);
@@ -884,6 +916,7 @@ async fn drive_turn(
         .post(&format!("/api/session/{id}/prompt"), json!({"text":r.text}))
         .await?;
     let mut cancelled = s.cancel.subscribe();
+    let mut limit_interrupted = false;
     if *cancelled.borrow() {
         return Ok((SessionTurnOutcome::Cancelled, SessionUsage::default()));
     }
@@ -894,6 +927,13 @@ async fn drive_turn(
     let outcome = 'events: loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
+            _ = s.bridge.limit_notify.notified(), if !limit_interrupted => {
+                if s.bridge.model_requests.load(Ordering::Acquire) > s.bridge.max_requests.load(Ordering::Acquire) {
+                    limit_interrupted = true;
+                    s.api.post(&format!("/api/session/{id}/interrupt"), json!({})).await?;
+                }
+                continue;
+            }
             _ = cancelled.changed() => {
                 if *cancelled.borrow() { break 'events SessionTurnOutcome::Cancelled; }
                 continue;
@@ -992,6 +1032,12 @@ async fn drive_turn(
                     }
                     "session.execution.succeeded" => break 'events SessionTurnOutcome::Complete,
                     "session.execution.interrupted" => break 'events SessionTurnOutcome::Cancelled,
+                    "session.execution.failed"
+                        if s.bridge.model_requests.load(Ordering::Acquire)
+                            > s.bridge.max_requests.load(Ordering::Acquire) =>
+                    {
+                        break 'events SessionTurnOutcome::MaxTurns;
+                    }
                     "session.execution.failed" => {
                         let mut error = data["error"].clone();
                         sanitize(
@@ -1020,6 +1066,14 @@ async fn drive_turn(
         .await
         .map_err(|_| failure("Runtime receiver closed"))?;
     }
+    let outcome = if limit_interrupted
+        || (outcome == SessionTurnOutcome::Complete
+            && s.bridge.limit_reached.load(Ordering::Acquire))
+    {
+        SessionTurnOutcome::MaxTurns
+    } else {
+        outcome
+    };
     if outcome == SessionTurnOutcome::Cancelled {
         return Ok((outcome, SessionUsage::default()));
     }
