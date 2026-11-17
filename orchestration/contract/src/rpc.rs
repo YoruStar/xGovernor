@@ -58,6 +58,35 @@ pub struct RpcError {
     pub data: Value,
 }
 
+impl From<BackendError> for RpcError {
+    fn from(error: BackendError) -> Self {
+        let code = match &error {
+            BackendError::Rejected { code, .. } => match code {
+                ErrorCode::InvalidParams => -32602,
+                ErrorCode::CapabilityDenied => -32001,
+                ErrorCode::RunNotFound => -32002,
+                ErrorCode::BranchNotFound => -32003,
+                ErrorCode::DeadlineExceeded => -32004,
+                ErrorCode::Cancelled => -32005,
+                ErrorCode::StateExpired => -32006,
+                ErrorCode::IdempotencyConflict => -32007,
+                ErrorCode::Unsupported => -32008,
+                ErrorCode::BranchBusy => -32009,
+                ErrorCode::BudgetExhausted => -32010,
+                ErrorCode::JobNotFound | ErrorCode::Internal => -32603,
+            },
+            // Preserve the existing numeric vocabulary; data.kind distinguishes
+            // uncertainty from rejection and carries the reconciliation key.
+            BackendError::OutcomeUnknown { .. } => -32603,
+        };
+        Self {
+            code,
+            message: error.to_string(),
+            data: serde_json::to_value(error).expect("backend error serializes"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum HostCall {
