@@ -217,40 +217,14 @@ fn tools() -> Vec<Value> {
 }
 
 fn start_schema() -> Value {
-    let budget = json!({"type": "object", "properties": {
-        "max_tokens": {"type": "integer", "minimum": 0},
-        "max_time_ms": {"type": "integer", "minimum": 0},
-        "max_cost_microunits": {"type": ["integer", "null"], "minimum": 0}
-    }, "required": ["max_tokens", "max_time_ms"]});
-    json!({"type": "object", "properties": {
-        "start_key": {"type": "string"},
-        "goal": {"type": "string"},
-        "content": {"type": "string"},
-        "code_source": {"type": "object", "properties": {
-            "kind": {"const": "task"}, "task": {"type": "string"}, "reference": {"type": "string"}
-        }, "required": ["kind", "task", "reference"]},
-        "config": {"type": "object", "properties": {
-            "budget": budget,
-            "network_policy": {"enum": ["offline", "allow_internet"]},
-            "backend": {"type": "object", "properties": {
-                "selection": {"enum": ["auto", "explicit"]},
-                "backend": {"enum": ["thinkprocess", "e2b", "docker", "worktree"]}
-            }, "required": ["selection"]},
-            "requirements": {"type": "object", "properties": {
-                "capabilities": {"type": "array", "items": {"enum": ["snapshot", "fork", "agent_turn", "cancel_job", "inspect", "exec", "file_read", "file_write", "diff", "release"]}},
-                "isolation": {"enum": ["none", "workspace", "sandbox"]},
-                "joint_snapshots": {"type": "boolean"}, "independent_branches": {"type": "boolean"}
-            }, "required": ["capabilities", "isolation", "joint_snapshots", "independent_branches"]},
-            "algorithm": {"type": "object", "properties": {
-                "namespace": {"type": "string"}, "version": {"type": "string"},
-                "schema": {"type": "string"}, "parameters": {"type": "object"}
-            }, "required": ["namespace", "version", "schema", "parameters"]}
-        }, "required": ["budget", "network_policy", "backend", "requirements", "algorithm"]},
-        "approval": {"type": "object", "properties": {
-            "budget": budget, "workspace": {"type": "null"}
-        }, "required": ["budget"]},
-        "source_session": {"type": ["object", "null"], "properties": {
-            "session_id": {"type": "string"}, "turn_id": {"type": ["string", "null"]}
-        }, "required": ["session_id"]}
-    }, "required": ["start_key", "goal", "content", "code_source", "config", "approval"]})
+    // Inline references because MCP clients differ in support for local $defs.
+    // Serde's tagged enums/defaults/options remain defined by the run contract.
+    let mut settings = schemars::gen::SchemaSettings::draft07();
+    settings.inline_subschemas = true;
+    serde_json::to_value(
+        settings
+            .into_generator()
+            .into_root_schema_for::<StartRequest>(),
+    )
+    .expect("run request schema serializes")
 }

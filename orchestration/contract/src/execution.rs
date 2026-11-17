@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Effective policy for every search, scoring and evaluation branch. A backend
 /// must enforce the requested policy or reject the fork; never silently relax it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkPolicy {
     Offline,
@@ -15,6 +16,7 @@ pub enum NetworkPolicy {
 
 /// Isolation supplied by the selected deployment, not inferred from its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Isolation {
     None,
@@ -39,6 +41,7 @@ impl Isolation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     PrepareRoot,

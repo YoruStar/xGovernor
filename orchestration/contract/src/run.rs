@@ -9,6 +9,7 @@ use crate::execution::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct BudgetLimits {
     /// Explicit approved limits; zero is a zero allowance, not an environment
     /// variable fallback. Stop admitting work at the limit and record tail usage.
@@ -18,6 +19,7 @@ pub struct BudgetLimits {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
     Thinkprocess,
@@ -29,6 +31,7 @@ pub enum BackendKind {
 /// Auto chooses the first configured backend in ThinkProcess, E2B, Docker,
 /// worktree order. Validate that selection; rejection never falls through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "selection", content = "backend", rename_all = "snake_case")]
 pub enum BackendSelection {
     Auto,
@@ -36,6 +39,7 @@ pub enum BackendSelection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct ExecutionRequirements {
     pub capabilities: BTreeSet<Capability>,
     pub isolation: Isolation,
@@ -48,6 +52,7 @@ pub struct ExecutionRequirements {
 /// Payload belongs to this namespace and schema, never to the common protocol.
 /// For example, mcts max_iters and branching live only in `parameters` here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct AlgorithmConfig {
     pub namespace: String,
     pub version: String,
@@ -56,6 +61,7 @@ pub struct AlgorithmConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct RunConfig {
     pub budget: BudgetLimits,
     /// Effective task default or explicit override, persisted with the run.
@@ -86,6 +92,7 @@ impl RunConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CodeSource {
     Task {
@@ -102,6 +109,7 @@ pub enum CodeSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct WorkspaceApproval {
     pub digest: String,
     pub manifest_ref: String,
@@ -109,6 +117,7 @@ pub struct WorkspaceApproval {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct StartApproval {
     /// Must exactly match the requested limits, checked by the start endpoint.
     pub budget: BudgetLimits,
@@ -117,6 +126,7 @@ pub struct StartApproval {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct SourceSession {
     pub session_id: String,
     pub turn_id: Option<String>,
@@ -126,6 +136,7 @@ pub struct SourceSession {
 /// Same start_key and same request returns the same run; changed request conflicts.
 /// Validate budget approval and any workspace approval in the endpoint itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct StartRequest {
     pub start_key: String,
     pub goal: String,
