@@ -1691,6 +1691,7 @@ dependencies = [
  "backend",
  "base64",
  "chrono",
+ "libc",
  "operation-protocol",
  "orchestration-compat",
  "orchestration-contract",
@@ -1699,11 +1700,13 @@ dependencies = [
  "serde",
  "serde_json",
  "session-protocol",
+ "sha2",
  "similar",
  "tokio",
  "uuid",
  "xgovernor-core",
  "xgovernor-manager",
+ "xgovernor-runtime-opencode",
  "xgovernor-runtime-pi",
 ]
 
