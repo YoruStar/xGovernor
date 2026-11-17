@@ -40,6 +40,7 @@ use provider_protocol::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -636,6 +637,53 @@ impl E2bProvider {
         })
     }
 
+    async fn snapshots_for_request(
+        &self,
+        id: &str,
+    ) -> Result<Vec<CreateSnapshotResponse>, ProviderControlError> {
+        let options = parse_options(&Value::Null)?;
+        let connection = resolve_connection_options(&options)?;
+        let name = snapshot_request_name(id);
+        let response = new_e2b_http_client()?
+            .get(join_url(&connection.api_base, "/snapshots"))
+            .header("X-API-Key", resolve_api_key(&options)?)
+            .query(&[("name", name.as_str()), ("limit", "100")])
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| ProviderControlError::Transport {
+                message: e.to_string(),
+            })?;
+        if !response.status().is_success() || response.headers().contains_key("x-next-token") {
+            return Err(ProviderControlError::Transport {
+                message: format!(
+                    "incomplete E2B snapshot correlation query: {}",
+                    response.status()
+                ),
+            });
+        }
+        let snapshots: Vec<CreateSnapshotResponse> =
+            response
+                .json()
+                .await
+                .map_err(|e| ProviderControlError::Transport {
+                    message: e.to_string(),
+                })?;
+        // A server ignoring filters cannot authorize deletion of unrelated resources.
+        if snapshots.iter().any(|s| {
+            !s.names.iter().any(|n| {
+                n.split('/')
+                    .next_back()
+                    .is_some_and(|n| n.split(':').next() == Some(name.as_str()))
+            })
+        }) {
+            return Err(ProviderControlError::Conflict {
+                message: "E2B snapshot query returned an unrelated resource".into(),
+            });
+        }
+        Ok(snapshots)
+    }
+
     /// Delete a snapshot that has no live instance backing it. When the
     /// current process still has a registry record, reuse its connection
     /// options; after a daemon restart, fall back to the normal E2B
@@ -647,6 +695,11 @@ impl E2bProvider {
         snapshot_id: ProviderSnapshotId,
         correlation: Value,
     ) -> Result<ProviderDeleteOutcome, ProviderControlError> {
+        if snapshot_id.0.starts_with("request:") {
+            return Err(ProviderControlError::Conflict {
+                message: "legacy E2B snapshot has an unresolved creation result; no platform correlation was recorded".into(),
+            });
+        }
         let provider_options = {
             let registry = self.lock_registry()?;
             let found = registry
@@ -665,8 +718,8 @@ impl E2bProvider {
                     .filter(|value| !value.trim().is_empty())
                     .is_none()
             {
-                return Err(ProviderControlError::NotFound {
-                    resource_ref: snapshot_id.0.clone(),
+                return Err(ProviderControlError::Transport {
+                    message: "E2B snapshot deletion requires resolvable credentials".into(),
                 });
             }
             found.unwrap_or(Value::Null)
@@ -812,9 +865,19 @@ impl ProviderLifecycle for E2bProvider {
             owner_ref,
             source,
             resource_limits,
-            provider_options,
+            mut provider_options,
+            correlation,
             ..
         } = request;
+        if let Some(id) = correlation["request_id"].as_str() {
+            if provider_options.is_null() {
+                provider_options = json!({});
+            }
+            if !provider_options["metadata"].is_object() {
+                provider_options["metadata"] = json!({});
+            }
+            provider_options["metadata"]["xgovernor_load_request"] = json!(id);
+        }
 
         match source {
             ProviderLoadSource::Instance(id) => {
@@ -937,6 +1000,8 @@ impl ProviderLifecycle for E2bProvider {
             api_base.as_str(),
             api_key.as_str(),
             sandbox_id.as_str(),
+            None,
+            true,
         )
         .await?;
 
@@ -1040,6 +1105,8 @@ impl ProviderLifecycle for E2bProvider {
             api_base.as_str(),
             api_key.as_str(),
             sandbox_id.as_str(),
+            request.correlation["request_id"].as_str(),
+            request.correlation["memory"].as_bool().unwrap_or(true),
         )
         .await?;
         Ok(ProviderSnapshot {
@@ -1056,6 +1123,38 @@ impl ProviderLifecycle for E2bProvider {
         &self,
         request: ProviderDeleteRequest,
     ) -> Result<ProviderDeleteOutcome, ProviderControlError> {
+        if let Some(id) = request.correlation["resolve_checkpoint_request"].as_str() {
+            let snapshots = self.snapshots_for_request(id).await?;
+            if snapshots.is_empty() {
+                return Err(ProviderControlError::Conflict {
+                    message: "E2B snapshot creation remains unresolved".into(),
+                });
+            }
+            return Ok(ProviderDeleteOutcome {
+                backend_id: request.backend_id,
+                provider: self.kind.clone(),
+                instance_id: None,
+                deleted: false,
+                retained_snapshots: snapshots
+                    .into_iter()
+                    .map(|s| ProviderSnapshotId(s.snapshot_id))
+                    .collect(),
+                deleted_snapshots: vec![],
+                correlation: request.correlation,
+            });
+        }
+        if let Some(id) = request.correlation["abort_load_instance"].as_str() {
+            self.reclaim_orphan_sandbox(Value::Null, id).await?;
+            return Ok(ProviderDeleteOutcome {
+                backend_id: request.backend_id,
+                provider: self.kind.clone(),
+                instance_id: None,
+                deleted: true,
+                retained_snapshots: vec![],
+                deleted_snapshots: vec![],
+                correlation: request.correlation,
+            });
+        }
         let Some(instance_id) = request.instance_id.clone() else {
             // No instance_id: the only thing left to satisfy is a
             // snapshot-only delete. Scoped to snapshots visible in the
@@ -1647,19 +1746,32 @@ async fn create_e2b_sandbox(
         })
 }
 
+fn snapshot_request_name(request_id: &str) -> String {
+    format!(
+        "xgovernor-checkpoint-{:x}",
+        Sha256::digest(request_id.as_bytes())
+    )
+}
+
 async fn create_snapshot(
     http: &reqwest::Client,
     api_base: &str,
     api_key: &str,
     sandbox_id: &str,
+    request_id: Option<&str>,
+    include_memory: bool,
 ) -> Result<CreateSnapshotResponse, ProviderControlError> {
+    let mut body = json!({"memory":include_memory});
+    if let Some(id) = request_id {
+        body["name"] = json!(snapshot_request_name(id));
+    }
     let response = http
         .post(join_url(
             api_base,
             format!("/sandboxes/{sandbox_id}/snapshots").as_str(),
         ))
         .header("X-API-Key", api_key)
-        .json(&Value::Object(Map::new()))
+        .json(&body)
         .send()
         .await
         .map_err(|error| ProviderControlError::Transport {
@@ -2366,7 +2478,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_by_snapshot_id_reports_not_found_when_no_registry_record_matches() {
+    async fn delete_without_resolvable_snapshot_credentials_remains_unknown() {
         let provider = E2bProvider::new();
 
         let error = provider
@@ -2381,7 +2493,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, ProviderControlError::NotFound { .. }));
+        assert!(matches!(error, ProviderControlError::Transport { .. }));
     }
 
     #[tokio::test]

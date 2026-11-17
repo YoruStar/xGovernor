@@ -504,6 +504,29 @@ impl InstanceManager {
             .await
     }
 
+    /// Resolve an unpublished checkpoint before its identities are durably retired.
+    pub async fn pending_checkpoint_snapshots(
+        &self,
+        backend_id: BackendId,
+        request_id: &str,
+    ) -> Result<Vec<provider_protocol::ProviderSnapshotId>, ProviderControlError> {
+        if self.kind.0 != "e2b" {
+            return Ok(vec![provider_protocol::ProviderSnapshotId(format!(
+                "request:{request_id}"
+            ))]);
+        }
+        self.lifecycle
+            .delete(ProviderDeleteRequest {
+                backend_id,
+                instance_id: None,
+                snapshot_id: None,
+                reason: ProviderLifecycleReason::Reconcile,
+                correlation: serde_json::json!({"resolve_checkpoint_request":request_id}),
+            })
+            .await
+            .map(|outcome| outcome.retained_snapshots)
+    }
+
     pub async fn delete_snapshot(
         &self,
         backend_id: BackendId,
@@ -699,17 +722,69 @@ impl InstanceManager {
     /// automatic background retry — see [`Self::spawn_retry_loop`]. Either
     /// path can win the race to clean it up; both are serialized against
     /// each other by the same per-`runtime_id` lock `start_instance` uses.
-    /// Retire a Docker create intent whose session was never published.
+    /// Find a restore whose response was lost, without retiring its identity.
+    pub async fn pending_snapshot_load_instance(
+        &self,
+        runtime_id: &str,
+    ) -> Result<Option<ProviderInstance>, ProviderControlError> {
+        if self.kind.0 != "e2b" {
+            return Ok(None);
+        }
+        if let Some(entry) = self
+            .ledger
+            .list_active(&self.kind)
+            .await?
+            .into_iter()
+            .find(|e| e.runtime_id == runtime_id)
+        {
+            return Ok(Some(entry.instance));
+        }
+        let request = format!("load:{runtime_id}");
+        let instances = self.lifecycle.list_instances().await?;
+        let mut matching = instances.into_iter().filter(|i| {
+            i.metadata["platform_metadata"]["xgovernor_load_request"].as_str()
+                == Some(request.as_str())
+        });
+        let instance = matching
+            .next()
+            .ok_or_else(|| ProviderControlError::Conflict {
+                message: "E2B restore creation remains unresolved".into(),
+            })?;
+        if matching.next().is_some() {
+            return Err(ProviderControlError::Conflict {
+                message: "multiple E2B resources match the restore identity".into(),
+            });
+        }
+        Ok(Some(instance))
+    }
+
+    /// Delete only an identity already persisted by the owning restore intent.
     pub async fn abort_pending_snapshot_load(
         &self,
         runtime_id: &str,
+        resolved: Option<ProviderInstance>,
     ) -> Result<(), ProviderControlError> {
+        if self.kind.0 == "e2b" {
+            let instance = resolved.ok_or_else(|| ProviderControlError::Conflict {
+                message: "E2B restore identity remains unresolved".into(),
+            })?;
+            self.lifecycle
+                .delete(ProviderDeleteRequest {
+                    backend_id: instance.backend_id,
+                    instance_id: None,
+                    snapshot_id: None,
+                    reason: ProviderLifecycleReason::ErrorCleanup,
+                    correlation: serde_json::json!({"abort_load_instance":instance.instance_id.0}),
+                })
+                .await?;
+            return Ok(());
+        }
         if self.kind.0 != "docker" {
             return Ok(());
         }
         self.lifecycle
             .delete(ProviderDeleteRequest {
-                backend_id: BackendId("docker".into()),
+                backend_id: BackendId(self.kind.0.clone()),
                 instance_id: None,
                 snapshot_id: None,
                 reason: ProviderLifecycleReason::ErrorCleanup,

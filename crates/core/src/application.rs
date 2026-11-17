@@ -1802,6 +1802,25 @@ impl SessionApplication {
         ctx: &SecurityContext,
         request: SessionCheckpointRequest,
     ) -> Result<SessionCheckpointResult, SessionDomainError> {
+        self.checkpoint_with_memory(ctx, request, true).await
+    }
+
+    /// Full joint checkpoint with a cold-boot filesystem image. Agent state is
+    /// still exported; sandbox processes and memory are deliberately excluded.
+    pub async fn checkpoint_filesystem(
+        &self,
+        ctx: &SecurityContext,
+        request: SessionCheckpointRequest,
+    ) -> Result<SessionCheckpointResult, SessionDomainError> {
+        self.checkpoint_with_memory(ctx, request, false).await
+    }
+
+    async fn checkpoint_with_memory(
+        &self,
+        ctx: &SecurityContext,
+        request: SessionCheckpointRequest,
+        include_memory: bool,
+    ) -> Result<SessionCheckpointResult, SessionDomainError> {
         let _transaction = self.snapshot_transactions.lock().await;
         let mut record = self.require_session(ctx, &request.runtime_id).await?;
         self.check_lease_holder(&request.runtime_id, &request.lease)
@@ -1846,7 +1865,7 @@ impl SessionApplication {
         }
         let (provider_id, manager) = provider_for_isolation(registration, &record.isolation)?;
         let checkpoint_id = format!("checkpoint-{}", self.runtime_ids.next_runtime_id());
-        let mut intent = serde_json::json!({"kind":"checkpoint","runtime_kind":record.runtime.runtime_kind,"provider":provider_id,"source":request.runtime_id,"checkpoint":checkpoint_id,"snapshot":format!("request:{checkpoint_id}")});
+        let mut intent = serde_json::json!({"kind":"checkpoint","runtime_kind":record.runtime.runtime_kind,"provider":provider_id,"source":request.runtime_id,"checkpoint":checkpoint_id,"snapshot_request_id":checkpoint_id});
         self.records
             .save_operation_intent(&checkpoint_id, intent.clone())
             .await?;
@@ -1865,14 +1884,13 @@ impl SessionApplication {
         let provider_snapshot = match manager
             .checkpoint_instance_correlated(
                 &request.runtime_id,
-                serde_json::json!({"request_id":checkpoint_id}),
+                serde_json::json!({"request_id":checkpoint_id,"memory":include_memory}),
             )
             .await
             .map_err(map_provider_error)
         {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                let _ = runtime.delete_checkpoint_state(&runtime_state).await;
                 return Err(error);
             }
         };
@@ -1943,6 +1961,18 @@ impl SessionApplication {
         &self,
         ctx: &SecurityContext,
         request: SessionLoadRequest,
+    ) -> Result<SessionOpenResponse, SessionDomainError> {
+        self.load_checkpoint_with_fresh_runtime(ctx, request, None)
+            .await
+    }
+
+    /// Restore a workspace, optionally starting a fresh Agent with its bootstrap
+    /// configuration instead of importing the checkpoint's opaque conversation.
+    pub async fn load_checkpoint_with_fresh_runtime(
+        &self,
+        ctx: &SecurityContext,
+        request: SessionLoadRequest,
+        fresh_runtime: Option<session_protocol::SessionExtensions>,
     ) -> Result<SessionOpenResponse, SessionDomainError> {
         let _transaction = self.snapshot_transactions.lock().await;
         let resolved_llm = request.llm.as_ref().and_then(|llm| {
@@ -2045,10 +2075,19 @@ impl SessionApplication {
                         .sender_id
                         .clone()
                         .unwrap_or_else(|| ctx.principal.clone()),
-                    workspace: checkpoint.workspace.clone(),
-                    state: Some(checkpoint.runtime_state.clone()),
+                    workspace: if fresh_runtime.is_some() {
+                        let mut workspace = checkpoint.workspace.clone();
+                        // The restored filesystem is already materialized.
+                        workspace.metadata = serde_json::Value::Null;
+                        workspace
+                    } else {
+                        checkpoint.workspace.clone()
+                    },
+                    state: fresh_runtime
+                        .is_none()
+                        .then(|| checkpoint.runtime_state.clone()),
                     llm: request.llm.clone(),
-                    ext: Default::default(),
+                    ext: fresh_runtime.unwrap_or_default(),
                 },
                 RuntimeExecutionContext {
                     operation_backend: backend,
@@ -2281,7 +2320,7 @@ impl SessionApplication {
             .ok()
             .map(|p| p.0)
             .unwrap_or_default();
-        let mut intent = serde_json::json!({"kind":"fork","provider":intent_provider,"runtime_kind":parent.runtime.runtime_kind,"target":runtime_id,"source":request.parent_runtime_id,"snapshot":format!("request:{intent_id}")});
+        let mut intent = serde_json::json!({"kind":"fork","provider":intent_provider,"runtime_kind":parent.runtime.runtime_kind,"target":runtime_id,"source":request.parent_runtime_id,"snapshot_request_id":intent_id});
         if !intent_provider.is_empty() {
             self.records
                 .save_operation_intent(&intent_id, intent.clone())
@@ -2755,6 +2794,15 @@ impl SessionApplication {
                 continue;
             }
             if let Err(error) = self.reconcile_snapshot_intent(&id, &body).await {
+                if let Some((_, persisted)) = self
+                    .records
+                    .operation_intents()
+                    .await?
+                    .into_iter()
+                    .find(|(key, _)| key == &id)
+                {
+                    body = persisted;
+                }
                 let attempts = body["retry_count"].as_u64().unwrap_or(0).saturating_add(1);
                 body["retry_count"] = serde_json::json!(attempts);
                 body["last_error"] = serde_json::json!(error.to_string());
@@ -2780,10 +2828,11 @@ impl SessionApplication {
         id: &str,
         body: &serde_json::Value,
     ) -> Result<(), SessionDomainError> {
+        let mut body = body.clone();
         let kind = body["runtime_kind"].as_str().unwrap_or("");
         let registration = self.registration(kind)?;
-        let provider = body["provider"].as_str().unwrap_or("");
-        let manager = registration.providers.get(provider).ok_or_else(|| {
+        let provider = body["provider"].as_str().unwrap_or("").to_owned();
+        let manager = registration.providers.get(&provider).ok_or_else(|| {
             SessionDomainError::Unavailable {
                 message: "snapshot provider unavailable".into(),
             }
@@ -2795,14 +2844,40 @@ impl SessionApplication {
         } else {
             false
         };
-        if let Some(target) = body["target"].as_str() {
-            if self.records.get(target).await?.is_none() {
-                let _ = registration.runtime.stop(target).await;
+        if let Some(target) = body["target"].as_str().map(str::to_owned) {
+            if self.records.get(&target).await?.is_none() {
+                let _ = registration.runtime.stop(&target).await;
+                let resolved = if let Some(value) = body.get("resolved_load_instance") {
+                    Some(serde_json::from_value(value.clone()).map_err(|e| {
+                        SessionDomainError::Internal {
+                            message: e.to_string(),
+                            source: None,
+                        }
+                    })?)
+                } else {
+                    let instance = manager
+                        .pending_snapshot_load_instance(&target)
+                        .await
+                        .map_err(map_provider_error)?;
+                    if let Some(instance) = &instance {
+                        let mut resolved = body.clone();
+                        resolved["resolved_load_instance"] = serde_json::to_value(instance)
+                            .map_err(|e| SessionDomainError::Internal {
+                                message: e.to_string(),
+                                source: None,
+                            })?;
+                        self.records
+                            .save_operation_intent(id, resolved.clone())
+                            .await?;
+                        body = resolved;
+                    }
+                    instance
+                };
                 manager
-                    .abort_pending_snapshot_load(target)
+                    .abort_pending_snapshot_load(&target, resolved)
                     .await
                     .map_err(map_provider_error)?;
-                match manager.stop_instance(target).await {
+                match manager.stop_instance(&target).await {
                     Ok(_) => {}
                     Err(provider_protocol::ProviderControlError::NotFound { .. }) => {}
                     Err(e) => return Err(map_provider_error(e)),
@@ -2810,10 +2885,52 @@ impl SessionApplication {
             }
         }
         if !published {
+            if body["snapshot"].is_null() {
+                if let Some(request_id) = body["snapshot_request_id"].as_str() {
+                    let snapshots = if let Some(ids) = body.get("resolved_snapshots") {
+                        serde_json::from_value(ids.clone()).map_err(|e| {
+                            SessionDomainError::Internal {
+                                message: e.to_string(),
+                                source: None,
+                            }
+                        })?
+                    } else {
+                        let ids = manager
+                            .pending_checkpoint_snapshots(
+                                provider_protocol::BackendId(provider.clone()),
+                                request_id,
+                            )
+                            .await
+                            .map_err(map_provider_error)?;
+                        let mut resolved = body.clone();
+                        resolved["resolved_snapshots"] =
+                            serde_json::to_value(&ids).map_err(|e| {
+                                SessionDomainError::Internal {
+                                    message: e.to_string(),
+                                    source: None,
+                                }
+                            })?;
+                        self.records
+                            .save_operation_intent(id, resolved.clone())
+                            .await?;
+                        body = resolved;
+                        ids
+                    };
+                    for snapshot in snapshots {
+                        manager
+                            .delete_snapshot(
+                                provider_protocol::BackendId(provider.clone()),
+                                snapshot,
+                            )
+                            .await
+                            .map_err(map_provider_error)?;
+                    }
+                }
+            }
             if let Some(snapshot) = body["snapshot"].as_str() {
                 match manager
                     .delete_snapshot(
-                        provider_protocol::BackendId(provider.into()),
+                        provider_protocol::BackendId(provider.clone()),
                         provider_protocol::ProviderSnapshotId(snapshot.into()),
                     )
                     .await

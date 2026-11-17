@@ -3200,3 +3200,28 @@ async fn open_claims_the_lease_when_the_open_request_carries_a_client_id() {
         .map(|(_, holder, _)| holder.as_str());
     assert_eq!(holder, Some("client-a"));
 }
+
+#[tokio::test]
+async fn unknown_checkpoint_intent_survives_failed_cleanup_and_retries() {
+    let repository = Arc::new(xgovernor_core::SqliteSessionRepository::open_in_memory().unwrap());
+    repository.save_operation_intent("lost-checkpoint", serde_json::json!({
+        "kind":"checkpoint", "provider":"local", "runtime_kind":"test", "snapshot_request_id":"lost-checkpoint"
+    })).await.unwrap();
+    let application = SessionApplication::new(
+        Arc::new(CompletingRuntime::default()),
+        snapshot_provider_managers(true),
+        repository.clone(),
+        Arc::new(FixedTurnId),
+        Arc::new(FixedTurnId),
+        Arc::new(UnusedEnvironment),
+        Arc::new(FixedTurnId),
+    );
+    assert!(application.reconcile_snapshot_intents().await.is_err());
+    let intents = repository.operation_intents().await.unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(
+        intents[0].1["resolved_snapshots"][0],
+        "request:lost-checkpoint"
+    );
+    assert_eq!(intents[0].1["retry_count"], 1);
+}
