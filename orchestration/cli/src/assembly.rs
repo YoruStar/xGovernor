@@ -212,10 +212,27 @@ impl SessionEnvironmentNormalizer for Environment {
         };
         let mut options = self.options.clone();
         if let Some(supplied) = request.deployment.options["provider_options"].as_object() {
-            options
-                .as_object_mut()
-                .ok_or_else(invalid)?
-                .extend(supplied.clone());
+            for (key, value) in supplied {
+                match key.as_str() {
+                    "workspace_root" | "template_id" => {
+                        let text = value
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .ok_or_else(invalid)?;
+                        options[key] = json!(text);
+                    }
+                    // OwnBackend includes this assertion in its root request.
+                    // It may confirm, but can never override, the recorded policy.
+                    "allow_internet_access"
+                        if value.as_bool() == Some(self.policy == NetworkPolicy::AllowInternet) => {
+                    }
+                    _ => {
+                        return Err(SessionDomainError::InvalidRequest {
+                            message: format!("provider option is not permitted: {key}"),
+                        })
+                    }
+                }
+            }
         }
         options["allow_internet_access"] = json!(self.policy == NetworkPolicy::AllowInternet);
         Ok(NormalizedSessionEnvironment {
@@ -254,5 +271,44 @@ impl SessionEnvironmentNormalizer for Environment {
             }),
             lease: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn root_options_cannot_override_host_connection_or_network_policy() {
+        let environment = Environment {
+            options: json!({"api_base":"https://trusted.invalid"}),
+            model: LlmOverrideRequest {
+                provider: Some("provider".into()),
+                model: Some("model".into()),
+                api_key_env: Some("KEY".into()),
+                ..Default::default()
+            },
+            policy: NetworkPolicy::Offline,
+        };
+        let mut request: SessionOpenRequest = serde_json::from_value(json!({
+            "conversation_id":"root", "sender_id":"host", "workspace":{"kind":"daemon_default"}
+        }))
+        .unwrap();
+        request.deployment.options = json!({"provider_options":{"template_id":"template","workspace_root":"/testbed","allow_internet_access":false}});
+        let ctx = SecurityContext::admin("host");
+        let resolved = environment.normalize(&ctx, &request).await.unwrap();
+        assert_eq!(
+            resolved.isolation.metadata["provider_options"]["allow_internet_access"],
+            false
+        );
+        request.deployment.options["provider_options"]["api_base"] =
+            json!("https://untrusted.invalid");
+        assert!(environment.normalize(&ctx, &request).await.is_err());
+        request.deployment.options["provider_options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("api_base");
+        request.deployment.options["provider_options"]["allow_internet_access"] = json!(true);
+        assert!(environment.normalize(&ctx, &request).await.is_err());
     }
 }
