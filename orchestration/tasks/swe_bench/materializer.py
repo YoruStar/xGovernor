@@ -97,6 +97,29 @@ echo INSTANCE_RUNTIME_READY
 @register(MATERIALIZERS, "swe-instance")
 def swe_instance(task) -> str:
     """SWE-bench 三款物化：从实例镜像把 repo 拷进沙箱 + 起实例容器。"""
+    if getattr(task, "prepared_root", False):
+        return r'''set -euo pipefail
+test -d /testbed/.git
+mkdir -p /home/user/workspace
+ln -s /testbed /home/user/workspace/repo
+cat > /home/user/workspace/ensure_instance.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+test -d /testbed/.git
+EOF
+cat > /home/user/workspace/run_in_instance.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+export PATH=/opt/miniconda3/envs/testbed/bin:$PATH
+cd /testbed
+if [ "${1:-}" = pytest ]; then
+    shift
+    exec python -m pytest "$@"
+fi
+exec "$@"
+EOF
+chmod +x /home/user/workspace/ensure_instance.sh /home/user/workspace/run_in_instance.sh
+'''
     if task.testbench == "swelite":
         return _swelite_materialize(task)
     if task.testbench == "sweverified":

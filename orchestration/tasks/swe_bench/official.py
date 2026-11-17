@@ -27,6 +27,77 @@ def _read(host, branch_id, path, *, wait_job, default=b""):
         return default
 
 
+def _host_evaluate(node, task, out, *, host, branch_id, wait_job):
+    import shutil
+    import subprocess
+
+    status, patch = task.spec.artifact_reader_fn()(node, task, host=host, branch_id=branch_id, wait_job=wait_job)
+    patch_file = out / "artifact.patch"
+    patch_file.write_text(patch, encoding="utf-8")
+    (out / "status.txt").write_text(status, encoding="utf-8")
+    report = {"status": "not_run", "passed": None, "reason": ""}
+
+    def finish(reason=""):
+        report["reason"] = reason
+        task.official_status = report["status"]
+        task.official_reason = reason
+        (out / "official_result.json").write_text(json.dumps(report), encoding="utf-8")
+        return report["passed"], patch_file
+
+    python = getattr(task, "official_python", None)
+    if not python:
+        return finish("swebench_python is not configured")
+    if not shutil.which("docker"):
+        return finish("host Docker is unavailable")
+    image = f"swebench/sweb.eval.x86_64.{task.instance_id.replace('__', '_1776_')}:latest"
+    check = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
+    if check.returncode:
+        return finish(f"host task image is unavailable: {image}")
+    try:
+        check = subprocess.run([python, "-c", "import swebench.harness.run_evaluation"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return finish("configured SWE-bench Python is unavailable")
+    if check.returncode:
+        return finish("configured Python has no SWE-bench harness")
+    predictions = out / "predictions.jsonl"
+    predictions.write_text(json.dumps({"instance_id": task.instance_id, "model_name_or_path": MODEL,
+                                       "model_patch": patch}) + "\n", encoding="utf-8")
+    command = [python, "-m", "swebench.harness.run_evaluation", "--dataset_name", task.dataset_name,
+               "--split", task.split, "--predictions_path", str(predictions.resolve()),
+               "--instance_ids", task.instance_id, "--max_workers", "1", "--run_id", _run_id(node.node_id),
+               "--namespace", "swebench", "--cache_level", "instance", "--clean", "False",
+               "--timeout", "600"]
+    with (out / "official.stdout.log").open("wb") as stdout, (out / "official.stderr.log").open("wb") as stderr:
+        try:
+            result = subprocess.run(command, cwd=out, stdout=stdout, stderr=stderr,
+                                    timeout=660, env={**__import__("os").environ,
+                                                     "HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"})
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return finish(f"host harness did not finish: {type(exc).__name__}")
+    (out / "official.exit_code.txt").write_text(str(result.returncode))
+    passed = False
+    found = False
+    for path in out.rglob("*.json"):
+        if path.name in {"instance.json", "official_result.json"}:
+            continue
+        try:
+            value = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(value, dict) and task.instance_id in value.get("resolved_ids", []):
+            passed, found = True, True
+        if isinstance(value, dict) and isinstance(value.get(task.instance_id), dict):
+            verdict = value[task.instance_id].get("resolved")
+            if isinstance(verdict, bool):
+                passed, found = verdict, True
+        if isinstance(value, dict) and task.instance_id in value.get("unresolved_ids", []):
+            found = True
+    if not found:
+        return finish("host harness produced no verdict; inspect official stdout/stderr")
+    report.update(status="passed" if passed else "failed", passed=passed)
+    return finish()
+
+
 def evaluate(node, task, output_root: Path, *, host=None, branch_id=None, wait_job=None):
     """Run the official harness once and persist patch, logs and verdict."""
     if host is None or branch_id is None or wait_job is None:
@@ -35,6 +106,8 @@ def evaluate(node, task, output_root: Path, *, host=None, branch_id=None, wait_j
         raise RuntimeError("official evaluator currently supports sweverified and swelite")
     out = output_root / task.spec.id / task.instance_id if output_root.name == "output" else output_root
     out.mkdir(parents=True, exist_ok=True)
+    if getattr(task, "prepared_root", False):
+        return _host_evaluate(node, task, out.resolve(), host=host, branch_id=branch_id, wait_job=wait_job)
     status, patch = task.spec.artifact_reader_fn()(node, task, host=host, branch_id=branch_id, wait_job=wait_job)
     patch_file = out / "artifact.patch"
     patch_file.write_text(patch, encoding="utf-8")

@@ -192,7 +192,7 @@ class BenchmarkStrategy:
             prepare = getattr(self.task, "bootstrap_prepare", None)
             if prepare:
                 prepare(host, branch_id)
-            materialize = host.exec(branch_id, ["bash", "-lc", self.task.materialize_script()], cwd="/home/user/workspace", timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:materialize")
+            materialize = host.exec(branch_id, ["bash", "-lc", self.task.materialize_script()], cwd="/testbed" if getattr(self.task, "prepared_root", False) else "/home/user/workspace", timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:materialize")
             materialized = executor.wait_job(materialize)
             exit_code = _job_field(materialized, "exit_code")
             if exit_code != 0:
@@ -1092,19 +1092,22 @@ class RunExecutor:
             if selected is not None:
                 official_result = self._run_official(selected)
                 if official_result is not None:
-                    self.emit("plugin.progress", {"summary": f"Official evaluation: {official_result[0]}"})
+                    status = getattr(strategy.task, "official_status", None) or ("passed" if official_result[0] else "failed")
+                    self.emit("plugin.progress", {"summary": f"Official evaluation: {status}; {getattr(strategy.task, 'official_reason', '')}"})
             version = getattr(self.strategy, "evaluation_version", "benchmark-v1")
             evidence = [{"evidence_id": n.node_id, "kind": "test_report", "content": n.feedback} for n in nodes]
             if official_result is not None:
                 evidence.append({
                     "evidence_id": f"official:{selected.node_id if selected else 'none'}",
                     "kind": "official_report",
-                    "content": f"passed={official_result[0]}",
+                    "content": f"status={getattr(strategy.task, 'official_status', None) or ('passed' if official_result[0] else 'failed')}; {getattr(strategy.task, 'official_reason', '')}",
                 })
             candidates = [{"candidate_id": n.node_id, "state_id": n.state_id, "score": n.score, "evaluation_version": f"{version}:oracle-v{n.oracle_version}" if n.oracle_version is not None else version, "summary": n.feedback, "evidence_refs": [n.node_id]} for n in nodes]
             limitations = []
             if self._official_target() is not None and official_result is None:
                 limitations.append("official evaluation was not configured")
+            elif official_result is not None and official_result[0] is None:
+                limitations.append("official evaluation not run: " + getattr(strategy.task, "official_reason", "unavailable"))
             elif official_result is not None and not official_result[0]:
                 limitations.append("official evaluation completed with a failing verdict")
             retest_gate = getattr(self.strategy, "_retest_gate", None)

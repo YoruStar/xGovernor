@@ -34,11 +34,16 @@ def _constraints_block(*lines: str) -> str:
 class SweTask:
     """SWE-bench 风格任务：author 写 testcases.py，solver 改产品代码，pytest 打分。"""
 
-    def __init__(self, spec: ModeSpec, *, testbench: str, row: dict, split: str):
+    def __init__(self, spec: ModeSpec, *, testbench: str, row: dict, split: str,
+                 prepared_root: bool = False, official_python: str | None = None):
         self.spec = spec
         self.testbench = testbench
         self.row = row
         self.split = split
+        self.prepared_root = prepared_root
+        self.official_python = official_python
+        self.official_status = None
+        self.official_reason = ""
 
     # --- identity --------------------------------------------------------
     @property

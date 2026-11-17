@@ -146,3 +146,9 @@ run-owned validator process in the installed algorithm package strictly checks
 Invalid envelopes fail execution before event persistence; they do not fall back
 to public events. Ordinary MCTS notifications are validated as extensions too.
 A dedicated event transport requires a future RPC protocol version.
+
+For prepared SWE-bench E2B roots, `backends[].e2b.image_templates` explicitly
+maps configured task image names to administrator-built E2B template IDs. The
+host registers these mappings before root preparation. Optional `swebench_python`
+selects the host Python containing the SWE-bench harness; absent prerequisites
+produce an official-evaluation `not_run` record, independent of search success.

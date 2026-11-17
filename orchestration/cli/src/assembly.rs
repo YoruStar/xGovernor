@@ -98,6 +98,9 @@ pub fn assemble(
         Default::default(),
         lease,
     )?;
+    for (image, template) in &e2b.image_templates {
+        own.register_image_template(image, template)?;
+    }
     if resolve_files {
         manager.spawn_retry_loop();
         spawn_orphan_reaper((*app).clone(), leases);
@@ -106,10 +109,13 @@ pub fn assemble(
     Ok(Arc::new(own))
 }
 
-// Use the provider's current implementation declaration without manufacturing
-// support for host-only preparation, leases or export.
+// Grants cover the assembled backend's host and algorithm execution operations.
 fn grants() -> std::collections::BTreeSet<Capability> {
     [
+        Capability::PrepareRoot,
+        Capability::RenewRunLease,
+        Capability::ReclaimRun,
+        Capability::ExportWorkspace,
         Capability::Snapshot,
         Capability::Fork,
         Capability::AgentTurn,
@@ -196,9 +202,21 @@ impl SessionEnvironmentNormalizer for Environment {
         };
         let root = match &request.workspace {
             session_protocol::WorkspaceSpec::DaemonDefault => "/testbed".to_string(),
+            session_protocol::WorkspaceSpec::Git { .. } => request.deployment.options
+                ["provider_options"]["workspace_root"]
+                .as_str()
+                .filter(|root| std::path::Path::new(root).is_absolute())
+                .ok_or_else(invalid)?
+                .to_owned(),
             _ => return Err(invalid()),
         };
         let mut options = self.options.clone();
+        if let Some(supplied) = request.deployment.options["provider_options"].as_object() {
+            options
+                .as_object_mut()
+                .ok_or_else(invalid)?
+                .extend(supplied.clone());
+        }
         options["allow_internet_access"] = json!(self.policy == NetworkPolicy::AllowInternet);
         Ok(NormalizedSessionEnvironment {
             workspace: WorkspaceFacts {

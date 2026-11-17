@@ -34,6 +34,11 @@ def main():
         arguments = dict(task_config.get("arguments", {}))
         arguments.setdefault("goal", params["goal"])
         arguments.setdefault("task_id", params["run_id"])
+        if spec.id == "sweverified":
+            arguments.setdefault("testbench", "sweverified")
+            arguments["prepared_root"] = True
+            runtime = json.loads(Path("task-runtime.json").read_text())
+            arguments["official_python"] = runtime.get("swebench_python")
         if spec.id == "deepswe":
             arguments.update(oracle_dir=Path("oracles"), root_state_id=params["root_state_id"])
         task = spec.loader()(spec, **arguments)

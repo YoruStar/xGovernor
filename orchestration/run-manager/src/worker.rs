@@ -30,8 +30,8 @@ struct EventValidator {
 }
 
 impl EventValidator {
-    fn start() -> Result<Self> {
-        let mut child = Command::new("python3")
+    fn start(python: &std::path::Path) -> Result<Self> {
+        let mut child = Command::new(python)
             .args(["-u", "-m", "xgovernor_mcts.bridge.event_validator"])
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -162,8 +162,16 @@ impl Worker<'_> {
 
     fn mutation(&mut self, name: &str) -> MutationContext {
         self.next_key += 1;
+        let mut call = self.context();
+        if matches!(name, "selected" | "export") {
+            call.timeout_ms = self.call_timeout(if name == "selected" {
+                "host.fork"
+            } else {
+                "host.export_workspace"
+            });
+        }
         MutationContext {
-            call: self.context(),
+            call,
             idempotency_key: format!("manager-{name}-{}", self.next_key),
         }
     }
@@ -359,6 +367,10 @@ impl Worker<'_> {
         let entry = self
             .config
             .algorithm_entry(&self.request.config.algorithm.namespace)?;
+        atomic_json(
+            &self.directory.join("task-runtime.json"),
+            &json!({"swebench_python":self.config.swebench_python}),
+        )?;
         let mut command = Command::new(&self.config.python_executable);
         command
             .arg("-u")
@@ -468,7 +480,7 @@ impl Worker<'_> {
             plugin_id: self.context().plugin_id, supported_api_versions: vec![API_VERSION.into()], host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
         }})).await?;
         let mut validator = if self.request.config.algorithm.namespace == "mcts" {
-            Some(EventValidator::start()?)
+            Some(EventValidator::start(&self.config.python_executable)?)
         } else {
             None
         };
@@ -815,7 +827,7 @@ impl Worker<'_> {
             selected_candidate_id: value["selected_candidate_id"].as_str().map(Into::into),
             artifacts: vec![],
             continuation: None,
-            limitations: vec![],
+            limitations: serde_json::from_value(value["limitations"].clone()).unwrap_or_default(),
         };
         let branch = value["branch_id"]
             .as_str()
@@ -828,9 +840,12 @@ impl Worker<'_> {
                 return Err("selected branch is not owned by run".into());
             }
             let patch = tokio::time::timeout(
-                Duration::from_millis(CALL_MS),
+                Duration::from_millis(self.call_timeout("host.diff")),
                 self.backend.diff(DiffRequest {
-                    context: self.context(),
+                    context: CallContext {
+                        timeout_ms: self.call_timeout("host.diff"),
+                        ..self.context()
+                    },
                     branch_id: branch.into(),
                     base_state_id: self.root.clone(),
                 }),
@@ -861,9 +876,12 @@ impl Worker<'_> {
                     .await?,
             )?;
             let patch = tokio::time::timeout(
-                Duration::from_millis(CALL_MS),
+                Duration::from_millis(self.call_timeout("host.diff")),
                 self.backend.diff(DiffRequest {
-                    context: self.context(),
+                    context: CallContext {
+                        timeout_ms: self.call_timeout("host.diff"),
+                        ..self.context()
+                    },
                     branch_id: branch.branch_id.clone(),
                     base_state_id: self.root.clone(),
                 }),

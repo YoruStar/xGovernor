@@ -19,6 +19,8 @@ pub struct Configuration {
     pub algorithms_dir: PathBuf,
     #[serde(default = "default_python")]
     pub python_executable: PathBuf,
+    #[serde(default)]
+    pub swebench_python: Option<PathBuf>,
     pub models: BTreeMap<String, ModelDescriptor>,
     #[serde(default)]
     pub backends: Vec<BackendDescriptor>,
@@ -175,6 +177,8 @@ pub struct E2bDescriptor {
     pub model: String,
     #[serde(default = "default_opencode")]
     pub opencode_executable: PathBuf,
+    #[serde(default)]
+    pub image_templates: BTreeMap<String, String>,
 }
 
 fn default_model() -> String {
