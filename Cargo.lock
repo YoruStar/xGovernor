@@ -1711,14 +1711,23 @@ dependencies = [
 name = "orchestration-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "backend",
  "clap",
+ "orchestration-backend-own",
  "orchestration-compat",
  "orchestration-contract",
  "orchestration-run-manager",
+ "provider-protocol",
  "serde_json",
+ "session-protocol",
  "tempfile",
  "tokio",
+ "uuid",
+ "xgovernor-core",
+ "xgovernor-manager",
  "xgovernor-mcp",
+ "xgovernor-runtime-opencode",
 ]
 
 [[package]]
