@@ -1568,9 +1568,14 @@ name = "orchestration-compat"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
+ "orchestration-compat",
  "orchestration-contract",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
  "tokio",
 ]
 
@@ -1582,6 +1587,20 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "orchestration-run-manager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "orchestration-contract",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "xgovernor-mcp",
 ]
 
 [[package]]
