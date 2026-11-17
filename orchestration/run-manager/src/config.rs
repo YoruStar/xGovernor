@@ -17,6 +17,8 @@ use crate::Result;
 pub struct Configuration {
     pub runs_dir: PathBuf,
     pub algorithms_dir: PathBuf,
+    #[serde(default = "default_python")]
+    pub python_executable: PathBuf,
     pub models: BTreeMap<String, ModelDescriptor>,
     #[serde(default)]
     pub backends: Vec<BackendDescriptor>,
@@ -52,6 +54,11 @@ impl Configuration {
             if entry.is_relative() {
                 *entry = parent.join(&entry);
             }
+        }
+        if config.python_executable.is_relative()
+            && config.python_executable.components().count() > 1
+        {
+            config.python_executable = parent.join(&config.python_executable);
         }
         if let Some(directory) = &mut config.package_directory {
             if directory.is_relative() {
@@ -151,6 +158,19 @@ pub fn network_policy(
 pub struct BackendDescriptor {
     pub kind: BackendKind,
     pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2b: Option<E2bDescriptor>,
+}
+
+/// Connection settings for the own-backend assembly; contains no credential.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct E2bDescriptor {
+    pub api_url: String,
+    pub domain: String,
+    pub envd_scheme: String,
+    pub credential_ref: String,
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +192,9 @@ pub struct GitWorkspace {
 
 fn default_lease() -> u64 {
     30_000
+}
+fn default_python() -> PathBuf {
+    "python3".into()
 }
 fn default_export_limit() -> u64 {
     256 * 1024 * 1024

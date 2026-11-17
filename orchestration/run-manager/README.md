@@ -112,3 +112,11 @@ host side; the backend assembly is responsible for resolving `credential_ref`
 and injecting credentials into its Agent adapter. No model credential is sent
 to the algorithm or workspace. This distribution has no production backend
 assembly until the own-backend integration is linked.
+
+`python_executable` selects the private installed interpreter (default `python3`).
+It is used for algorithms and plugin installation; algorithms still receive a
+cleared environment. Relative interpreter paths containing a directory resolve
+against the config file. Optional `backends[].e2b` holds connection descriptors
+(`api_url`, `domain`, `envd_scheme`, `credential_ref`, `timeout_secs`) for backend
+assembly. The CLI currently rejects the production driver until that assembly
+is linked. See the [installation guide](../README.md) and its config sample.

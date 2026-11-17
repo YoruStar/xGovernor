@@ -20,3 +20,6 @@ available; it never substitutes a test backend for one. The `test-support`
 feature explicitly enables `driver: "memory-test"` for integration testing only.
 The test fixture uses `kind: "e2b"` as a selection slot, without claiming E2B
 isolation or joint snapshot capabilities. Do not deploy that feature.
+
+For a user-directory bundle including the private Python environment, plugin
+assets and configuration, follow the [installation guide](../README.md).

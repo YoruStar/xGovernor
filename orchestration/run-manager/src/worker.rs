@@ -316,7 +316,7 @@ impl Worker<'_> {
         let entry = self
             .config
             .algorithm_entry(&self.request.config.algorithm.namespace)?;
-        let mut command = Command::new("python3");
+        let mut command = Command::new(&self.config.python_executable);
         command
             .arg("-u")
             .arg(entry)

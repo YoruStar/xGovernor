@@ -111,7 +111,7 @@ async fn run() -> Result<()> {
             .package_directory
             .as_ref()
             .ok_or("package_directory is required for install")?;
-        let mut command = std::process::Command::new("python3");
+        let mut command = std::process::Command::new(&config.python_executable);
         command.arg(root.join("plugins/opencode/install.py"));
         if let Some(directory) = config_dir {
             command.arg("--config-dir").arg(directory);
