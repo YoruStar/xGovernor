@@ -47,3 +47,39 @@ capability declaration describes actual guarantees, including deployment
 isolation. Unsupported requirements are rejected without fallback. Model
 credentials belong to the host/Agent adapter and must not enter branch files,
 conversation state, event payloads or logs.
+
+Run management also uses four host-only capabilities; they are not algorithm
+RPC methods. `PrepareRoot` accepts an image/template reference, Git repository
+and immutable commit or existing snapshot, working directory, and the recorded
+network policy. It returns an immutable snapshot owned by this run. Workspace
+packages are reserved and currently rejected as Unsupported. Initial task root
+descriptions live in run-manager configuration (SWE-bench image naming rule,
+`/testbed`, offline; DeepSWE allows internet); an independent task layer will
+supply them later.
+
+`RenewRunLease` establishes the lease before root provisioning and renews it
+periodically with positive `ttl_ms`. Each renewal uses a new idempotency key;
+retrying an old key returns its original expiry. The backend independently stops
+jobs and reclaims all run resources after expiry. `ReclaimRun` waits for in-flight
+jobs to stop before release, returning complete, unknown or failed. Unknown and
+failed results retain resource identities; a complete result has none. Artifacts
+already exported to the run directory survive reclamation. A backend without
+leases omits `RenewRunLease`; admission checks the run requirements and never
+silently ignores a required lease. Default trait implementations explicitly
+reject these added capabilities as Unsupported.
+
+`ExportWorkspace` takes a run-owned snapshot or branch and a manager-authorized
+run directory, relative destination and byte limit. It writes a consistent,
+complete tar archive containing tracked and new files, excluding `.git` by
+default; `include_vcs_metadata` explicitly includes repository metadata. Paths
+must stay within the run directory without symlink escape. Publish atomically;
+never overwrite another operation's destination. Return archive size, regular
+file count and lowercase SHA-256. Exceeding the archive limit returns
+`ExportTooLarge` (wire invalid params, `data.code=export_too_large`) without a
+partial destination. The existing `diff` continues to supply patches.
+
+All four entries use mutation contexts and the existing idempotency, timeout,
+ownership and outcome-unknown reconciliation rules. Their method identities are
+`host.prepare_root`, `host.renew_run_lease`, `host.reclaim_run` and
+`host.export_workspace`; typed successful reconciliation results are included in
+`MutationResult`. They do not change existing methods' behavior.

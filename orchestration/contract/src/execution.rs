@@ -25,6 +25,10 @@ pub enum Isolation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
+    PrepareRoot,
+    RenewRunLease,
+    ReclaimRun,
+    ExportWorkspace,
     Snapshot,
     Fork,
     AgentTurn,
@@ -68,6 +72,123 @@ pub struct MutationContext {
     #[serde(flatten)]
     pub call: CallContext,
     pub idempotency_key: String,
+}
+
+/// Backend-neutral environment identity; references are resolved by the backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "reference", rename_all = "snake_case")]
+pub enum EnvironmentRef {
+    Image(String),
+    Template(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceSource {
+    Git {
+        repository: String,
+        commit: String,
+    },
+    Snapshot {
+        state_id: String,
+    },
+    /// Reserved for workspace upload; implementations currently reject it.
+    Package {
+        digest: String,
+        manifest_ref: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootDescription {
+    pub environment: EnvironmentRef,
+    pub workspace: WorkspaceSource,
+    pub working_directory: String,
+    /// Required effective policy loaded from the run record.
+    pub network_policy: NetworkPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareRootRequest {
+    #[serde(flatten)]
+    pub context: MutationContext,
+    pub root: RootDescription,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewRunLeaseRequest {
+    #[serde(flatten)]
+    pub context: MutationContext,
+    /// Positive duration from backend acceptance. Retrying the same key returns
+    /// the original expiry, so each periodic renewal needs its own key.
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLease {
+    /// Backend clock, RFC 3339. Expiry triggers backend-owned orphan reclamation.
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReclaimRunRequest {
+    #[serde(flatten)]
+    pub context: MutationContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceIdentity {
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReclaimStatus {
+    Complete,
+    Unknown,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReclaimed {
+    pub status: ReclaimStatus,
+    /// Empty only when complete. Retain identities for unresolved resources,
+    /// including in-flight operations whose resources are not yet known.
+    pub remaining: Vec<ResourceIdentity>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum WorkspaceRef {
+    Snapshot(String),
+    Branch(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportWorkspaceRequest {
+    #[serde(flatten)]
+    pub context: MutationContext,
+    pub source: WorkspaceRef,
+    /// Authorized manager-owned run directory, never supplied by the algorithm.
+    pub run_directory: String,
+    /// Relative destination beneath run_directory. Reject traversal, symlink
+    /// escape and existing destinations not owned by this operation.
+    pub path: String,
+    /// Maximum complete archive size, in bytes. Never return truncated success.
+    pub max_bytes: u64,
+    /// Default false: include tracked and new workspace files, exclude .git.
+    #[serde(default)]
+    pub include_vcs_metadata: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceExported {
+    pub size_bytes: u64,
+    pub file_count: u64,
+    /// Lowercase SHA-256 of the complete tar archive written at the destination.
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,12 +418,21 @@ pub enum ErrorCode {
     Cancelled,
     BudgetExhausted,
     Internal,
+    ExportTooLarge,
 }
 
 /// Typed cached mutation result, also used when an unknown operation resolves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "result")]
 pub enum MutationResult {
+    #[serde(rename = "host.prepare_root")]
+    PrepareRoot(Snapshot),
+    #[serde(rename = "host.renew_run_lease")]
+    RenewRunLease(RunLease),
+    #[serde(rename = "host.reclaim_run")]
+    ReclaimRun(RunReclaimed),
+    #[serde(rename = "host.export_workspace")]
+    ExportWorkspace(WorkspaceExported),
     #[serde(rename = "host.snapshot")]
     Snapshot(Snapshot),
     #[serde(rename = "host.fork")]
@@ -344,6 +474,29 @@ pub type BackendResult<T> = Result<T, BackendError>;
 #[async_trait]
 pub trait ExecutionBackend: Send + Sync {
     fn capabilities(&self) -> BackendCapabilities;
+    /// Return an immutable snapshot owned by context.run_id, including when the
+    /// source is an existing snapshot. Never transfer another run's ownership.
+    async fn prepare_root(&self, _request: PrepareRootRequest) -> BackendResult<Snapshot> {
+        Err(unsupported("prepare_root"))
+    }
+    /// Must establish/renew the run lease before provisioning resources. After
+    /// expiry the backend stops jobs and reclaims all run resources itself.
+    async fn renew_run_lease(&self, _request: RenewRunLeaseRequest) -> BackendResult<RunLease> {
+        Err(unsupported("renew_run_lease"))
+    }
+    /// Wait for all in-flight work to stop before releasing run resources.
+    /// Export selected artifacts before reclaiming; they survive reclamation.
+    async fn reclaim_run(&self, _request: ReclaimRunRequest) -> BackendResult<RunReclaimed> {
+        Err(unsupported("reclaim_run"))
+    }
+    /// Export a consistent complete tar archive, or reject without publishing a
+    /// partial destination. Retain operation identity if publication is unknown.
+    async fn export_workspace(
+        &self,
+        _request: ExportWorkspaceRequest,
+    ) -> BackendResult<WorkspaceExported> {
+        Err(unsupported("export_workspace"))
+    }
     async fn snapshot(&self, request: SnapshotRequest) -> BackendResult<Snapshot>;
     async fn fork(&self, request: ForkRequest) -> BackendResult<Branch>;
     async fn agent_turn(&self, request: AgentTurnRequest) -> BackendResult<JobReceipt>;
@@ -363,4 +516,11 @@ pub trait ExecutionBackend: Send + Sync {
         context: CallContext,
         operation: OperationIdentity,
     ) -> BackendResult<OperationResolution>;
+}
+
+fn unsupported(method: &str) -> BackendError {
+    BackendError::Rejected {
+        code: ErrorCode::Unsupported,
+        message: format!("backend does not support {method}"),
+    }
 }

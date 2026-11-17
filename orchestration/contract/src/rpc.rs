@@ -62,7 +62,7 @@ impl From<BackendError> for RpcError {
     fn from(error: BackendError) -> Self {
         let code = match &error {
             BackendError::Rejected { code, .. } => match code {
-                ErrorCode::InvalidParams => -32602,
+                ErrorCode::InvalidParams | ErrorCode::ExportTooLarge => -32602,
                 ErrorCode::CapabilityDenied => -32001,
                 ErrorCode::RunNotFound => -32002,
                 ErrorCode::BranchNotFound => -32003,

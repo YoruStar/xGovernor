@@ -1,4 +1,7 @@
 //! Reusable execution-interface cases. Call each with a fresh run fixture.
+#[cfg(feature = "test-support")]
+pub mod memory;
+
 use orchestration_contract::execution::*;
 
 pub struct Fixture<'a> {
@@ -322,4 +325,132 @@ pub async fn outcome_unknown(f: &Fixture<'_>) {
     };
     assert_eq!(f.backend.fork(request).await.unwrap(), branch);
     f.release(&branch.branch_id, "release").await;
+}
+
+pub async fn prepare_root(f: &Fixture<'_>) {
+    let request = PrepareRootRequest {
+        context: f.mutation("prepare"),
+        root: RootDescription {
+            environment: EnvironmentRef::Template("compat".into()),
+            workspace: WorkspaceSource::Snapshot {
+                state_id: f.root_state_id.clone(),
+            },
+            working_directory: f.cwd.clone(),
+            network_policy: f.network_policy,
+        },
+    };
+    let root = f.backend.prepare_root(request.clone()).await.unwrap();
+    assert_eq!(f.backend.prepare_root(request).await.unwrap(), root);
+    let branch = f
+        .backend
+        .fork(f.fork_request("prepared", &root.state_id))
+        .await
+        .unwrap();
+    f.write(&branch.branch_id, "change", "b25l").await;
+    f.release(&branch.branch_id, "release-prepared").await;
+    let restored = f
+        .backend
+        .fork(f.fork_request("prepared-again", &root.state_id))
+        .await
+        .unwrap();
+    assert!(f
+        .backend
+        .file_read(FileReadRequest {
+            context: f.context.clone(),
+            branch_id: restored.branch_id.clone(),
+            path: f.test_path.clone()
+        })
+        .await
+        .is_err());
+    f.release(&restored.branch_id, "release-restored").await;
+}
+
+/// Short real-time lease test; the backend must perform orphan cleanup without
+/// another manager request. Intended for an isolated, disposable fixture run.
+pub async fn renew_run_lease(f: &Fixture<'_>) {
+    let request = RenewRunLeaseRequest {
+        context: f.mutation("lease"),
+        ttl_ms: 80,
+    };
+    let lease = f.backend.renew_run_lease(request.clone()).await.unwrap();
+    assert_eq!(f.backend.renew_run_lease(request).await.unwrap(), lease);
+    let branch = f.branch().await;
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    assert!(matches!(
+        f.backend
+            .inspect(InspectRequest {
+                context: f.context.clone(),
+                branch_id: branch,
+                view: InspectView::Summary
+            })
+            .await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::BranchNotFound,
+            ..
+        })
+    ));
+}
+
+pub async fn reclaim_run(f: &Fixture<'_>) {
+    let branch = f.branch().await;
+    let job = f
+        .backend
+        .exec(ExecRequest {
+            context: f.mutation("active"),
+            branch_id: branch.clone(),
+            argv: f.cancellable_argv.clone(),
+            cwd: f.cwd.clone(),
+        })
+        .await
+        .unwrap();
+    let request = ReclaimRunRequest {
+        context: f.mutation("reclaim"),
+    };
+    let result = f.backend.reclaim_run(request.clone()).await.unwrap();
+    assert_eq!(result.status, ReclaimStatus::Complete);
+    assert!(result.remaining.is_empty());
+    assert_eq!(f.backend.reclaim_run(request).await.unwrap(), result);
+    assert!(matches!(f.terminal(&job.job_id).await, JobState::Failed(_)));
+    assert!(f
+        .backend
+        .inspect(InspectRequest {
+            context: f.context.clone(),
+            branch_id: branch,
+            view: InspectView::Summary
+        })
+        .await
+        .is_err());
+}
+
+pub async fn export_workspace(f: &Fixture<'_>, run_directory: &str) -> WorkspaceExported {
+    let branch = f.branch().await;
+    f.write(&branch, "write", "b25l").await;
+    let request = ExportWorkspaceRequest {
+        context: f.mutation("too-large"),
+        source: WorkspaceRef::Branch(branch.clone()),
+        run_directory: run_directory.into(),
+        path: "selected.tar".into(),
+        max_bytes: 1,
+        include_vcs_metadata: false,
+    };
+    assert!(matches!(
+        f.backend.export_workspace(request.clone()).await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::ExportTooLarge,
+            ..
+        })
+    ));
+    assert!(!std::path::Path::new(run_directory)
+        .join("selected.tar")
+        .exists());
+    let request = ExportWorkspaceRequest {
+        context: f.mutation("export"),
+        max_bytes: 1024 * 1024,
+        ..request
+    };
+    let result = f.backend.export_workspace(request.clone()).await.unwrap();
+    assert_eq!(f.backend.export_workspace(request).await.unwrap(), result);
+    assert_eq!(result.file_count, 1);
+    f.release(&branch, "release").await;
+    result
 }
