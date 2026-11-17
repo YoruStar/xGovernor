@@ -14,7 +14,7 @@ impl Fixture {
         let config = root.path().join("config.json");
         std::fs::write(&config, serde_json::to_vec(&json!({
             "runs_dir": "runs", "algorithms_dir": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"),
-            "models": {}, "backends": [{"kind":"e2b","driver":"memory-test"}], "lease_ttl_ms": 600,
+            "models": {}, "backends": [{"kind":"e2b","driver":"memory-test"}],
         })).unwrap()).unwrap();
         Self { root, config }
     }
@@ -113,7 +113,10 @@ fn budget_approval_and_execution_time_limit_are_enforced() {
     request["approval"]["budget"]["max_time_ms"] = json!(500);
     let id = f.start(&request);
     let result = f.wait(&id, "failed");
-    assert_eq!(result["result"]["stop_reason"], "budget_exhausted");
+    assert_eq!(
+        result["result"]["stop_reason"], "budget_exhausted",
+        "{result}"
+    );
     assert_eq!(result["run"]["cleanup"], "complete");
 }
 

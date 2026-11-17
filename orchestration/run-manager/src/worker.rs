@@ -404,7 +404,14 @@ impl Worker<'_> {
         loop {
             tokio::select! {
                 bytes = receiver.recv() => {
-                    let bytes = bytes.ok_or("algorithm exited without a confirmed terminal")?;
+                    let bytes = match bytes {
+                        Some(bytes) => bytes,
+                        None if stop.is_some() => {
+                            let reason = stop.unwrap().0;
+                            return Ok((if reason == "user_cancelled" { RunStatus::Cancelled } else { RunStatus::Failed }, stopped_result(reason)));
+                        }
+                        None => return Err("algorithm exited without a confirmed terminal".into()),
+                    };
                     let value: Value = serde_json::from_slice(&bytes)?;
                     if value["jsonrpc"] != "2.0" { return Err("invalid algorithm JSON-RPC version".into()); }
                     if value["id"] == "manager-initialize" && value.get("method").is_none() {
@@ -435,6 +442,12 @@ impl Worker<'_> {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                             Err(error) => {
                                 if matches!(error.downcast_ref::<BackendError>(), Some(BackendError::OutcomeUnknown { .. })) { return Err(error); }
+                                if stop.is_none() && matches!(error.downcast_ref::<BackendError>(), Some(BackendError::Rejected { code: ErrorCode::BudgetExhausted, .. })) {
+                                    let cancelling = self.manager.result_run(ResultRequest { run_id: self.run_id.clone() })?.run.status == RunStatus::Cancelling;
+                                    let reason = if cancelling { "user_cancelled" } else { "budget_exhausted" };
+                                    stop = Some((reason, Instant::now()));
+                                    send(input, json!({"jsonrpc":"2.0","id":"manager-cancel","method":"plugin.cancel","params":CancelParams {plugin_id:self.context().plugin_id,run_id:self.run_id.clone(),reason:reason.into()}})).await?;
+                                }
                                 let rpc = error.downcast_ref::<BackendError>().cloned().and_then(|value| RpcError::try_from(value).ok()).unwrap_or(RpcError { code: -32602, message: error.to_string(), data: Value::Null });
                                 json!({"jsonrpc":"2.0","id":id,"error":rpc})
                             }
