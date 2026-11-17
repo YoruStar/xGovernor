@@ -120,32 +120,41 @@ async fn run() -> Result<()> {
     }
     let mut registrations = Vec::new();
 
-    for descriptor in &config.backends {
-        if registrations
-            .iter()
-            .any(|r: &BackendRegistration| r.kind == descriptor.kind)
-        {
-            return Err("duplicate backend registration".into());
+    if matches!(args.action, Action::Run { .. } | Action::Mcp) {
+        for descriptor in &config.backends {
+            if registrations
+                .iter()
+                .any(|r: &BackendRegistration| r.kind == descriptor.kind)
+            {
+                return Err("duplicate backend registration".into());
+            }
+            let probe = tempfile::tempdir()?;
+            let provider = assembly::assemble(
+                descriptor,
+                &config,
+                probe.path(),
+                CallContext {
+                    plugin_id: "admission".into(),
+                    run_id: "admission".into(),
+                    timeout_ms: 1000,
+                },
+                NetworkPolicy::Offline,
+                false,
+            )?;
+            registrations.push(BackendRegistration {
+                kind: descriptor.kind,
+                capabilities: provider.capabilities(),
+            });
         }
-        let probe = tempfile::tempdir()?;
-        let provider = assembly::assemble(
-            descriptor,
-            &config,
-            probe.path(),
-            CallContext {
-                plugin_id: "admission".into(),
-                run_id: "admission".into(),
-                timeout_ms: 1000,
-            },
-            NetworkPolicy::Offline,
-            false,
-        )?;
-        registrations.push(BackendRegistration {
-            kind: descriptor.kind,
-            capabilities: provider.capabilities(),
-        });
     }
-    let manager = RunManager::open(&config.runs_dir, registrations)?;
+    let manager = if matches!(
+        args.action,
+        Action::Status { .. } | Action::Result { .. } | Action::List { .. }
+    ) {
+        RunManager::open_read_only(&config.runs_dir)?
+    } else {
+        RunManager::open(&config.runs_dir, registrations)?
+    };
     let service = Service {
         manager,
         configuration: config_path,

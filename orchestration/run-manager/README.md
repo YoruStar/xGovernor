@@ -154,3 +154,12 @@ maps configured task image names to administrator-built E2B template IDs. The
 host registers these mappings before root preparation. Optional `swebench_python`
 selects the host Python containing the SWE-bench harness; absent prerequisites
 produce an official-evaluation `not_run` record, independent of search success.
+
+Query commands (`status`, `result`, `list`) open the run database read-only, with a
+10-second busy timeout, and do not assemble execution backends. Writers use WAL
+and the same timeout. Queries report a vanished worker as interrupted without
+repairing JSON projections; the next mutation persists that observation.
+
+Workers disconnect stdio and start a new session. When launching inside a service
+manager, place the launcher/worker in a persistent unit separate from polling or
+monitoring units: a cgroup-wide stop also kills detached processes in that cgroup.

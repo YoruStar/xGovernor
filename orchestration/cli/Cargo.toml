@@ -29,3 +29,6 @@ orchestration-compat = { path = "../tests", features = ["test-support"], optiona
 clap.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "io-std"] }
+
+[dev-dependencies]
+rusqlite.workspace = true

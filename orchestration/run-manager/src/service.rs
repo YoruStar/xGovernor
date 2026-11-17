@@ -19,16 +19,26 @@ impl Service {
         if response.status == RunStatus::Accepted {
             // Multiple identical entry requests may spawn workers; the durable
             // claim admits exactly one. Children have no entry-owned stdio.
-            let child = Command::new(&self.executable)
+            let mut command = Command::new(&self.executable);
+            command
                 .arg("--config")
                 .arg(&self.configuration)
                 .arg("worker")
                 .arg(&response.run_id)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()?;
+                .stderr(Stdio::null());
+            // Start a new session as well as disconnecting stdio: terminal
+            // hangup and entry-process group signals must not stop this run.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn()?;
             std::thread::spawn(move || {
                 let mut child = child;
                 let _ = child.wait();

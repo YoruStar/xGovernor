@@ -9,7 +9,7 @@ use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
 use orchestration_contract::execution::ForkRequest;
 use orchestration_contract::rpc::HostForkParams;
 use orchestration_contract::run::*;
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OpenFlags, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use xgovernor_mcp::RunClient;
@@ -68,7 +68,7 @@ struct Record {
 }
 
 /// SQLite is authoritative. Per-run JSON files are crash-repairable projections
-/// rebuilt from committed records before returning a response. Transactions
+/// rebuilt after committed mutations. Read-only queries never repair projections. Transactions
 /// serialize multiple entry processes and worker writes without a daemon lock.
 #[derive(Clone)]
 pub struct RunManager {
@@ -83,7 +83,8 @@ impl RunManager {
         let root = fs::canonicalize(root)?;
         let manager = Self { root, backends };
         manager.connection()?.execute_batch(
-            "CREATE TABLE IF NOT EXISTS runs (
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, start_key TEXT NOT NULL UNIQUE, record TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS events (
@@ -98,8 +99,43 @@ impl RunManager {
     fn connection(&self) -> Result<Connection> {
         let connection = Connection::open(self.root.join("runs.sqlite"))?;
         connection.busy_timeout(Duration::from_secs(10))?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        connection.execute_batch("PRAGMA synchronous=FULL;")?;
         Ok(connection)
+    }
+
+    /// Query clients neither initialize schemas nor require backend assembly.
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self> {
+        let manager = Self {
+            root: fs::canonicalize(root)?,
+            backends: Vec::new(),
+        };
+        manager.reader_connection()?;
+        Ok(manager)
+    }
+
+    fn reader_connection(&self) -> Result<Connection> {
+        let connection = Connection::open_with_flags(
+            self.root.join("runs.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        connection.busy_timeout(Duration::from_secs(10))?;
+        Ok(connection)
+    }
+
+    fn read<T>(
+        &self,
+        id: &str,
+        query: impl FnOnce(&Transaction<'_>, &Record) -> Result<T>,
+    ) -> Result<T> {
+        let mut connection = self.reader_connection()?;
+        let tx = connection.transaction()?;
+        let mut record: Record = serde_json::from_str(&tx.query_row(
+            "SELECT record FROM runs WHERE id=?1",
+            [id],
+            |r| r.get::<_, String>(0),
+        )?)?;
+        observe_interruption(&mut record);
+        query(&tx, &record)
     }
 
     pub fn start_run(&self, request: StartRequest) -> std::result::Result<StartResponse, RunError> {
@@ -225,7 +261,7 @@ impl RunManager {
     }
 
     pub fn status_run(&self, request: StatusRequest) -> Result<StatusResponse> {
-        self.update(&request.run_id, |tx, record| {
+        self.read(&request.run_id, |tx, record| {
             let mut query = tx.prepare(
                 "SELECT event FROM events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3",
             )?;
@@ -303,7 +339,7 @@ impl RunManager {
     }
 
     pub fn result_run(&self, request: ResultRequest) -> Result<ResultResponse> {
-        self.update(&request.run_id, |_, record| {
+        self.read(&request.run_id, |_, record| {
             Ok(ResultResponse {
                 run: record.summary.clone(),
                 result: record.result.clone(),
@@ -313,7 +349,7 @@ impl RunManager {
     }
 
     pub fn list_runs(&self, request: ListRequest) -> Result<ListResponse> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         let mut query = connection.prepare("SELECT id FROM runs WHERE id>?1 ORDER BY id")?;
         let ids = query
             .query_map([request.cursor.as_deref().unwrap_or("")], |r| {
@@ -397,7 +433,7 @@ impl RunManager {
     }
 
     pub fn request(&self, run_id: &str) -> Result<StartRequest> {
-        self.update(run_id, |_, record| Ok(record.request.clone()))
+        self.read(run_id, |_, record| Ok(record.request.clone()))
     }
 
     pub fn run_directory(&self, run_id: &str) -> Result<PathBuf> {
@@ -428,12 +464,7 @@ impl RunManager {
             [id],
             |r| r.get::<_, String>(0),
         )?)?;
-        let vanished = record.owner.as_ref().is_some_and(|p| !p.alive())
-            || (record.owner.is_none() && now_ms().saturating_sub(record.accepted_ms) > 30000);
-        if !terminal(record.summary.status) && vanished {
-            record.summary.status = RunStatus::Interrupted;
-            record.summary.cleanup = CleanupStatus::Unknown;
-            record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
+        if observe_interruption(&mut record) {
             append_lifecycle(&tx, &record)?;
         }
         let outcome = change(&tx, &mut record);
@@ -472,6 +503,21 @@ impl RunManager {
         drop(query);
         tx.commit()?;
         Ok(())
+    }
+}
+
+// Query clients report a vanished owner without acquiring a writer lock. The
+// next mutation persists that observation and its lifecycle event.
+fn observe_interruption(record: &mut Record) -> bool {
+    let vanished = record.owner.as_ref().is_some_and(|p| !p.alive())
+        || (record.owner.is_none() && now_ms().saturating_sub(record.accepted_ms) > 30000);
+    if !terminal(record.summary.status) && vanished {
+        record.summary.status = RunStatus::Interrupted;
+        record.summary.cleanup = CleanupStatus::Unknown;
+        record.summary.summary = "worker disappeared; cleanup unconfirmed".into();
+        true
+    } else {
+        false
     }
 }
 
