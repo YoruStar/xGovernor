@@ -276,8 +276,11 @@ impl OwnBackend {
             {
                 Err(BackendError::Rejected {
                     code: ErrorCode::Internal,
-                    ..
-                }) => Err(unknown(&identity)),
+                    message,
+                }) => Err(BackendError::OutcomeUnknown {
+                    operation: identity.clone(),
+                    message,
+                }),
                 result => result,
             };
             backend.0.store.finish(&identity, &result)?;
