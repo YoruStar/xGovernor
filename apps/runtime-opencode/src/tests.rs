@@ -308,3 +308,76 @@ async fn turn_step_limit_completes_with_usage() -> TestResult {
     checked(runtime.stop("bounded").await)?;
     result
 }
+
+#[tokio::test]
+async fn disconnected_model_consumer_keeps_provider_usage() -> TestResult {
+    use axum::{routing::post, Router};
+    use std::future::IntoFuture;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(axum::serve(listener, Router::new().route("/chat/completions", post(|| async {
+        let stream = futures_util::stream::unfold(0, |step| async move {
+            match step {
+                0 => Some((Ok::<_, std::io::Error>("data: {\"choices\":[]}\n\n"), 1)),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Some((Ok("data: {\"usage\":{\"prompt_tokens\":71,\"completion_tokens\":9,\"total_tokens\":80}}\n\ndata: [DONE]\n\n"), 2))
+                },
+                _ => None,
+            }
+        });
+        axum::body::Body::from_stream(stream)
+    }))).into_future());
+    let dir = tempfile::tempdir()?;
+    let backend = backend::local::local_backend(dir.path().into(), None, None, None)?;
+    let bridge = Bridge::new(backend, "secret".into(), base, "control".into());
+    *bridge.turn.write().await = Some("turn".into());
+    let (url, task) = bridge.listen().await?;
+    let response = reqwest::Client::new()
+        .post(format!("{url}/model/chat/completions"))
+        .bearer_auth(&bridge.token)
+        .json(&json!({"stream":true}))
+        .send()
+        .await?;
+    drop(response);
+    let _settled = bridge.model_activity.write().await;
+    assert_eq!(bridge.usage.lock().await.total_tokens, 80);
+    server.abort();
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires OpenCode 2.3.0 and the configured real model; runs for ten minutes"]
+async fn long_turn_timeout_keeps_state_and_usage() -> TestResult {
+    let (runtime, _s, _dir) = controlled_session().await?;
+    let started = std::time::Instant::now();
+    let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
+        runtime_id: "boundary".into(), turn_id: "long-turn".into(),
+        text: "Use shell to run `sleep 110; printf waited` ten times, with a separate tool call each time. Wait for each result before the next call. Do not finish until all ten calls complete. No other work.".into(),
+        entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+    }).await)?;
+    let result = async {
+        let mut terminal = None;
+        while let Some(event) = rx.recv().await {
+            if event.is_terminal() { terminal = Some(event); }
+        }
+        let terminal = terminal.ok_or("missing terminal")?;
+        println!("elapsed={:?} terminal={terminal:?}", started.elapsed());
+        assert!(started.elapsed() >= Duration::from_secs(600));
+        match terminal {
+            RuntimeEvent::Failed { error, usage } => {
+                assert!(error.message.contains("time limit"));
+                assert!(usage.total_tokens > 0);
+            },
+            other => panic!("expected timed-out turn, got {other:?}"),
+        }
+        assert!(checked(runtime.check_alive("boundary").await)?);
+        let state = checked(runtime.export_state("boundary").await)?;
+        assert!(!state.state["export"]["messages"].as_array().unwrap().is_empty());
+        println!("PASS live server and nonempty exported history after timeout; actual provider usage retained");
+        Ok(())
+    }.await;
+    checked(runtime.stop("boundary").await)?;
+    result
+}

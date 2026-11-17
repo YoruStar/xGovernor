@@ -7,6 +7,7 @@ use axum::{
     Json, Router,
 };
 use backend::execution::OPERATION_CONTEXT;
+use futures_util::StreamExt;
 use operation_protocol::{
     capability::{
         exec::ExecRequest,
@@ -17,6 +18,7 @@ use operation_protocol::{
     BackendPath, OperationBackend, OperationContext, PathKind,
 };
 use serde_json::{json, Value};
+use session_protocol::SessionUsage;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
@@ -31,6 +33,9 @@ pub(crate) struct Bridge {
     pub session: RwLock<String>,
     pub turn: RwLock<Option<String>>,
     pub activity: RwLock<()>,
+    pub model_activity: Arc<RwLock<()>>,
+    pub usage: Mutex<SessionUsage>,
+    pub usage_complete: AtomicBool,
     mutations: Mutex<()>,
     pub ready: AtomicBool,
     pub model_key: String,
@@ -58,6 +63,9 @@ impl Bridge {
             session: RwLock::new(String::new()),
             turn: RwLock::new(None),
             activity: RwLock::new(()),
+            model_activity: Arc::new(RwLock::new(())),
+            usage: Mutex::new(SessionUsage::default()),
+            usage_complete: AtomicBool::new(true),
             mutations: Mutex::new(()),
             ready: AtomicBool::new(false),
             model_key: key,
@@ -322,10 +330,11 @@ async fn tool(State(b): State<Arc<Bridge>>, h: HeaderMap, Json(v): Json<Value>) 
     }
 }
 async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Response {
+    let activity = b.model_activity.clone().read_owned().await;
     if !b.authorized(&h) || b.turn.read().await.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(mut value) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if [&b.token, &b.control_password, &b.model_key]
@@ -362,6 +371,10 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
         b.limit_notify.notify_one();
         return (StatusCode::CONFLICT, "Turn model step limit reached").into_response();
     }
+    if value["stream"] == true {
+        value["stream_options"] = json!({"include_usage":true});
+    }
+    let body = serde_json::to_vec(&value).unwrap();
     let mut attempt = 0;
     let response = loop {
         let result = b
@@ -373,6 +386,7 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
             .bearer_auth(&b.model_key)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.clone())
+            .timeout(std::time::Duration::from_secs(180))
             .send()
             .await;
         if let Ok(r) = &result {
@@ -397,12 +411,80 @@ async fn model(State(b): State<Arc<Bridge>>, h: HeaderMap, body: Bytes) -> Respo
     match response {
         Ok(r) if r.status().is_success() => {
             let content_type = r.headers().get(header::CONTENT_TYPE).cloned();
-            let mut out = Response::new(Body::from_stream(r.bytes_stream()));
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                let _activity = activity;
+                let mut stream = r.bytes_stream();
+                let mut pending = Vec::new();
+                let mut reported = None;
+                let mut forwarding = Some(tx);
+                while let Some(chunk) = stream.next().await {
+                    if let Ok(bytes) = &chunk {
+                        pending.extend_from_slice(bytes);
+                        while let Some(end) = pending.iter().position(|c| *c == b'\n') {
+                            let line: Vec<u8> = pending.drain(..=end).collect();
+                            let data = line.strip_prefix(b"data: ").unwrap_or(&line);
+                            if let Ok(v) = serde_json::from_slice::<Value>(data) {
+                                if let Some(u) = provider_usage(&v) {
+                                    reported = Some(u);
+                                }
+                            }
+                        }
+                        if pending.len() > 8 * 1024 * 1024 {
+                            pending.clear();
+                        }
+                    }
+                    // Keep draining after the consumer disconnects, including a final usage frame.
+                    // Bounded backpressure must not strand metering behind a stopped consumer.
+                    if let Some(sender) = &forwarding {
+                        if !matches!(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                sender.send(chunk)
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            forwarding = None;
+                        }
+                    }
+                }
+                if let Ok(v) = serde_json::from_slice::<Value>(&pending) {
+                    if let Some(u) = provider_usage(&v) {
+                        reported = Some(u);
+                    }
+                }
+                if let Some(u) = reported {
+                    let mut total = b.usage.lock().await;
+                    total.input_tokens += u.input_tokens;
+                    total.output_tokens += u.output_tokens;
+                    total.total_tokens += u.total_tokens;
+                } else {
+                    b.usage_complete.store(false, Ordering::Release);
+                }
+            });
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|chunk| (chunk, rx))
+            });
+            let mut out = Response::new(Body::from_stream(stream));
             if let Some(t) = content_type {
                 out.headers_mut().insert(header::CONTENT_TYPE, t);
             }
             out
         }
-        _ => (StatusCode::BAD_GATEWAY, "Model request failed").into_response(),
+        _ => {
+            b.usage_complete.store(false, Ordering::Release);
+            (StatusCode::BAD_GATEWAY, "Model request failed").into_response()
+        }
     }
+}
+
+// OpenAI-compatible usage includes cached input and reasoning output in these totals.
+fn provider_usage(value: &Value) -> Option<SessionUsage> {
+    let u = &value["usage"];
+    Some(SessionUsage {
+        input_tokens: u["prompt_tokens"].as_u64()?,
+        output_tokens: u["completion_tokens"].as_u64()?,
+        total_tokens: u["total_tokens"].as_u64()?,
+    })
 }

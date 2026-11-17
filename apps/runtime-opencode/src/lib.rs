@@ -220,25 +220,47 @@ impl Api {
     ) -> Result<Value, RuntimeError> {
         let mut r = self
             .client
-            .request(method, format!("{}{path}", self.url))
+            .request(method.clone(), format!("{}{path}", self.url))
             .basic_auth("opencode", Some(&self.password))
-            .timeout(Duration::from_secs(15));
+            .timeout(Duration::from_secs(if path.ends_with("/export") {
+                60
+            } else {
+                15
+            }));
         if let Some(b) = body {
             r = r.json(&b);
         }
-        let r = r
-            .send()
-            .await
-            .map_err(|_| failure("OpenCode request did not complete"))?;
+        let r = r.send().await.map_err(|e| {
+            failure(&format!(
+                "OpenCode {method} {path}: {}",
+                if e.is_timeout() {
+                    "request timed out"
+                } else if e.is_connect() {
+                    "connection failed"
+                } else {
+                    "transport failed"
+                }
+            ))
+        })?;
         if !r.status().is_success() {
-            return Err(failure("OpenCode rejected a request"));
+            return Err(failure(&format!(
+                "OpenCode {method} {path}: HTTP {}",
+                r.status()
+            )));
         }
         if r.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(Value::Null);
         }
-        r.json()
-            .await
-            .map_err(|_| failure("OpenCode returned invalid JSON"))
+        r.json().await.map_err(|e| {
+            failure(&format!(
+                "OpenCode {method} {path}: {}",
+                if e.is_timeout() {
+                    "response body timed out"
+                } else {
+                    "invalid response body"
+                }
+            ))
+        })
     }
     async fn get(&self, path: &str) -> Result<Value, RuntimeError> {
         self.call(reqwest::Method::GET, path, None).await
@@ -625,7 +647,8 @@ impl Session {
         let value = self
             .api
             .get(&format!("/api/experimental/session/{id}/export"))
-            .await?;
+            .await
+            .map_err(|error| failure(&format!("OpenCode state export failed: {error:?}")))?;
         let mut export = value["data"].clone();
         if !export["messages"].is_array() {
             return Err(failure("OpenCode export omitted history"));
@@ -792,6 +815,8 @@ impl AgentRuntime for OpenCodeRuntime {
             .begin_turn(&request.turn_id)
             .await
             .map_err(|_| failure("Sandbox turn could not begin"))?;
+        *s.bridge.usage.lock().await = SessionUsage::default();
+        s.bridge.usage_complete.store(true, Ordering::Release);
         s.bridge.model_requests.store(0, Ordering::Release);
         s.bridge.limit_reached.store(false, Ordering::Release);
         *s.bridge.turn.write().await = Some(request.turn_id.clone());
@@ -799,7 +824,7 @@ impl AgentRuntime for OpenCodeRuntime {
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             let _gate = gate;
-            let result =
+            let mut result =
                 tokio::time::timeout(Duration::from_secs(600), drive_turn(&s, &request, &tx))
                     .await
                     .unwrap_or_else(|_| Err(failure("OpenCode turn exceeded its time limit")));
@@ -807,12 +832,17 @@ impl AgentRuntime for OpenCodeRuntime {
             if result.is_err() {
                 s.poisoned.store(true, Ordering::Release);
                 let id = s.bridge.session.read().await.clone();
-                let _ = s
+                if let Err(interrupt) = s
                     .api
                     .post(&format!("/api/session/{id}/interrupt"), json!({}))
-                    .await;
+                    .await
+                {
+                    result = Err(failure(&format!(
+                        "{:?}; interrupt failed: {interrupt:?}",
+                        result.err()
+                    )));
+                }
                 *s.bridge.turn.write().await = None;
-                s.child.lock().await.terminate().await;
                 let _ = s.bridge.backend.cancel_turn(&request.turn_id).await;
             }
             // Fence new calls before draining existing backend work and publishing a terminal event.
@@ -822,8 +852,22 @@ impl AgentRuntime for OpenCodeRuntime {
             if cleanup.is_err() {
                 s.poisoned.store(true, Ordering::Release);
             }
+            // A disconnected OpenCode client must not discard the provider's final usage.
+            let metering =
+                tokio::time::timeout(Duration::from_secs(180), s.bridge.model_activity.write())
+                    .await;
+            let usage = *s.bridge.usage.lock().await;
+            let result = if metering.is_err() || !s.bridge.usage_complete.load(Ordering::Acquire) {
+                s.poisoned.store(true, Ordering::Release);
+                Err(failure(&format!(
+                    "{:?}; provider usage is incomplete",
+                    result.err()
+                )))
+            } else {
+                result
+            };
             let event = match (result, cleanup) {
-                (Ok((outcome, usage)), Ok(())) => RuntimeEvent::Completed { outcome, usage },
+                (Ok(outcome), Ok(())) => RuntimeEvent::Completed { outcome, usage },
                 (result, _) => RuntimeEvent::Failed {
                     error: RuntimeFailure {
                         code: "opencode_turn_failed".into(),
@@ -832,11 +876,14 @@ impl AgentRuntime for OpenCodeRuntime {
                             .map(|e| format!("{e:?}"))
                             .unwrap_or_else(|| "Sandbox cleanup failed".into()),
                         retryable: false,
-                        details: Value::Null,
+                        details: json!({"usage_complete": metering.is_ok() && s.bridge.usage_complete.load(Ordering::Acquire)}),
                     },
-                    usage: SessionUsage::default(),
+                    usage,
                 },
             };
+            drop(metering);
+            drop(_activity);
+            drop(_gate);
             let _ = tx.send(event).await;
         });
         Ok(rx)
@@ -871,7 +918,6 @@ impl AgentRuntime for OpenCodeRuntime {
         let _activity = s.bridge.activity.write().await;
         s.cancel.send_replace(true);
         s.poisoned.store(true, Ordering::Release);
-        s.child.lock().await.terminate().await;
         interrupt?;
         cleanup.map_err(|_| failure("Sandbox cancellation cleanup is unconfirmed"))?;
         Ok(())
@@ -888,18 +934,8 @@ async fn drive_turn(
     s: &Session,
     r: &RuntimeTurnRequest,
     tx: &mpsc::Sender<RuntimeEvent>,
-) -> Result<(SessionTurnOutcome, SessionUsage), RuntimeError> {
+) -> Result<SessionTurnOutcome, RuntimeError> {
     let id = s.bridge.session.read().await.clone();
-    let before = s
-        .api
-        .get(&format!("/api/experimental/session/{id}/export"))
-        .await?;
-    let ids: BTreeSet<String> = before["data"]["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m["id"].as_str().map(str::to_owned))
-        .collect();
     let response = s
         .api
         .client
@@ -918,7 +954,7 @@ async fn drive_turn(
     let mut cancelled = s.cancel.subscribe();
     let mut limit_interrupted = false;
     if *cancelled.borrow() {
-        return Ok((SessionTurnOutcome::Cancelled, SessionUsage::default()));
+        return Ok(SessionTurnOutcome::Cancelled);
     }
     let mut buffer = Vec::new();
     let mut sequence = 0;
@@ -1075,31 +1111,10 @@ async fn drive_turn(
         outcome
     };
     if outcome == SessionTurnOutcome::Cancelled {
-        return Ok((outcome, SessionUsage::default()));
+        return Ok(outcome);
     }
     s.check_logs().await?;
-    let messages = s
-        .api
-        .get(&format!("/api/experimental/session/{id}/export"))
-        .await?;
-    let mut usage = SessionUsage::default();
-    for m in messages["data"]["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| m["type"] == "assistant" && !ids.contains(m["id"].as_str().unwrap_or("")))
-    {
-        let t = &m["tokens"];
-        let token = |v: &Value| {
-            v.as_u64()
-                .ok_or_else(|| failure("OpenCode token usage is unknown"))
-        };
-        usage.input_tokens +=
-            token(&t["input"])? + token(&t["cache"]["read"])? + token(&t["cache"]["write"])?;
-        usage.output_tokens += token(&t["output"])? + token(&t["reasoning"])?;
-    }
-    usage.total_tokens = usage.input_tokens + usage.output_tokens;
-    Ok((outcome, usage))
+    Ok(outcome)
 }
 
 #[cfg(test)]
