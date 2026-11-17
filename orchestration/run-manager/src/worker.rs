@@ -448,6 +448,7 @@ impl Worker<'_> {
 
     fn call_timeout(&self, method: &str) -> u64 {
         let limit = match method {
+            "host.agent_turn" | "host.exec" => 600_000,
             "host.prepare_root" | "host.fork" | "host.snapshot" => 120_000,
             _ => 30_000,
         };

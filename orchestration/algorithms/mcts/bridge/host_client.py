@@ -34,7 +34,8 @@ class RpcHostCapabilities:
         require_capability(self.granted, capability)
         common = {"plugin_id": self.plugin_id, "run_id": self.run_id}
         if getattr(self, "operation_timeout_ms", None) is not None:
-            limit = 120_000 if method in {"host.fork", "host.snapshot"} else 30_000
+            limit = (600_000 if method in {"host.agent_turn", "host.exec"} else
+                     120_000 if method in {"host.fork", "host.snapshot"} else 30_000)
             remaining = self.operation_timeout_ms()
             params = {**params, "timeout_ms": min(params.get("timeout_ms", 30000), remaining, limit)}
         response = self.peer.call(method, {**common, **params}, timeout=params.get("timeout_ms", 30000) / 1000)
@@ -62,6 +63,9 @@ class RpcHostCapabilities:
         return self._call("fork", "host.fork", params)
 
     def agent_turn(self, branch_id: str, text: str, *, timeout_ms: int, idempotency_key: str, profile: str | None = None) -> dict[str, Any]:
+        if profile is not None and getattr(self, "profile_prompt", None) is not None:
+            text = self.profile_prompt(profile) + "\n\n" + text
+            profile = None
         params: dict[str, Any] = {"timeout_ms": timeout_ms, "branch_id": branch_id, "input": text, "idempotency_key": idempotency_key}
         if profile is not None: params["profile"] = profile
         receipt = self._call("agent_turn", "host.agent_turn", params)

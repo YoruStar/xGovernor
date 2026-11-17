@@ -8,6 +8,7 @@ from pathlib import Path
 import jsonschema
 
 from xgovernor_mcts.bridge.lifecycle import RunRegistry
+from xgovernor_mcts.bridge.launch_spec import resolve_profile_source
 from xgovernor_mcts.bridge.server import LifecycleServer
 from xgovernor_mcts.bridge.stdio_transport import StdioTransport
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
@@ -46,7 +47,9 @@ def main():
                                  evaluation_version=f"{spec.id}:{spec.scorer}:v1")
 
     def executor_factory(params, transport, emit, *, strategy):
-        return RunExecutor(params, transport, emit, strategy=strategy, managed_parameters=parameters)
+        executor = RunExecutor(params, transport, emit, strategy=strategy, managed_parameters=parameters)
+        executor.host.profile_prompt = lambda profile: resolve_profile_source(spec.id, profile).read_text()
+        return executor
 
     LifecycleServer(StdioTransport(), RunRegistry(), executor_factory=executor_factory,
                     strategy_factory=strategy_factory).serve_forever()
