@@ -171,6 +171,17 @@ pub struct E2bDescriptor {
     pub envd_scheme: String,
     pub credential_ref: String,
     pub timeout_secs: u64,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_opencode")]
+    pub opencode_executable: PathBuf,
+}
+
+fn default_model() -> String {
+    "solver".into()
+}
+fn default_opencode() -> PathBuf {
+    "/usr/local/bin/opencode".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

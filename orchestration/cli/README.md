@@ -15,8 +15,10 @@ bundled OpenCode installer under the configuration's `package_directory`, which
 contains `plugins/opencode` and `skills/mcts`.
 
 Backend drivers must be linked into the distribution at its assembly point.
-This crate currently rejects production driver names until the own backend is
-available; it never substitutes a test backend for one. The `test-support`
+This crate assembles `driver: "own"` for E2B using its actual capability
+declaration, per-run SQLite stores and the configured OpenCode runtime. It never
+substitutes a test backend for one. Current backend host-only capability gaps
+are described in the installation guide. The `test-support`
 feature explicitly enables `driver: "memory-test"` for integration testing only.
 The test fixture uses `kind: "e2b"` as a selection slot, without claiming E2B
 isolation or joint snapshot capabilities. Do not deploy that feature.

@@ -88,18 +88,25 @@ export E2B_API_KEY
 ```
 
 E2B connection settings are `backends[].e2b.api_url`, `domain`, `envd_scheme`,
-`credential_ref`, and `timeout_secs`. Configure the endpoint/domain and template
+`credential_ref`, `timeout_secs`, `model`, and `opencode_executable`. Configure the endpoint/domain and template
 availability for your E2B deployment. Task entries define an image naming rule,
 working directory, default network policy and `instances` repository/full Git
 commit pairs. SWE-bench defaults offline; DeepSWE defaults allow_internet. An
 explicit effective `config.network_policy` is required in each start request
 and is persisted; algorithm requests cannot relax it.
 
-The production own backend and algorithm launch assembly are not wired into
-this CLI distribution yet. The normal config sample records the intended
-connection/model settings, but `driver: "own"` currently rejects execution.
-Credential references are descriptors pending that assembly, not a secret
-resolver in this installer. Do not switch to a memory driver to mask a failed
+The CLI assembles `driver: "own"`, `kind: "e2b"` using OwnBackend, E2B and
+OpenCodeRuntime. `e2b.model` selects a named model (default solver), and
+`e2b.opencode_executable` must name an absolute OpenCode 2.3.0 executable.
+Credentials are resolved only inside the worker: env references remain host
+references; file references are read into a private worker environment variable.
+They are never passed into the algorithm environment.
+
+The current backend implements the ten algorithm capabilities but does not yet
+implement root preparation, run lease/reclaim and workspace export. Requests
+requiring those capabilities are rejected at admission; other requests reach an
+explicit Unsupported failure at root preparation. A completed production search
+requires those backend entries and the algorithm launch integration. Do not switch to a memory driver to mask a failed
 production configuration. The test bundle explicitly selects memory-test and
 uses no model/E2B settings. See [legacy configuration mapping](run-manager/README.md)
 for the replaced environment variables; there is no compatibility fallback.

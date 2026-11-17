@@ -26,7 +26,9 @@
         "domain": "e2b.app",
         "envd_scheme": "https",
         "credential_ref": "env:E2B_API_KEY",
-        "timeout_secs": 3600
+        "timeout_secs": 3600,
+        "model": "solver",
+        "opencode_executable": "/usr/local/bin/opencode"
       }
     }
   ],

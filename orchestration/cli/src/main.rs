@@ -1,12 +1,16 @@
+mod assembly;
+
 use clap::{Parser, Subcommand};
-use orchestration_contract::{execution::ExecutionBackend, run::*};
+use orchestration_contract::{
+    execution::{CallContext, NetworkPolicy},
+    run::*,
+};
 use orchestration_run_manager::{
     config::{BackendRegistration, Configuration},
     service::Service,
     Result, RunManager,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "mcts", about = "Run algorithms in durable background workers")]
@@ -63,16 +67,6 @@ enum Action {
     },
 }
 
-fn backend(driver: &str) -> Result<Arc<dyn ExecutionBackend>> {
-    #[cfg(feature = "test-support")]
-    if driver == "memory-test" {
-        return Ok(Arc::new(orchestration_compat::memory::MemoryBackend::new(
-            false,
-        )));
-    }
-    Err(format!("backend driver {driver:?} is not linked in this distribution").into())
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Err(error) = run().await {
@@ -125,17 +119,31 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     let mut registrations = Vec::new();
-    let mut providers = Vec::new();
+
     for descriptor in &config.backends {
-        if providers.iter().any(|(kind, _)| kind == &descriptor.kind) {
+        if registrations
+            .iter()
+            .any(|r: &BackendRegistration| r.kind == descriptor.kind)
+        {
             return Err("duplicate backend registration".into());
         }
-        let provider = backend(&descriptor.driver)?;
+        let probe = tempfile::tempdir()?;
+        let provider = assembly::assemble(
+            descriptor,
+            &config,
+            probe.path(),
+            CallContext {
+                plugin_id: "admission".into(),
+                run_id: "admission".into(),
+                timeout_ms: 1000,
+            },
+            NetworkPolicy::Offline,
+            false,
+        )?;
         registrations.push(BackendRegistration {
             kind: descriptor.kind,
             capabilities: provider.capabilities(),
         });
-        providers.push((descriptor.kind, provider));
     }
     let manager = RunManager::open(&config.runs_dir, registrations)?;
     let service = Service {
@@ -145,7 +153,13 @@ async fn run() -> Result<()> {
     };
     let value = match args.action {
         Action::Run { request } => {
-            let request: StartRequest = serde_json::from_slice(&std::fs::read(request)?)?;
+            let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
+            if let Some(config) = value["config"].as_object_mut() {
+                config
+                    .entry("backend")
+                    .or_insert_with(|| serde_json::json!({"selection":"auto"}));
+            }
+            let request: StartRequest = serde_json::from_value(value)?;
             serde_json::to_value(service.start_run(request)?)?
         }
         Action::Status {
@@ -192,11 +206,25 @@ async fn run() -> Result<()> {
                 .run
                 .backend
                 .ok_or("run has no selected backend")?;
-            let provider = providers
-                .into_iter()
-                .find(|(kind, _)| *kind == selected)
-                .ok_or("recorded backend is no longer configured")?
-                .1;
+            let descriptor = config
+                .backends
+                .iter()
+                .find(|b| b.kind == selected)
+                .ok_or("recorded backend is no longer configured")?;
+            let request = service.manager.request(&run_id)?;
+            let directory = service.manager.run_directory(&run_id)?;
+            let provider = assembly::assemble(
+                descriptor,
+                &config,
+                &directory,
+                CallContext {
+                    plugin_id: request.config.algorithm.namespace.clone(),
+                    run_id: run_id.clone(),
+                    timeout_ms: 1000,
+                },
+                request.config.network_policy,
+                true,
+            )?;
             orchestration_run_manager::worker::execute(
                 &service.manager,
                 &config,
