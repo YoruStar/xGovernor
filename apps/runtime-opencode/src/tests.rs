@@ -1,0 +1,164 @@
+use super::*;
+use backend::{e2b::E2bProvider, OperationAttach};
+use futures_util::FutureExt;
+use operation_protocol::capability::filesystem::ReadBytesRequest;
+use provider_protocol::*;
+use session_protocol::LlmOverrideRequest;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+fn checked<T>(r: Result<T, RuntimeError>) -> Result<T, Box<dyn std::error::Error>> {
+    r.map_err(|e| format!("{e:?}").into())
+}
+
+fn request(id: &str, state: Option<RuntimeStateSnapshot>) -> RuntimeStartRequest {
+    RuntimeStartRequest {
+        runtime_id: id.into(),
+        conversation_id: id.into(),
+        sender_id: "operator".into(),
+        workspace: RuntimeWorkspace {
+            workspace_id: id.into(),
+            root: "/home/user/workspace".into(),
+            access: RuntimeWorkspaceAccess::ReadWrite,
+            revision: None,
+            metadata: Value::Null,
+        },
+        state,
+        llm: Some(LlmOverrideRequest {
+            provider: Some("openai-compatible".into()),
+            model: Some(std::env::var("DEEPSEEK_LLM_MODEL").unwrap()),
+            api_base: Some(std::env::var("XGOVERNOR_LLM_API_BASE").unwrap()),
+            api_key_env: Some("MODEL_API_KEY".into()),
+            ..Default::default()
+        }),
+        ext: Default::default(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires OpenCode 2.3.0, E2B and the configured real model"]
+async fn e2b_tools_credentials_and_parallel_restore() -> TestResult {
+    let provider = E2bProvider::new();
+    let owner = format!("opencode-test-{}", uuid::Uuid::new_v4());
+    let source=provider.create(ProviderCreateRequest { backend_id:BackendId("e2b".into()), owner_ref:owner.clone(),reason:ProviderLifecycleReason::Acquire, resource_limits:Default::default(),provider_options:json!({"timeout_secs":600,"allow_internet_access":false,"metadata":{"probe_owner":owner}}),correlation:Value::Null }).await?;
+    println!("created {}", source.instance_id.0);
+    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE").unwrap());
+    let mut instances = vec![source.clone()];
+    let mut checkpoint = None;
+    let result=std::panic::AssertUnwindSafe(async {
+        let backend=provider.attach(&source).await?;
+        checked(runtime.start(request("source",None),RuntimeExecutionContext{operation_backend:backend.clone()}).await)?;
+        println!("controlled runtime ready: {OPENCODE_VERSION}");
+        let s=checked(runtime.session("source").await)?;
+        // This marker exists only in the adapter's host directory.
+        let marker=s.root.path().join("host-only.txt");
+        tokio::fs::write(&marker,"host-private-marker").await?;
+        let text=format!("Use each of these six tools exactly once in this order: write path probe.txt content before; read path probe.txt; edit path probe.txt oldString before newString after; glob pattern probe.txt; grep pattern after path .; shell command `printf sandbox-ok; test ! -e {}; test -z \"$MODEL_API_KEY$E2B_API_KEY$XG_OPERATION_TOKEN$OPENCODE_PASSWORD\"` . No other tools. Then reply routing-done.",marker.display());
+        let mut rx=checked(runtime.submit_turn(RuntimeTurnRequest {runtime_id:"source".into(),turn_id:"source-turn".into(),text,entry:Default::default(),llm:None,reasoning_effort:None,ext:Default::default()}).await)?;
+        let mut seen=BTreeSet::new();let mut log=String::new();let mut complete=false;
+        while let Some(event)=rx.recv().await {
+            log.push_str(&serde_json::to_string(&event)?);
+            match event {
+                RuntimeEvent::ToolActivity{name,status:session_protocol::SessionToolActivityStatus::Succeeded,..}=>{seen.insert(name);},
+                RuntimeEvent::Completed{outcome:SessionTurnOutcome::Complete,usage}=>{assert!(usage.total_tokens>0);complete=true;},
+                RuntimeEvent::Failed{error,..}=>{
+                    return Err(format!("turn failed: {}",error.message).into());
+                },
+                _=>{}
+            }
+        }
+        assert!(complete);
+        assert_eq!(seen,TOOLS.iter().map(|s|s.to_string()).collect());
+        assert_eq!(backend.files().read_bytes(ReadBytesRequest{path:operation_protocol::BackendPath("/home/user/workspace/probe.txt".into())}).await?,b"after");
+        assert_eq!(tokio::fs::read_to_string(&marker).await?,"host-private-marker");
+        let state=checked(runtime.export_state("source").await)?;
+        let encoded=serde_json::to_string(&state)?;
+        assert!(encoded.contains("sandbox-ok"));
+        assert!(encoded.contains("exit=Some(0) timeout=false"));
+        for secret in [std::env::var("MODEL_API_KEY")?,std::env::var("E2B_API_KEY")?,s.bridge.token.clone(),s.api.password.clone()] {
+            assert!(!encoded.contains(&secret));assert!(!log.contains(&secret));
+        }
+        // Requests cannot borrow a current binding from another session or replay a retired turn/token.
+        let (url,probe_task)=s.bridge.listen().await?;
+        for (token,session,turn) in [(s.bridge.token.as_str(),s.bridge.session.read().await.clone(),"source-turn"),(s.bridge.token.as_str(),"other-branch".into(),"next-turn"),("retired-token",s.bridge.session.read().await.clone(),"next-turn")] {
+            *s.bridge.turn.write().await=Some("next-turn".into());
+            let response=reqwest::Client::new().post(format!("{url}/tool")).bearer_auth(token).json(&json!({"session":session,"turn":turn,"operation":"replay","tool":"shell","args":{"command":"touch forbidden"}})).send().await?;
+            assert_eq!(response.status(),reqwest::StatusCode::UNAUTHORIZED);
+        }
+        *s.bridge.turn.write().await=None;probe_task.abort();
+        println!("PASS six tools through E2B; credentials absent; retired and cross-branch calls rejected");
+        let snap=provider.checkpoint(ProviderCheckpointRequest{backend_id:BackendId("e2b".into()),instance_id:source.instance_id.clone(),reason:ProviderLifecycleReason::UserRequested,correlation:Value::Null}).await?;
+        checkpoint=Some(snap.clone());
+        let load=|| provider.load(ProviderLoadRequest {backend_id:BackendId("e2b".into()),owner_ref:owner.clone(),source:ProviderLoadSource::Snapshot(snap.snapshot_id.clone()),reason:ProviderLifecycleReason::Restore,resource_limits:Default::default(),provider_options:json!({"timeout_secs":300,"allow_internet_access":false}),correlation:Value::Null});
+        let (a,b)=tokio::join!(load(),load());
+        for item in [a,b] {instances.push(item?);}
+        let a=provider.attach(&instances[1]).await?;let b=provider.attach(&instances[2]).await?;
+        let (ra,rb)=tokio::join!(runtime.start(request("a",Some(state.clone())),RuntimeExecutionContext{operation_backend:a}),runtime.start(request("b",Some(state.clone())),RuntimeExecutionContext{operation_backend:b}));checked(ra)?;checked(rb)?;
+        let (a,b)=tokio::join!(runtime.export_state("a"),runtime.export_state("b"));let a=checked(a)?;let b=checked(b)?;
+        assert_eq!(a.state["export"]["messages"],state.state["export"]["messages"]);
+        assert_eq!(b.state["export"]["messages"],state.state["export"]["messages"]);
+        let ca=checked(runtime.continuation("a").await)?;let cb=checked(runtime.continuation("b").await)?;
+        assert_ne!(ca.session_id,cb.session_id);assert_ne!(ca.url,cb.url);assert_ne!(ca.password,cb.password);
+        assert_ne!(instances[1].instance_id,instances[2].instance_id);
+        println!("PASS same nonempty snapshot restored concurrently with independent server, session and sandbox identities");
+        Ok::<(),Box<dyn std::error::Error>>(())
+    }).catch_unwind().await;
+    let result: TestResult =
+        result.unwrap_or_else(|_| Err("end-to-end property assertion failed".into()));
+    let mut clean = true;
+    for id in ["source", "a", "b"] {
+        if runtime.check_alive(id).await.unwrap_or(false) {
+            if runtime.stop(id).await.is_err() {
+                clean = false;
+            }
+        }
+    }
+    for instance in instances {
+        if provider
+            .reclaim_orphan_sandbox(Value::Null, &instance.instance_id.0)
+            .await
+            .is_err()
+        {
+            clean = false;
+        } else {
+            println!("deleted {}", instance.instance_id.0);
+        }
+    }
+    if let Some(snap) = checkpoint {
+        if provider
+            .delete(ProviderDeleteRequest {
+                backend_id: BackendId("e2b".into()),
+                instance_id: None,
+                snapshot_id: Some(snap.snapshot_id),
+                reason: ProviderLifecycleReason::ErrorCleanup,
+                correlation: Value::Null,
+            })
+            .await
+            .is_err()
+        {
+            clean = false;
+        }
+    }
+    assert!(clean, "cleanup incomplete");
+    result
+}
+
+#[tokio::test]
+async fn operation_binding_rejects_stale_and_cross_session_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend::local::local_backend(dir.path().into(), None, None, None).unwrap();
+    let bridge = Bridge::new(backend, "secret".into(), "http://localhost".into());
+    *bridge.session.write().await = "branch-a".into();
+    *bridge.turn.write().await = Some("current".into());
+    let (url, task) = bridge.listen().await.unwrap();
+    let client = reqwest::Client::new();
+    for (token, session, turn) in [
+        (bridge.token.as_str(), "branch-a", "retired"),
+        (bridge.token.as_str(), "branch-b", "current"),
+        ("old-token", "branch-a", "current"),
+    ] {
+        let response=client.post(format!("{url}/tool")).bearer_auth(token).json(&json!({"session":session,"turn":turn,"operation":"attempt","tool":"write","args":{"path":"forbidden","content":"changed"}})).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    assert!(!dir.path().join("forbidden").exists());
+    task.abort();
+}

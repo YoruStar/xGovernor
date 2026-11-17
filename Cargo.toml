@@ -4,6 +4,7 @@ members = [
     "orchestration/mcp",
     "orchestration/run-manager",
     "apps/runtime-pi",
+    "apps/runtime-opencode",
     "apps/runtime-xiaoo",
     "crates/protocol/provider",
     "crates/protocol/session",
