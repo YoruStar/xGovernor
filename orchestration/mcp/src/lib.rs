@@ -1,5 +1,7 @@
 //! MCP stdio adapter for the run application's five entry actions.
 use async_trait::async_trait;
+use orchestration_contract::run::*;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -32,7 +34,11 @@ impl RunAction {
 /// Errors must be safe for display to the invoking agent.
 #[async_trait]
 pub trait RunClient: Send + Sync {
-    async fn invoke(&self, action: RunAction, arguments: Value) -> Result<Value, String>;
+    async fn start(&self, request: StartRequest) -> Result<StartResponse, String>;
+    async fn status(&self, request: StatusRequest) -> Result<StatusResponse, String>;
+    async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
+    async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
+    async fn list(&self, request: ListRequest) -> Result<ListResponse, String>;
 }
 
 pub struct McpServer<C> {
@@ -82,18 +88,22 @@ impl<C: RunClient> McpServer<C> {
                     return Some(rpc_error(id, -32602, "Unknown tool"));
                 };
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-                let valid = arguments.is_object()
-                    && match action {
-                        RunAction::Start => {
-                            nonempty(&arguments["start_key"]) && arguments["config"].is_object()
-                        }
-                        RunAction::List => true,
-                        _ => nonempty(&arguments["run_id"]),
-                    };
-                if !valid {
-                    return Some(rpc_error(id, -32602, "Invalid tool arguments"));
+                macro_rules! forward {
+                    ($method:ident, $request:ty) => {{
+                        let Ok(request) = decode::<$request>(arguments) else {
+                            return Some(rpc_error(id, -32602, "Invalid tool arguments"));
+                        };
+                        self.client.$method(request).await.map(encode)
+                    }};
                 }
-                match self.client.invoke(action, arguments).await {
+                let response = match action {
+                    RunAction::Start => forward!(start, StartRequest),
+                    RunAction::Status => forward!(status, StatusRequest),
+                    RunAction::Cancel => forward!(cancel, CancelRequest),
+                    RunAction::Result => forward!(result, ResultRequest),
+                    RunAction::List => forward!(list, ListRequest),
+                };
+                match response {
                     Ok(value) => json!({
                         "content": [{"type": "text", "text": value.to_string()}],
                         "structuredContent": {"result": value},
@@ -144,8 +154,12 @@ impl<C: RunClient> McpServer<C> {
     }
 }
 
-fn nonempty(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| !s.trim().is_empty())
+fn decode<T: DeserializeOwned>(arguments: Value) -> Result<T, serde_json::Error> {
+    serde_json::from_value(arguments)
+}
+
+fn encode<T: Serialize>(response: T) -> Value {
+    serde_json::to_value(response).expect("run responses serialize to JSON")
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
@@ -167,27 +181,76 @@ fn tools() -> Vec<Value> {
         let (description, schema) = match action {
             RunAction::Start => (
                 "Start a background run. Confirm budget and expected duration with the user first. Reuse start_key on retry. Returns durable acceptance, not completion. Tasks must supply their code source; local workspace upload is unsupported.",
-                json!({"type": "object", "properties": {
-                    "start_key": {"type": "string", "minLength": 1},
-                    "config": {"type": "object", "description": "Run application configuration, including task, budget and required user confirmations. Admission is enforced by the run application."}
-                }, "required": ["start_key", "config"]}),
+                start_schema(),
             ),
             RunAction::List => (
-                "List runs using the run application's filters and pagination.",
-                json!({"type": "object", "properties": {}}),
-            ),
-            action => (
-                match action {
-                    RunAction::Status => "Read run status and events. Pass the returned event cursor on subsequent queries.",
-                    RunAction::Cancel => "Request cancellation and report whether it has taken effect. Do not infer cancellation from a request receipt.",
-                    _ => "Read the run summary and controlled artifact references, including patch and workspace. Never apply patches automatically.",
-                },
+                "List runs using the run application's session filter and pagination.",
                 json!({"type": "object", "properties": {
-                    "run_id": {"type": "string", "minLength": 1},
-                    "cursor": {"type": "string", "description": "Opaque event cursor, when supported by the run application."}
-                }, "required": ["run_id"]}),
+                    "source_session_id": {"type": ["string", "null"]},
+                    "cursor": {"type": ["string", "null"]},
+                    "limit": {"type": "integer", "minimum": 0, "maximum": u32::MAX}
+                }, "required": ["limit"]}),
             ),
+            action => {
+                let mut schema = json!({"type": "object", "properties": {
+                    "run_id": {"type": "string"}
+                }, "required": ["run_id"]});
+                let description = match action {
+                    RunAction::Status => {
+                        schema["properties"]["after_sequence"] = json!({"type": "integer", "minimum": 0});
+                        schema["properties"]["limit"] = json!({"type": "integer", "minimum": 0, "maximum": u32::MAX});
+                        schema["required"] = json!(["run_id", "after_sequence", "limit"]);
+                        "Read run status and events. Pass next_sequence as after_sequence on subsequent queries."
+                    }
+                    RunAction::Cancel => {
+                        schema["properties"]["reason"] = json!({"type": "string"});
+                        schema["required"] = json!(["run_id", "reason"]);
+                        "Request cancellation and report whether it has taken effect. Do not infer cancellation from a request receipt."
+                    }
+                    _ => "Read the run summary and controlled artifact references, including patch and workspace. Never apply patches automatically.",
+                };
+                (description, schema)
+            },
         };
         json!({"name": action.name(), "description": description, "inputSchema": schema})
     }).collect()
+}
+
+fn start_schema() -> Value {
+    let budget = json!({"type": "object", "properties": {
+        "max_tokens": {"type": "integer", "minimum": 0},
+        "max_time_ms": {"type": "integer", "minimum": 0},
+        "max_cost_microunits": {"type": ["integer", "null"], "minimum": 0}
+    }, "required": ["max_tokens", "max_time_ms"]});
+    json!({"type": "object", "properties": {
+        "start_key": {"type": "string"},
+        "goal": {"type": "string"},
+        "content": {"type": "string"},
+        "code_source": {"type": "object", "properties": {
+            "kind": {"const": "task"}, "task": {"type": "string"}, "reference": {"type": "string"}
+        }, "required": ["kind", "task", "reference"]},
+        "config": {"type": "object", "properties": {
+            "budget": budget,
+            "network_policy": {"enum": ["offline", "allow_internet"]},
+            "backend": {"type": "object", "properties": {
+                "selection": {"enum": ["auto", "explicit"]},
+                "backend": {"enum": ["thinkprocess", "e2b", "docker", "worktree"]}
+            }, "required": ["selection"]},
+            "requirements": {"type": "object", "properties": {
+                "capabilities": {"type": "array", "items": {"enum": ["snapshot", "fork", "agent_turn", "cancel_job", "inspect", "exec", "file_read", "file_write", "diff", "release"]}},
+                "isolation": {"enum": ["none", "workspace", "sandbox"]},
+                "joint_snapshots": {"type": "boolean"}, "independent_branches": {"type": "boolean"}
+            }, "required": ["capabilities", "isolation", "joint_snapshots", "independent_branches"]},
+            "algorithm": {"type": "object", "properties": {
+                "namespace": {"type": "string"}, "version": {"type": "string"},
+                "schema": {"type": "string"}, "parameters": {"type": "object"}
+            }, "required": ["namespace", "version", "schema", "parameters"]}
+        }, "required": ["budget", "network_policy", "backend", "requirements", "algorithm"]},
+        "approval": {"type": "object", "properties": {
+            "budget": budget, "workspace": {"type": "null"}
+        }, "required": ["budget"]},
+        "source_session": {"type": ["object", "null"], "properties": {
+            "session_id": {"type": "string"}, "turn_id": {"type": ["string", "null"]}
+        }, "required": ["session_id"]}
+    }, "required": ["start_key", "goal", "content", "code_source", "config", "approval"]})
 }
