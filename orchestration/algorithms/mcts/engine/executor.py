@@ -335,6 +335,7 @@ class BenchmarkStrategy:
                     host.file_write(branch_id, repo_path, self.oracle_bytes, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:oracle:v{self.oracle_version}")
                     self.author_state_id = host.snapshot(branch_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:author:v{version + 1}:snapshot")["state_id"]
                     executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{self.oracle_version}"})
+                    executor.extension("oracle", node_id="author", revision=self.oracle_version)
             finally:
                 host.release(branch_id, timeout_ms=executor.remaining_ms(), idempotency_key=f"{executor.context.run_id}:author:{version}:release")
 
@@ -620,10 +621,11 @@ class BenchmarkStrategy:
 
 
 class RunExecutor:
-    def __init__(self, params, transport, emit, *, strategy: SearchStrategy | None = None, should_fork=None):
+    def __init__(self, params, transport, emit, *, strategy: SearchStrategy | None = None, should_fork=None, managed_parameters=None):
         self.params = params
         self.transport = transport
         self.emit = emit
+        self.managed_parameters = managed_parameters
         self.context = RunContext(params["plugin_id"], params["run_id"], params["root_state_id"], set(params["granted_capabilities"]))
         self.host = RpcHostCapabilities(
             transport, plugin_id=params["plugin_id"], run_id=params["run_id"],
@@ -643,12 +645,25 @@ class RunExecutor:
         self.reason = "cancelled by host"
         self.deadline = 0.0
         self.tokens = 0
-        self._accounted_jobs: set[tuple[str, int]] = set()
+        self._accounted_jobs: set[str] = set()
         self._usage_lock = threading.Lock()
         self._search_lock = threading.Lock()
         self._search_events: list[tuple[str, str, float, int | None]] = []
         self.official_started = False
         self.official_done = False
+        if self.managed_parameters is not None:
+            self.host.operation_timeout_ms = 1000
+            managed_host = self.host
+            previous = managed_host.peer.on_notification
+
+            def on_notification(message):
+                previous(message)
+                if message["method"] in {"host.job.completed", "host.job.failed"}:
+                    payload = message["params"]
+                    self._record_job_usage(payload["job_id"], managed_host.jobs.get(
+                        self.context.run_id, payload["job_id"]))
+
+            self.host.peer.on_notification = on_notification
 
     def _complete_fork_judge(self, context, prompt):
         # One tools-disabled model request on an isolated head copy. It never
@@ -700,9 +715,9 @@ class RunExecutor:
         dedup here prevents the same terminal event from being charged twice
         when a caller polls the same receipt more than once.
         """
-        key = (job_id, getattr(job, "sequence", 0))
+        key = job_id
         usage = job.usage or {}
-        delta = int(usage.get("total_tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0)))
+        delta = int(usage.get("total_tokens", usage.get("tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0))))
         with self._usage_lock:
             if key in self._accounted_jobs:
                 return
@@ -718,6 +733,8 @@ class RunExecutor:
         ``0`` disables the token stop entirely).
         """
         budget = self.params.get("budget") or {}
+        if self.managed_parameters is not None:
+            return int(budget["max_tokens"])
         host_limit = int(budget.get("max_tokens", 0) or 0)
         if host_limit > 0:
             return host_limit
@@ -726,7 +743,24 @@ class RunExecutor:
 
     def _token_exhausted(self) -> bool:
         limit = self.token_limit
+        if self.managed_parameters is not None:
+            reserve = math.ceil(limit * self.managed_parameters.get("finish_reserve_ratio", 0.1))
+            return self.remaining_tokens <= reserve
         return limit is not None and self.tokens >= limit
+
+    @property
+    def remaining_tokens(self) -> int:
+        with self._usage_lock:
+            return max(0, self.token_limit - self.tokens)
+
+    def event(self, kind, **payload):
+        if self.managed_parameters is not None:
+            self.emit("plugin.progress", {"summary": "mcts.event.v1 " + json.dumps(
+                {"type": kind, "payload": payload}, ensure_ascii=False, allow_nan=False)})
+
+    def extension(self, name, **data):
+        self.event("extension", namespace="mcts", version="1",
+                   schema="urn:xgovernor:mcts:events:1", name=name, data=data)
 
     def _official_target(self):
         spec = getattr(getattr(self.strategy, "task", None), "spec", None)
@@ -796,8 +830,9 @@ class RunExecutor:
         # The artifact is the user's final deliverable. A nearly-exhausted run
         # budget must not silently drop it: grant a short grace window and give
         # the fork/release round-trip a sane floor so the read can complete.
-        self.deadline = max(self.deadline, time.monotonic() + 180.0)
-        export_timeout_ms = max(60_000, self.remaining_ms())
+        if self.managed_parameters is None:
+            self.deadline = max(self.deadline, time.monotonic() + 180.0)
+        export_timeout_ms = self.remaining_ms() if self.managed_parameters is not None else max(60_000, self.remaining_ms())
         branch = self.host.fork(
             selected.state_id, timeout_ms=export_timeout_ms,
             idempotency_key=f"{self.context.run_id}:{selected.node_id}:artifact-export-fork",
@@ -842,8 +877,9 @@ class RunExecutor:
         resolver = files_fn()
         if resolver is None:
             return {}
-        self.deadline = max(self.deadline, time.monotonic() + 180.0)
-        export_timeout_ms = max(60_000, self.remaining_ms())
+        if self.managed_parameters is None:
+            self.deadline = max(self.deadline, time.monotonic() + 180.0)
+        export_timeout_ms = self.remaining_ms() if self.managed_parameters is not None else max(60_000, self.remaining_ms())
         branch = self.host.fork(
             selected.state_id,
             timeout_ms=export_timeout_ms,
@@ -867,7 +903,13 @@ class RunExecutor:
     def step(self, parent, child, host):
         if self.strategy is None:
             raise RuntimeError("no benchmark strategy configured; start the plugin with a task mode")
+        self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="running")
+        self.extension("expansion", node_id=child.node_id, parent_id=parent.node_id)
         expansion = self.strategy.expand(self, parent, child, host)
+        self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="completed")
+        self.event("score", node_id=child.node_id, metrics={"score": expansion.score},
+                   evaluation_version=f"{getattr(self.strategy, 'evaluation_version', 'benchmark-v1')}:oracle-v{expansion.oracle_version}")
+        self.extension("oracle", node_id=child.node_id, revision=expansion.oracle_version)
         with self._search_lock:
             self._search_events.append(
                 (parent.node_id, child.node_id, expansion.score, expansion.oracle_version)
@@ -969,18 +1011,27 @@ class RunExecutor:
             strategy.oracle_ready.clear()
             strategy.author_error = None
             prepare(self)
+            def initialize_author():
+                self.event("node", node_id="author", parents=["root"], role="author", status="running")
+                author_init(self)
+                self.event("node", node_id="author", parents=["root"], role="author",
+                           status="failed" if getattr(strategy, "author_error", None) else "completed")
+                self.extension("oracle", node_id="author", revision=getattr(strategy, "oracle_version", None))
+
             author_thread = threading.Thread(
-                target=author_init, args=(self,),
+                target=initialize_author,
                 name=f"mcts-author-init-{self.context.run_id}", daemon=True,
             )
-            author_thread.start()
             root = Node("root", state_id=getattr(strategy, "search_root_state_id", None) or self.context.root_state_id)
+            self.event("node", node_id="root", parents=[], role="root", status="prepared")
+            author_thread.start()
             self.coordinator = Coordinator(
                 root, host=self.host, run_context=self.context, step=self.step,
                 max_expansions=self.params["budget"]["max_iters"] + 1,
                 branching=self.params["budget"]["branching"],
                 should_stop=lambda: self._token_exhausted(),
-                max_concurrent=max_concurrent_from_env(),
+                max_concurrent=(self.managed_parameters.get("max_concurrent", 3)
+                                if self.managed_parameters is not None else max_concurrent_from_env()),
                 timeout_ms=self.remaining_ms(),
                 should_fork=self.should_fork,
             )
@@ -1010,6 +1061,10 @@ class RunExecutor:
                         host=self.host, wait_job=self.wait_job,
                         on_event=self.emit,
                     )
+            self.event("selection", candidate_ids=[selected.node_id] if selected else [],
+                       reason="highest score; submission selector with stable fallback")
+            self.extension("search_stopped", reason="token_budget" if self._token_exhausted() else "node_budget",
+                           remaining_tokens=self.remaining_tokens if self.managed_parameters is not None else None)
             final_artifact = ""
             final_files = {}
             if selected is not None and self._official_target() is None:

@@ -80,9 +80,10 @@ operations stay journaled through cleanup. The algorithm process group is
 stopped before recording a terminal. Linux parent-death signaling also stops
 the algorithm leader when its worker is killed.
 
-Budget time starts at worker claim. Limits stop new execution admission and
-request algorithm cancellation; the worker allows a bounded two-second stop
-window and records budget exhaustion without inventing scores. Completed job
+Budget time starts at worker claim. Time/cost limits stop new execution admission
+and request algorithm cancellation; the worker allows a bounded two-second stop
+window and records budget exhaustion without inventing scores. The token limit
+rejects new model turns while allowing selection and export operations. Completed job
 usage is summed once; empty usage is unavailable rather than evidence of zero
 model use. In-flight tail usage is retained when reported before cleanup.
 
@@ -120,3 +121,12 @@ against the config file. Optional `backends[].e2b` holds connection descriptors
 assembly. E2B also accepts model (default solver) and an absolute opencode_executable.
 The CLI assembles the own driver; missing host-only backend capabilities remain
 explicit admission/Unsupported failures. See the [installation guide](../README.md) and its config sample.
+
+For MCTS finishing, token exhaustion alone does not cancel the algorithm.
+After recording all reported usage, the worker rejects new `agent_turn` calls
+at the hard token limit; commands, files, forks, snapshots and export remain
+available for selection and evaluation. Time/cost exhaustion and user
+cancellation retain the bounded cancellation window. MCTS reserves a configured
+fraction of its start budget before stopping expansion, using the same terminal
+job usage notifications as the manager. The worker runs the algorithm in its
+private run directory, which contains the persisted startup configuration.

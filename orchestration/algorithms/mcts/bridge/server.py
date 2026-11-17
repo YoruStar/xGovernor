@@ -13,10 +13,11 @@ class LifecycleServer:
         self.strategy_factory = strategy_factory
         self._send_lock=threading.Lock()
     def _emit(self, run_id, method, payload):
-        run=self.registry.runs[run_id]
-        params={'plugin_id':self.registry.manifest.plugin_id,'run_id':run_id,'sequence':run.sequence+1,**payload}
-        event=self.registry.emit(method, params)
-        with self._send_lock: self.transport.send(event)
+        with self._send_lock:
+            run=self.registry.runs[run_id]
+            params={'plugin_id':self.registry.manifest.plugin_id,'run_id':run_id,'sequence':run.sequence+1,**payload}
+            event=self.registry.emit(method, params)
+            self.transport.send(event)
     def _make_executor(self, params):
         emit = lambda method,payload: self._emit(params['run_id'],method,payload)
         if self.strategy_factory is not None:

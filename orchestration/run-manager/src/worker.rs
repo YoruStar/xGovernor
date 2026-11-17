@@ -45,6 +45,7 @@ struct Worker<'a> {
     last_renewal: Instant,
     root: String,
     notified_jobs: BTreeSet<String>,
+    started: Instant,
 }
 
 /// Called only in the detached worker. A failed durable claim means another
@@ -73,6 +74,7 @@ pub async fn execute(
         last_renewal: Instant::now(),
         root: String::new(),
         notified_jobs: BTreeSet::new(),
+        started: Instant::now(),
     };
     let outcome = worker.run().await;
     let mut result = None;
@@ -320,6 +322,7 @@ impl Worker<'_> {
         command
             .arg("-u")
             .arg(entry)
+            .current_dir(&self.directory)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .stdin(Stdio::piped())
@@ -382,6 +385,16 @@ impl Worker<'_> {
         outcome
     }
 
+    fn non_token_budget_available(&self) -> bool {
+        self.started.elapsed().as_millis() < u128::from(self.request.config.budget.max_time_ms)
+            && self
+                .request
+                .config
+                .budget
+                .max_cost_microunits
+                .is_none_or(|limit| self.usage.cost_microunits < limit)
+    }
+
     async fn conversation(
         &mut self,
         input: &mut ChildStdin,
@@ -442,7 +455,7 @@ impl Worker<'_> {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                             Err(error) => {
                                 if matches!(error.downcast_ref::<BackendError>(), Some(BackendError::OutcomeUnknown { .. })) { return Err(error); }
-                                if stop.is_none() && matches!(error.downcast_ref::<BackendError>(), Some(BackendError::Rejected { code: ErrorCode::BudgetExhausted, .. })) {
+                                if stop.is_none() && !self.non_token_budget_available() && matches!(error.downcast_ref::<BackendError>(), Some(BackendError::Rejected { code: ErrorCode::BudgetExhausted, .. })) {
                                     let cancelling = self.manager.result_run(ResultRequest { run_id: self.run_id.clone() })?.run.status == RunStatus::Cancelling;
                                     let reason = if cancelling { "user_cancelled" } else { "budget_exhausted" };
                                     stop = Some((reason, Instant::now()));
@@ -463,10 +476,31 @@ impl Worker<'_> {
                         if !method.starts_with("plugin.") { return Err("unsupported algorithm notification".into()); }
                         let event: AlgorithmEvent = serde_json::from_value(value["params"].clone())?;
                         if event.run_id != self.run_id || event.plugin_id != self.context().plugin_id { return Err("algorithm notification ownership mismatch".into()); }
-                        self.manager.record_event(&self.run_id, EventSource { source: "algorithm".into(), source_sequence: event.sequence }, EventPayload::Extension {
-                            namespace: self.request.config.algorithm.namespace.clone(), version: self.request.config.algorithm.version.clone(), schema: self.request.config.algorithm.schema.clone(),
-                            name: method.into(), data: serde_json::to_value(&event.payload)?,
-                        })?;
+                        let structured = event.payload.get("summary").and_then(Value::as_str)
+                            .and_then(|summary| summary.strip_prefix("mcts.event.v1 "));
+                        let payload = if self.request.config.algorithm.namespace == "mcts" {
+                            if let Some(encoded) = structured {
+                                let payload: EventPayload = serde_json::from_str(encoded)?;
+                                if !matches!(payload, EventPayload::Node { .. } | EventPayload::Score { .. }
+                                    | EventPayload::Selection { .. } | EventPayload::Artifact { .. }
+                                    | EventPayload::Extension { .. }) {
+                                    return Err("algorithm cannot emit lifecycle or execution events".into());
+                                }
+                                payload
+                            } else {
+                                EventPayload::Extension {
+                                    namespace: self.request.config.algorithm.namespace.clone(), version: "1".into(),
+                                    schema: "urn:xgovernor:mcts:events:1".into(),
+                                    name: method.into(), data: serde_json::to_value(&event.payload)?,
+                                }
+                            }
+                        } else {
+                            EventPayload::Extension {
+                                namespace: self.request.config.algorithm.namespace.clone(), version: self.request.config.algorithm.version.clone(), schema: self.request.config.algorithm.schema.clone(),
+                                name: method.into(), data: serde_json::to_value(&event.payload)?,
+                            }
+                        };
+                        self.manager.record_event(&self.run_id, EventSource { source: "algorithm".into(), source_sequence: event.sequence }, payload)?;
                         match method {
                             "plugin.completed" if stop.is_none() => {
                                 let result = value["params"]["result"].clone();
@@ -481,7 +515,8 @@ impl Worker<'_> {
                 _ = tick.tick() => {
                     if self.last_renewal.elapsed().as_millis() >= u128::from(self.config.lease_ttl_ms / 3) { self.renew().await?; }
                     let state = self.manager.result_run(ResultRequest { run_id: self.run_id.clone() })?.run.status;
-                    let within_budget = self.manager.account_usage(&self.run_id, self.usage.clone())?;
+                    self.manager.account_usage(&self.run_id, self.usage.clone())?;
+                    let within_budget = self.non_token_budget_available();
                     if stop.is_none() && (state == RunStatus::Cancelling || !within_budget) {
                         let reason = if state == RunStatus::Cancelling { "user_cancelled" } else { "budget_exhausted" };
                         stop = Some((reason, Instant::now()));
@@ -503,7 +538,13 @@ impl Worker<'_> {
                 .get("total_tokens")
                 .copied()
                 .or_else(|| usage.get("tokens").copied())
-                .unwrap_or(0),
+                .unwrap_or_else(|| {
+                    usage
+                        .get("input_tokens")
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(usage.get("output_tokens").copied().unwrap_or(0))
+                }),
         );
         self.usage.cost_microunits = self
             .usage
@@ -605,6 +646,16 @@ impl Worker<'_> {
         {
             return Err("host capability unavailable".into());
         }
+        self.manager
+            .account_usage(&self.run_id, self.usage.clone())?;
+        let running = self
+            .manager
+            .result_run(ResultRequest {
+                run_id: self.run_id.clone(),
+            })?
+            .run
+            .status
+            == RunStatus::Running;
         if matches!(
             capability,
             Capability::AgentTurn
@@ -612,13 +663,14 @@ impl Worker<'_> {
                 | Capability::Fork
                 | Capability::FileWrite
                 | Capability::Snapshot
-        ) && !self
-            .manager
-            .account_usage(&self.run_id, self.usage.clone())?
+        ) && (!running
+            || !self.non_token_budget_available()
+            || (capability == Capability::AgentTurn
+                && self.usage.tokens >= self.request.config.budget.max_tokens))
         {
             return Err(BackendError::Rejected {
                 code: ErrorCode::BudgetExhausted,
-                message: "run is no longer accepting execution".into(),
+                message: "run is no longer accepting this execution request".into(),
             }
             .into());
         }
@@ -689,7 +741,7 @@ impl Worker<'_> {
                 .unwrap_or("algorithm completed")
                 .into(),
             answer: value["answer"].as_str().unwrap_or("").into(),
-            stop_reason: "completed".into(),
+            stop_reason: value["stop_reason"].as_str().unwrap_or("completed").into(),
             selected_candidate_id: value["selected_candidate_id"].as_str().map(Into::into),
             artifacts: vec![],
             continuation: None,
@@ -786,6 +838,9 @@ impl Worker<'_> {
         result
             .artifacts
             .push(artifact("events.jsonl", "record", "application/x-ndjson"));
+        for reference in result.artifacts.clone() {
+            self.event(EventPayload::Artifact { reference })?;
+        }
         Ok(result)
     }
 }

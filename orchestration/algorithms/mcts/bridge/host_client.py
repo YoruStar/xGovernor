@@ -33,6 +33,8 @@ class RpcHostCapabilities:
     def _call(self, capability: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
         require_capability(self.granted, capability)
         common = {"plugin_id": self.plugin_id, "run_id": self.run_id}
+        if getattr(self, "operation_timeout_ms", None) is not None:
+            params = {**params, "timeout_ms": min(params.get("timeout_ms", 30000), self.operation_timeout_ms)}
         response = self.peer.call(method, {**common, **params}, timeout=params.get("timeout_ms", 30000) / 1000)
         if "error" in response:
             error = response["error"]

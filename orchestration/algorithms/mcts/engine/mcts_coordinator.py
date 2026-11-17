@@ -135,6 +135,7 @@ class Coordinator:
             parent = self._select_leaf(self.root)
             if parent is None or not parent.state_id: break
             for i in range(self.branching):
+                if self.run_context.cancelled or self.should_stop(): break
                 child = Node(f'{parent.node_id}/c{len(parent.children)}', parent=parent, depth=parent.depth + 1, turn_id=parent.turn_id + 1)
                 branch = self.host.fork(parent.state_id, timeout_ms=self.timeout_ms, idempotency_key=f'{self.run_context.run_id}:{child.node_id}:fork', offline=True)
                 child.branch_id = branch['branch_id']
