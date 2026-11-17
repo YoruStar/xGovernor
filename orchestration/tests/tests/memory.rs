@@ -20,6 +20,8 @@ macro_rules! case {
                 cancellable_argv: vec!["blocking".into()],
                 cwd: ".".into(),
                 turn_input: "emit output".into(),
+                lease_ttl_ms: 80,
+                reclaim_wait_ms: 160,
             };
             orchestration_compat::$name(&fixture).await;
             backend.assert_no_branches();
@@ -62,6 +64,8 @@ async fn export_workspace() {
         cancellable_argv: vec![],
         cwd: ".".into(),
         turn_input: String::new(),
+        lease_ttl_ms: 80,
+        reclaim_wait_ms: 160,
     };
     let summary =
         orchestration_compat::export_workspace(&fixture, directory.path().to_str().unwrap()).await;

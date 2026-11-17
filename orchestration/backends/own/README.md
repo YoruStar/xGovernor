@@ -13,8 +13,16 @@ Renew execution leases with `heartbeat` from the run supervisor, and keep the
 existing manager retry/reaper tasks running. Use host environment credentials (`api_key_env`); keys must not enter the
 sandbox or persisted run records. Strict E2B process cleanup is required.
 
-Open the root execution instance through the coordinator, then call
-`register_root`. The root transfers to this run's ownership. `fork` enforces
+Establish `renew_run_lease` before provisioning. The backend persists expiry and
+runs its own reaper; the owning host must reopen durable runs after process
+restart so expired resources and unresolved operations can be reclaimed.
+
+Use `prepare_root` with an E2B template, exact Git commit, workspace directory
+and admitted policy. Offline templates must already contain that commit and
+task dependencies. OCI images require an explicit host-resolved mapping through
+`register_image_template`; a local Docker image ID cannot be used by E2B.
+Alternatively open the root execution instance through the coordinator, then
+call `register_root`. The root transfers to this run's ownership. `fork` enforces
 exactly the admitted network policy. `inherit_history=false` starts a fresh
 Agent on the restored filesystem without inspecting opaque Agent state.
 Snapshot metadata expires after 24 hours; call `cleanup` from run reclamation
@@ -39,3 +47,16 @@ real E2B. It requires `E2B_API_KEY`, `OWN_E2B_STATE_DIR`, `OWN_PI_WORKER`,
 `DEEPSEEK_LLM_MODEL`, `XGOVERNOR_LLM_API_BASE` and `MODEL_API_KEY`. Run it on the
 E2B validation server under its heavy lock and resource limits. Normal workspace
 tests do not start cloud resources or a model.
+
+`export_workspace` publishes a complete tar with a byte limit and SHA-256, using
+descriptor-relative paths to reject traversal and symlink destinations. It
+includes new files and symlinks, excludes `.git` unless requested, and rejects
+special files. Over-limit exports never publish a partial destination. Exported
+artifacts survive `reclaim_run`. Reclamation waits for running work and retains
+unknown resource and operation identities.
+
+Hosts can register OpenCode with `runtime::opencode_registration`. The existing
+coordinator supplies the run-owned operation backend; the adapter controls
+session/turn generations. Restores receive the current host model configuration
+and environment credential reference explicitly; credentials are not restored
+from snapshots. Model overrides are not sent during a turn.

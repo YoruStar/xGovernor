@@ -139,6 +139,36 @@ impl Store {
             .map_err(internal)?;
         Ok(())
     }
+    pub fn unresolved(&self) -> BackendResult<Vec<String>> {
+        let db = self.0.lock().unwrap();
+        let mut statement = db
+            .prepare(
+                "SELECT method,key,result FROM own_mutations WHERE method != 'host.reclaim_run'",
+            )
+            .map_err(internal)?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(internal)?;
+        let mut unresolved = Vec::new();
+        for row in rows {
+            let (method, key, result) = row.map_err(internal)?;
+            if result.is_none()
+                || result.as_ref().is_some_and(|s| {
+                    serde_json::from_str::<Result<MutationResult, BackendError>>(s)
+                        .is_ok_and(|r| matches!(r, Err(BackendError::OutcomeUnknown { .. })))
+                })
+            {
+                unresolved.push(format!("{method}:{key}"));
+            }
+        }
+        Ok(unresolved)
+    }
     pub fn resolution(&self, op: &OperationIdentity) -> BackendResult<OperationResolution> {
         let value: Option<Option<String>> = self
             .0

@@ -1,4 +1,6 @@
 //! E2B execution backend using the existing joint-checkpoint coordinator.
+mod host;
+pub mod runtime;
 mod store;
 
 use async_trait::async_trait;
@@ -13,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
 use xgovernor_core::{SecurityContext, SessionApplication, SessionRepository};
 use xgovernor_manager::InstanceManager;
@@ -76,6 +78,8 @@ struct Inner {
     store: store::Store,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     lease: session::SessionLeaseClaim,
+    run_gate: RwLock<()>,
+    reclaim_gate: AsyncMutex<()>,
 }
 
 impl OwnBackend {
@@ -132,7 +136,7 @@ impl OwnBackend {
         } else {
             store.put("admission", "run", &admission)?;
         }
-        Ok(Self(Arc::new(Inner {
+        let backend = Self(Arc::new(Inner {
             app,
             manager,
             repository,
@@ -145,7 +149,11 @@ impl OwnBackend {
             store,
             locks: Mutex::new(HashMap::new()),
             lease,
-        })))
+            run_gate: RwLock::new(()),
+            reclaim_gate: AsyncMutex::new(()),
+        }));
+        backend.start_reaper();
+        Ok(backend)
     }
     fn check(&self, c: &CallContext, cap: Option<Capability>) -> BackendResult<()> {
         if c.run_id != self.0.context.run_id || c.plugin_id != self.0.context.plugin_id {
@@ -189,6 +197,12 @@ impl OwnBackend {
             .map_err(|_| error(ErrorCode::BranchBusy, "branch has an active mutation"))
     }
     fn branch(&self, branch: &str) -> BackendResult<BranchRecord> {
+        if !self.run_live()? {
+            return Err(error(
+                ErrorCode::BranchNotFound,
+                "run resources are reclaiming",
+            ));
+        }
         self.0
             .store
             .get::<BranchRecord>("branch", branch)?
@@ -244,8 +258,22 @@ impl OwnBackend {
         }
         let backend = self.clone();
         let identity = op.clone();
+        let method = method.to_string();
         let task = tokio::spawn(async move {
-            let result = match f.await {
+            let _gate = if method == "host.reclaim_run" {
+                None
+            } else {
+                Some(backend.0.run_gate.read().await)
+            };
+            let admitted = matches!(method.as_str(), "host.renew_run_lease" | "host.reclaim_run")
+                .then_some(Ok(()))
+                .unwrap_or_else(|| backend.require_live());
+            let result = match async {
+                admitted?;
+                f.await
+            }
+            .await
+            {
                 Err(BackendError::Rejected {
                     code: ErrorCode::Internal,
                     ..
@@ -266,6 +294,7 @@ impl OwnBackend {
     /// This is an admission/bootstrap action, outside the algorithm interface.
     pub async fn register_root(&self, runtime_id: &str) -> BackendResult<Snapshot> {
         self.check(&self.0.context, Some(Capability::Snapshot))?;
+        self.require_live()?;
         let record = self
             .0
             .repository
@@ -615,6 +644,10 @@ impl ExecutionBackend for OwnBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             capabilities: [
+                Capability::PrepareRoot,
+                Capability::RenewRunLease,
+                Capability::ReclaimRun,
+                Capability::ExportWorkspace,
                 Capability::Snapshot,
                 Capability::Fork,
                 Capability::AgentTurn,
@@ -633,6 +666,21 @@ impl ExecutionBackend for OwnBackend {
             independent_branches: true,
             can_reset_history: true,
         }
+    }
+    async fn prepare_root(&self, r: PrepareRootRequest) -> BackendResult<Snapshot> {
+        self.prepare_root_impl(r).await
+    }
+    async fn renew_run_lease(&self, r: RenewRunLeaseRequest) -> BackendResult<RunLease> {
+        self.renew_run_lease_impl(r).await
+    }
+    async fn reclaim_run(&self, r: ReclaimRunRequest) -> BackendResult<RunReclaimed> {
+        self.reclaim_run_impl(r).await
+    }
+    async fn export_workspace(
+        &self,
+        r: ExportWorkspaceRequest,
+    ) -> BackendResult<WorkspaceExported> {
+        self.export_workspace_impl(r).await
     }
     async fn snapshot(&self, r: SnapshotRequest) -> BackendResult<Snapshot> {
         self.check(&r.context.call, Some(Capability::Snapshot))?;
@@ -945,7 +993,7 @@ impl ExecutionBackend for OwnBackend {
         let result=self.mutation(&r.context,"host.agent_turn",&r,async move {
             b.branch(&request.branch_id)?;let guard=b.lock(&request.branch_id)?;let job=id();
             b.0.store.put("job",&job,&JobRecord{branch:request.branch_id.clone(),agent:true,turn_id:String::new(),state:JobState::Accepted,cancelling:false})?;
-            let submission=b.0.app.submit_turn(&b.0.owner,session::SessionTurnRequest{runtime_id:request.branch_id.clone(),text:request.input,entry:Default::default(),llm:b.0.llm.clone(),reasoning_effort:None,client_request_id:Some(job.clone()),ext:Default::default(),lease:b.0.lease.clone()}).await.map_err(internal)?;
+            let submission=b.0.app.submit_turn(&b.0.owner,session::SessionTurnRequest{runtime_id:request.branch_id.clone(),text:request.input,entry:Default::default(),llm:None,reasoning_effort:None,client_request_id:Some(job.clone()),ext:Default::default(),lease:b.0.lease.clone()}).await.map_err(internal)?;
             let mut record=b.job(&job)?;record.turn_id=submission.receipt.turn_id.clone();record.state=JobState::Running;b.0.store.put("job",&job,&record)?;
             let mut events=submission.events.ok_or_else(||internal("new Agent turn has no event stream"))?;
             let worker=b.clone();let job_id=job.clone();
@@ -991,6 +1039,8 @@ impl ExecutionBackend for OwnBackend {
             let _guard = _guard;
             let r = request;
             let this = backend;
+            let _run = this.0.run_gate.read().await;
+            this.require_live()?;
             let baseline = id();
             this.load(state, &baseline, false).await?;
             let result = async {

@@ -14,6 +14,8 @@ pub struct Fixture<'a> {
     pub cancellable_argv: Vec<String>,
     pub cwd: String,
     pub turn_input: String,
+    pub lease_ttl_ms: u64,
+    pub reclaim_wait_ms: u64,
 }
 
 impl Fixture<'_> {
@@ -370,12 +372,12 @@ pub async fn prepare_root(f: &Fixture<'_>) {
 pub async fn renew_run_lease(f: &Fixture<'_>) {
     let request = RenewRunLeaseRequest {
         context: f.mutation("lease"),
-        ttl_ms: 80,
+        ttl_ms: f.lease_ttl_ms,
     };
     let lease = f.backend.renew_run_lease(request.clone()).await.unwrap();
     assert_eq!(f.backend.renew_run_lease(request).await.unwrap(), lease);
     let branch = f.branch().await;
-    std::thread::sleep(std::time::Duration::from_millis(160));
+    std::thread::sleep(std::time::Duration::from_millis(f.reclaim_wait_ms));
     assert!(matches!(
         f.backend
             .inspect(InspectRequest {
