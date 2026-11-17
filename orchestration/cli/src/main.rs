@@ -98,7 +98,7 @@ async fn run() -> Result<()> {
         uninstall,
     } = args.action
     {
-        if target != "opencode" {
+        if !matches!(target.as_str(), "opencode" | "xiaoo" | "dsh") {
             return Err("unsupported install target".into());
         }
         let root = config
@@ -106,7 +106,7 @@ async fn run() -> Result<()> {
             .as_ref()
             .ok_or("package_directory is required for install")?;
         let mut command = std::process::Command::new(&config.python_executable);
-        command.arg(root.join("plugins/opencode/install.py"));
+        command.arg(root.join("plugins").join(&target).join("install.py"));
         if let Some(directory) = config_dir {
             command.arg("--config-dir").arg(directory);
         }
@@ -114,7 +114,7 @@ async fn run() -> Result<()> {
             command.arg("--uninstall");
         }
         if !command.status()?.success() {
-            return Err("OpenCode installation failed".into());
+            return Err(format!("{target} installation failed").into());
         }
         return Ok(());
     }

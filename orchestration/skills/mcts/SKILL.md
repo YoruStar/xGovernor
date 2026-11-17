@@ -13,4 +13,4 @@ Use `mcts_status` with the run ID to report progress, budget use, selected backe
 
 Use `mcts_result` to retrieve the summary and artifact references. Report the selection reason, test or scoring evidence, unresolved failures, and the patch/workspace location. Distinguish completed, cancelled, interrupted and failed runs. If a selected Agent session can be continued, present its continuation instructions and retention choice.
 
-Do not apply the patch automatically. Present it for user review and obtain confirmation before applying it with the entry Agent's editing tools. OpenCode may prefix MCP tool names with the server name `mcts_`.
+Do not apply the patch automatically. Present it for user review and obtain confirmation before applying it with the entry Agent's editing tools. The entry platform may qualify MCP tool names with a server namespace.
