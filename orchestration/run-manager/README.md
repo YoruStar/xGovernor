@@ -75,7 +75,9 @@ cleared environment and bounded newline JSON frames. The worker negotiates
 `mcts.rpc.v1`, starts the algorithm, dispatches authorized run-owned host calls,
 publishes job terminal notifications after receipts, and deduplicates job usage.
 RPC deadlines are clamped to remaining run time and an operation ceiling:
-120 seconds for root preparation, fork and snapshot; 30 seconds for other calls.
+120 seconds for root preparation, fork and snapshot; 600 seconds for agent turns
+and exec jobs; 30 seconds for other calls. Run reclamation has a separate bounded
+120-second deadline so an exhausted search budget does not prevent cleanup.
 Internal lease, reconciliation and cleanup control calls retain bounded deadlines. Mutation intents are journaled before
 dispatch; uncertain outcomes are reconciled with the same identity. Unresolved
 operations stay journaled through cleanup. The algorithm process group is

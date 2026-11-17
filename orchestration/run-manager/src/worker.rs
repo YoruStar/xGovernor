@@ -163,7 +163,9 @@ impl Worker<'_> {
     fn mutation(&mut self, name: &str) -> MutationContext {
         self.next_key += 1;
         let mut call = self.context();
-        if matches!(name, "selected" | "export") {
+        if name == "reclaim" {
+            call.timeout_ms = 120_000;
+        } else if matches!(name, "selected" | "export") {
             call.timeout_ms = self.call_timeout(if name == "selected" {
                 "host.fork"
             } else {
@@ -508,8 +510,8 @@ impl Worker<'_> {
                         let parameters = self.request.config.algorithm.parameters.clone();
                         if parameters.contains_key("max_time_ms") || parameters.contains_key("max_tokens") { return Err("algorithm parameters cannot override common budget".into()); }
                         let start = StartParams {
-                            plugin_id: self.context().plugin_id, run_id: self.run_id.clone(), session_id: self.request.source_session.as_ref().map_or(String::new(), |s| s.session_id.clone()),
-                            turn_id: self.request.source_session.as_ref().and_then(|s| s.turn_id.clone()).unwrap_or_default(),
+                            plugin_id: self.context().plugin_id, run_id: self.run_id.clone(), session_id: self.request.source_session.as_ref().map_or_else(|| self.run_id.clone(), |s| s.session_id.clone()),
+                            turn_id: self.request.source_session.as_ref().and_then(|s| s.turn_id.clone()).unwrap_or_else(|| self.run_id.clone()),
                             root_state_id: self.root.clone(), goal: self.request.goal.clone(), content: self.request.content.clone(),
                             budget: { let mut budget = WireBudget::from_config(&self.request.config)?; budget.max_time_ms = self.remaining_time_ms(); budget },
                             granted_capabilities: capabilities.clone(),

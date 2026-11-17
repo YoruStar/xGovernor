@@ -64,7 +64,8 @@ notifications remain namespaced extensions. Lifecycle events belong to the
 manager. Artifact references are published by the manager after export.
 
 Managed host call deadlines are bounded by the run's remaining time: forks and
-snapshots allow up to 120 seconds, other calls up to 30 seconds. These are RPC
+snapshots allow up to 120 seconds, agent turns and exec jobs up to 600 seconds,
+and other calls up to 30 seconds. These are RPC
 operation deadlines; accepted jobs still run under the overall time budget.
 The manager prepares the root with up to 120 seconds within that same budget.
 The hard time deadline cancels execution, including finishing; the reserve is
