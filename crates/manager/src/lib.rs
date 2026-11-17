@@ -737,14 +737,12 @@ impl InstanceManager {
         if self.kind.0 != "e2b" {
             return Ok(None);
         }
-        if let Some(entry) = self
+        if let Some(instance) = self
             .ledger
-            .list_active(&self.kind)
+            .recorded_instance(&self.kind, runtime_id)
             .await?
-            .into_iter()
-            .find(|e| e.runtime_id == runtime_id)
         {
-            return Ok(Some(entry.instance));
+            return Ok(Some(instance));
         }
         self.pending_correlated_instance("xgovernor_load_request", &format!("load:{runtime_id}"))
             .await

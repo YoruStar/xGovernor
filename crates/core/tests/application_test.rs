@@ -17,6 +17,7 @@ use backend;
 #[derive(Default)]
 struct IntentFaults {
     lose_create: std::sync::atomic::AtomicBool,
+    fail_instance_delete: std::sync::atomic::AtomicBool,
     reject_checkpoint: std::sync::atomic::AtomicBool,
     fail_query: std::sync::atomic::AtomicBool,
     query_started: tokio::sync::Notify,
@@ -129,6 +130,13 @@ impl provider_protocol::ProviderLifecycle for SnapshotLifecycle {
             .map(str::to_owned)
         {
             if let Some(f) = &self.faults {
+                if f.fail_instance_delete
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(provider_protocol::ProviderControlError::Transport {
+                        message: "delete unconfirmed".into(),
+                    });
+                }
                 let instance = f
                     .created
                     .lock()
