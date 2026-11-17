@@ -23,7 +23,7 @@ def event(name, **fields):
         "sequence": 2, **fields}})
 
 def complete():
-    time.sleep(run["budget"].get("delay_ms", 200) / 1000)
+    time.sleep(json.loads(run["content"])["delay_ms"] / 1000)
     event("completed", result={"summary": "minimal algorithm completed", "answer": "one",
                               "selected_candidate_id": "selected", "branch_id": branch})
 
@@ -35,11 +35,11 @@ for line in sys.stdin:
               "required_host_capabilities": ["fork", "file_write", "exec"], "optional_host_capabilities": []}})
     elif method == "plugin.start":
         run = message["params"]
-        send({"id": message["id"], "result": {}})
+        send({"id": message["id"], "result": {"run_id": run["run_id"], "status": "accepted"}})
         call("fork", parent_state_id=run["root_state_id"], offline=False)
     elif method == "plugin.cancel":
-        send({"id": message["id"], "result": {}})
-        event("cancelled")
+        send({"id": message["id"], "result": {"run_id": run["run_id"], "status": "cancelling"}})
+        event("cancelled", reason="user requested")
     elif method == "host.job.completed":
         threading.Thread(target=complete, daemon=True).start()
     elif method == "host.job.failed":

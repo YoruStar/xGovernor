@@ -102,15 +102,43 @@ impl RunManager {
         Ok(connection)
     }
 
-    pub fn start_run(&self, request: StartRequest) -> Result<StartResponse> {
+    pub fn start_run(&self, request: StartRequest) -> std::result::Result<StartResponse, RunError> {
+        self.start_checked(request).map_err(|error| {
+            error
+                .downcast_ref::<RunError>()
+                .cloned()
+                .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run admission failed"))
+        })
+    }
+
+    fn start_checked(&self, request: StartRequest) -> Result<StartResponse> {
         if request.start_key.trim().is_empty() || request.goal.trim().is_empty() {
-            return Err("start key and goal must not be empty".into());
+            return Err(RunError::new(
+                RunErrorCode::InvalidRequest,
+                "start key and goal must not be empty",
+            )
+            .into());
         }
         if request.config.budget != request.approval.budget {
-            return Err("budget approval does not match requested limits".into());
+            return Err(RunError::new(
+                RunErrorCode::BudgetApprovalMismatch,
+                "budget approval does not match requested limits",
+            )
+            .into());
         }
-        if matches!(request.code_source, CodeSource::WorkspacePackage { .. }) {
-            return Err("workspace package upload is unsupported".into());
+        if let CodeSource::WorkspacePackage {
+            digest,
+            manifest_ref,
+        } = &request.code_source
+        {
+            if !request.approval.workspace.as_ref().is_some_and(|approval| &approval.digest == digest && &approval.manifest_ref == manifest_ref && matches!(request.config.backend, BackendSelection::Explicit(kind) if kind == approval.backend)) {
+                return Err(RunError::new(RunErrorCode::WorkspaceApprovalMismatch, "workspace approval does not match source and backend").into());
+            }
+            return Err(RunError::new(
+                RunErrorCode::WorkspaceUnsupported,
+                "workspace package upload is unsupported",
+            )
+            .into());
         }
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -123,7 +151,11 @@ impl RunManager {
             Ok(json) => {
                 let record: Record = serde_json::from_str(&json)?;
                 if record.request != request {
-                    return Err("start key conflicts with an existing request".into());
+                    return Err(RunError::new(
+                        RunErrorCode::StartKeyConflict,
+                        "start key conflicts with an existing request",
+                    )
+                    .into());
                 }
                 tx.commit()?;
                 self.project(&record.summary.run_id)?;
@@ -561,7 +593,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[async_trait]
 impl RunClient for RunManager {
     async fn start(&self, request: StartRequest) -> std::result::Result<StartResponse, String> {
-        self.start_run(request).map_err(|e| e.to_string())
+        self.start_run(request).map_err(|e| e.json())
     }
     async fn status(&self, request: StatusRequest) -> std::result::Result<StatusResponse, String> {
         self.status_run(request).map_err(|e| e.to_string())

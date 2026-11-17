@@ -179,6 +179,7 @@ async fn start_forwards_acceptance_without_running_the_task() {
                 network_policy: NetworkPolicy::Offline,
                 backend: BackendSelection::Explicit(BackendKind::E2b),
                 requirements: ExecutionRequirements {
+                    can_reset_history: false,
                     capabilities: Default::default(),
                     isolation: Isolation::Sandbox,
                     joint_snapshots: true,

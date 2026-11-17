@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use orchestration_contract::execution::{
-    BackendCapabilities, EnvironmentRef, Isolation, NetworkPolicy, RootDescription, WorkspaceSource,
+    BackendCapabilities, EnvironmentRef, NetworkPolicy, RootDescription, WorkspaceSource,
 };
-use orchestration_contract::run::{BackendKind, BackendSelection, CodeSource, StartRequest};
+use orchestration_contract::run::{
+    BackendKind, BackendSelection, CodeSource, RunError, RunErrorCode, StartRequest,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -98,23 +100,28 @@ pub fn select_backend(
         .iter()
         .find_map(|kind| backends.iter().find(|b| b.kind == *kind)),
     }
-    .ok_or("requested backend is not configured")?;
+    .ok_or_else(|| {
+        RunError::new(
+            RunErrorCode::BackendUnavailable,
+            "requested backend is not configured",
+        )
+    })?;
     let caps = &selected.capabilities;
     let needs = &request.config.requirements;
-    let isolation = |value| match value {
-        Isolation::None => 0,
-        Isolation::Workspace => 1,
-        Isolation::Sandbox => 2,
-    };
     if !needs.capabilities.is_subset(&caps.capabilities)
         || !caps
             .network_policies
             .contains(&request.config.network_policy)
-        || isolation(needs.isolation) > isolation(caps.isolation)
+        || !caps.isolation.satisfies(needs.isolation)
         || (needs.joint_snapshots && !caps.joint_snapshots)
         || (needs.independent_branches && !caps.independent_branches)
+        || (needs.can_reset_history && !caps.can_reset_history)
     {
-        return Err("selected backend cannot satisfy run requirements".into());
+        return Err(RunError::new(
+            RunErrorCode::CapabilityMismatch,
+            "selected backend cannot satisfy run requirements",
+        )
+        .into());
     }
     Ok(selected.kind)
 }

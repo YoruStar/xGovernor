@@ -41,6 +41,8 @@ pub struct ExecutionRequirements {
     pub isolation: Isolation,
     pub joint_snapshots: bool,
     pub independent_branches: bool,
+    #[serde(default)]
+    pub can_reset_history: bool,
 }
 
 /// Payload belongs to this namespace and schema, never to the common protocol.
@@ -258,4 +260,38 @@ pub struct ListRequest {
 pub struct ListResponse {
     pub runs: Vec<RunSummary>,
     pub next_cursor: Option<String>,
+}
+
+/// Shared application rejection, serialized identically by CLI, MCP and session
+/// callers. A rejected start has no run_id and never creates execution resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunErrorCode {
+    InvalidRequest,
+    CapabilityMismatch,
+    BackendUnavailable,
+    BudgetApprovalMismatch,
+    WorkspaceApprovalMismatch,
+    WorkspaceUnsupported,
+    StartKeyConflict,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{code:?}: {message}")]
+pub struct RunError {
+    pub code: RunErrorCode,
+    pub message: String,
+}
+
+impl RunError {
+    pub fn new(code: RunErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    pub fn json(&self) -> String {
+        serde_json::to_string(self).expect("run error serializes")
+    }
 }

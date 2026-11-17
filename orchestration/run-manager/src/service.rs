@@ -41,7 +41,10 @@ impl Service {
 #[async_trait]
 impl RunClient for Service {
     async fn start(&self, r: StartRequest) -> std::result::Result<StartResponse, String> {
-        self.start_run(r).map_err(|e| e.to_string())
+        self.start_run(r).map_err(|e| {
+            e.downcast_ref::<RunError>()
+                .map_or_else(|| e.to_string(), RunError::json)
+        })
     }
     async fn status(&self, r: StatusRequest) -> std::result::Result<StatusResponse, String> {
         self.manager.status_run(r).map_err(|e| e.to_string())

@@ -76,7 +76,12 @@ fn backend(driver: &str) -> Result<Arc<dyn ExecutionBackend>> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("{error}");
+        eprintln!(
+            "{}",
+            error
+                .downcast_ref::<RunError>()
+                .map_or_else(|| error.to_string(), RunError::json)
+        );
         std::process::exit(1);
     }
 }

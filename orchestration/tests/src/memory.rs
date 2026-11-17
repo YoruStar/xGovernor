@@ -359,7 +359,11 @@ impl ExecutionBackend for MemoryBackend {
                 }
                 Ok(CancelJobResponse {
                     job_id: r.job_id.clone(),
-                    status: CancelJobStatus::Stopped,
+                    status: if matches!(job, JobState::Completed(_)) {
+                        CancelJobStatus::Completed
+                    } else {
+                        CancelJobStatus::Stopped
+                    },
                 })
             })
     }

@@ -60,12 +60,12 @@ impl Fixture {
 }
 fn request(delay: u64) -> Value {
     json!({
-        "start_key":"unique-start", "goal":"repair", "content":"context",
+        "start_key":"unique-start", "goal":"repair", "content":json!({"delay_ms":delay}).to_string(),
         "code_source":{"kind":"snapshot","state_id":"root"},
         "config":{
             "budget":{"max_tokens":1000,"max_time_ms":10000}, "network_policy":"offline", "backend":{"selection":"auto"},
             "requirements":{"capabilities":["prepare_root","renew_run_lease","reclaim_run","export_workspace"],"isolation":"none","joint_snapshots":false,"independent_branches":true},
-            "algorithm":{"namespace":"minimal","version":"1","schema":"v1","parameters":{"delay_ms":delay}}
+            "algorithm":{"namespace":"minimal","version":"1","schema":"v1","parameters":{"max_iters":1,"branching":1}}
         },
         "approval":{"budget":{"max_tokens":1000,"max_time_ms":10000}}
     })

@@ -83,3 +83,34 @@ ownership and outcome-unknown reconciliation rules. Their method identities are
 `host.prepare_root`, `host.renew_run_lease`, `host.reclaim_run` and
 `host.export_workspace`; typed successful reconciliation results are included in
 `MutationResult`. They do not change existing methods' behavior.
+
+The algorithm wire uses `rpc::WireCapability`, including `job_progress`, while
+backend declarations use `execution::Capability`. Host-only root, lease, reclaim
+and export capabilities never enter algorithm handshakes. `job_progress` is only
+advertised by a host that actually delivers progress; its payload matches the
+algorithm registry's usage and batch accounting. Output deltas require a nonempty
+stream name. Backend cancellation distinguishes cancelling, stopped, completed
+and failed; the wire maps stopped to failed (confirmed cancellation), preserves
+completed for a job that already finished, and never sends `stopped`.
+
+`WireBudget` is the closed existing four-field shape: positive `max_iters` and
+`branching`, plus `max_time_ms` and `max_tokens`. The two search settings are
+read from algorithm parameters and never added to common run configuration.
+Algorithm lifecycle response types retain their existing status vocabulary;
+`AlgorithmRunStatus` excludes the manager-only interrupted state. Wait results
+preserve optional reason, findings and required_input.
+
+An uncertain mutation is reconciled under its original identity within bounded
+backend-call deadlines. If still unresolved, the worker terminates the algorithm
+and records a failed run and the unresolved operation/resource identities before
+cleanup. It sends no ordinary RPC error that could encourage a new-key retry.
+`RpcError::try_from` rejects OutcomeUnknown so callers must handle this explicitly.
+
+Run admission rejects with `run::RunError` (`code`, `message`) and no run ID.
+CLI emits that JSON; MCP and session adapters carry the same JSON rejection.
+Backend selection, capability mismatch, budget/workspace approval mismatch and
+start-key conflicts have stable codes. Isolation satisfaction is ordered none,
+workspace, container, sandbox: bare worktrees have no security isolation, Docker
+shares the host kernel (container), E2B supplies the sandbox boundary. Declarations
+must reflect deployment guarantees. Requirements include `can_reset_history`;
+false-history scoring must be rejected at admission if the backend lacks it.

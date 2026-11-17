@@ -18,8 +18,24 @@ pub enum NetworkPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum Isolation {
     None,
+    /// Dedicated workspace only; no security isolation (including bare worktrees).
     Workspace,
+    /// Container isolation sharing the host kernel, e.g. Docker.
+    Container,
+    /// Sandbox boundary with a separate kernel, e.g. E2B.
     Sandbox,
+}
+
+impl Isolation {
+    pub fn satisfies(self, required: Self) -> bool {
+        let rank = |value| match value {
+            Self::None => 0,
+            Self::Workspace => 1,
+            Self::Container => 2,
+            Self::Sandbox => 3,
+        };
+        rank(self) >= rank(required)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -364,6 +380,10 @@ pub enum JobState {
 pub enum CancelJobStatus {
     Cancelling,
     Stopped,
+    /// Execution had already completed when cancellation arrived.
+    Completed,
+    /// Execution had already failed (or confirmed cancellation is reported as failure).
+    Failed,
 }
 
 /// Stopped requires execution and all descendants to have stopped. It does not

@@ -387,7 +387,13 @@ impl Worker<'_> {
         input: &mut ChildStdin,
         receiver: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> Result<(RunStatus, RunResult)> {
-        let capabilities = self.backend.capabilities().capabilities;
+        let capabilities: BTreeSet<_> = self
+            .backend
+            .capabilities()
+            .capabilities
+            .into_iter()
+            .filter_map(WireCapability::from_backend)
+            .collect();
         send(input, json!({"jsonrpc":"2.0","id":"manager-initialize","method":"plugin.initialize","params":InitializeParams {
             plugin_id: self.context().plugin_id, supported_api_versions: vec![API_VERSION.into()], host_version: env!("CARGO_PKG_VERSION").into(), available_capabilities: capabilities.clone()
         }})).await?;
@@ -410,19 +416,26 @@ impl Worker<'_> {
                             plugin_id: self.context().plugin_id, run_id: self.run_id.clone(), session_id: self.request.source_session.as_ref().map_or(String::new(), |s| s.session_id.clone()),
                             turn_id: self.request.source_session.as_ref().and_then(|s| s.turn_id.clone()).unwrap_or_default(),
                             root_state_id: self.root.clone(), goal: self.request.goal.clone(), content: self.request.content.clone(),
-                            budget: WireBudget { max_time_ms: self.request.config.budget.max_time_ms, max_tokens: self.request.config.budget.max_tokens, algorithm_parameters: parameters },
+                            budget: WireBudget::from_config(&self.request.config)?,
                             granted_capabilities: capabilities.clone(),
                         };
                         send(input, json!({"jsonrpc":"2.0","id":"manager-start","method":"plugin.start","params":start})).await?;
                         started = true;
                         deadline = Instant::now() + Duration::from_secs(10);
+                    } else if value["id"] == "manager-start" && value.get("method").is_none() {
+                        let accepted: StartResult = serde_json::from_value(value["result"].clone())?;
+                        if accepted.run_id != self.run_id { return Err("start receipt run mismatch".into()); }
+                    } else if value["id"] == "manager-cancel" && value.get("method").is_none() {
+                        let cancelled: CancelResult = serde_json::from_value(value["result"].clone())?;
+                        if cancelled.run_id != self.run_id { return Err("cancel receipt run mismatch".into()); }
                     } else if value.get("method").is_some() && value.get("id").is_some() {
                         let id = value["id"].clone();
                         let response = self.dispatch(&value).await;
                         let envelope = match response {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                             Err(error) => {
-                                let rpc = error.downcast_ref::<BackendError>().cloned().map(RpcError::from).unwrap_or(RpcError { code: -32602, message: error.to_string(), data: Value::Null });
+                                if matches!(error.downcast_ref::<BackendError>(), Some(BackendError::OutcomeUnknown { .. })) { return Err(error); }
+                                let rpc = error.downcast_ref::<BackendError>().cloned().and_then(|value| RpcError::try_from(value).ok()).unwrap_or(RpcError { code: -32602, message: error.to_string(), data: Value::Null });
                                 json!({"jsonrpc":"2.0","id":id,"error":rpc})
                             }
                         };
@@ -625,7 +638,13 @@ impl Worker<'_> {
             }
             "host.snapshot" => mutation!(SnapshotRequest, snapshot),
             "host.agent_turn" => mutation!(AgentTurnRequest, agent_turn),
-            "host.cancel_job" => mutation!(CancelJobRequest, cancel_job),
+            "host.cancel_job" => {
+                let value = mutation!(CancelJobRequest, cancel_job)?;
+                let backend_result: CancelJobResponse = serde_json::from_value(value)?;
+                Ok(serde_json::to_value(WireCancelJobResponse::from(
+                    backend_result,
+                ))?)
+            }
             "host.exec" => mutation!(ExecRequest, exec),
             "host.file_write" => mutation!(FileWriteRequest, file_write),
             "host.release" => mutation!(ReleaseRequest, release),
