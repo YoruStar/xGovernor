@@ -26,12 +26,14 @@ pub const OPENCODE_VERSION: &str = "2.3.0";
 struct TurnLimits {
     steps: u32,
     output_tokens: u32,
+    turn_timeout_s: u32,
 }
 impl Default for TurnLimits {
     fn default() -> Self {
         Self {
             steps: 30,
             output_tokens: 2048,
+            turn_timeout_s: 1800,
         }
     }
 }
@@ -94,6 +96,7 @@ struct Session {
     model: Value,
     poisoned: std::sync::atomic::AtomicBool,
     cancellation: Mutex<()>,
+    turn_timeout: Duration,
 }
 struct Background(Vec<tokio::task::JoinHandle<()>>);
 impl Drop for Background {
@@ -301,7 +304,7 @@ impl OpenCodeRuntime {
                 .unwrap_or_else(|| json!({})),
         )
         .map_err(|_| invalid("Invalid OpenCode turn limits"))?;
-        if limits.steps == 0 || limits.output_tokens == 0 {
+        if limits.steps == 0 || limits.output_tokens == 0 || limits.turn_timeout_s == 0 {
             return Err(invalid("OpenCode turn limits must be positive"));
         }
         let llm = request
@@ -493,6 +496,7 @@ impl OpenCodeRuntime {
             cancel,
             poisoned: std::sync::atomic::AtomicBool::new(false),
             cancellation: Mutex::new(()),
+            turn_timeout: Duration::from_secs(limits.turn_timeout_s.into()),
             model: json!({"provider":llm.provider.clone().unwrap_or_else(||"openai-compatible".into()),"model":model,"api_base":base}),
         });
         let result=async {
@@ -824,26 +828,33 @@ impl AgentRuntime for OpenCodeRuntime {
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             let _gate = gate;
-            let mut result =
-                tokio::time::timeout(Duration::from_secs(600), drive_turn(&s, &request, &tx))
-                    .await
-                    .unwrap_or_else(|_| Err(failure("OpenCode turn exceeded its time limit")));
+            let driven = tokio::time::timeout(s.turn_timeout, drive_turn(&s, &request, &tx)).await;
+            let timed_out = driven.is_err();
+            let mut result = driven.unwrap_or(Ok(SessionTurnOutcome::BudgetExhausted));
             let _cancel = s.cancellation.lock().await;
-            if result.is_err() {
-                s.poisoned.store(true, Ordering::Release);
+            if timed_out || result.is_err() {
+                if !timed_out {
+                    s.poisoned.store(true, Ordering::Release);
+                }
+                // Retire tool admission before interrupting; completed writes remain in the sandbox.
+                *s.bridge.turn.write().await = None;
                 let id = s.bridge.session.read().await.clone();
                 if let Err(interrupt) = s
                     .api
                     .post(&format!("/api/session/{id}/interrupt"), json!({}))
                     .await
                 {
+                    s.poisoned.store(true, Ordering::Release);
                     result = Err(failure(&format!(
-                        "{:?}; interrupt failed: {interrupt:?}",
-                        result.err()
+                        "{result:?}; interrupt failed: {interrupt:?}"
                     )));
                 }
-                *s.bridge.turn.write().await = None;
-                let _ = s.bridge.backend.cancel_turn(&request.turn_id).await;
+                if let Err(cleanup) = s.bridge.backend.cancel_turn(&request.turn_id).await {
+                    s.poisoned.store(true, Ordering::Release);
+                    result = Err(failure(&format!(
+                        "{result:?}; sandbox cancellation failed: {cleanup}"
+                    )));
+                }
             }
             // Fence new calls before draining existing backend work and publishing a terminal event.
             *s.bridge.turn.write().await = None;

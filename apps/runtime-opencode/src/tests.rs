@@ -348,36 +348,57 @@ async fn disconnected_model_consumer_keeps_provider_usage() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires OpenCode 2.3.0 and the configured real model; runs for ten minutes"]
-async fn long_turn_timeout_keeps_state_and_usage() -> TestResult {
-    let (runtime, _s, _dir) = controlled_session().await?;
+#[ignore = "requires OpenCode 2.3.0 and the configured real model; runs for three minutes"]
+async fn turn_time_budget_keeps_candidate_state_and_usage() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let backend = backend::local::local_backend(dir.path().into(), None, None, None)?;
+    let runtime = OpenCodeRuntime::new(std::env::var("OPENCODE_EXECUTABLE")?);
+    let mut start = request("timed", None);
+    start
+        .ext
+        .insert("opencode".into(), json!({"turn_timeout_s":180}));
+    checked(
+        runtime
+            .start(
+                start,
+                RuntimeExecutionContext {
+                    operation_backend: backend,
+                },
+            )
+            .await,
+    )?;
     let started = std::time::Instant::now();
-    let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
-        runtime_id: "boundary".into(), turn_id: "long-turn".into(),
-        text: "Use shell to run `sleep 110; printf waited` ten times, with a separate tool call each time. Wait for each result before the next call. Do not finish until all ten calls complete. No other work.".into(),
-        entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
-    }).await)?;
     let result = async {
+        let mut rx = checked(runtime.submit_turn(RuntimeTurnRequest {
+            runtime_id: "timed".into(), turn_id: "timed-turn".into(),
+            text: format!("Use shell with workdir {0} to execute `printf timeout-kept > {0}/candidate.txt; sleep 110` with timeout 120000. Repeat this five times, making separate tool calls and waiting for each result. Do not do any other work or stop early.", dir.path().display()),
+            entry: Default::default(), llm: None, reasoning_effort: None, ext: Default::default(),
+        }).await)?;
         let mut terminal = None;
         while let Some(event) = rx.recv().await {
             if event.is_terminal() { terminal = Some(event); }
         }
         let terminal = terminal.ok_or("missing terminal")?;
-        println!("elapsed={:?} terminal={terminal:?}", started.elapsed());
-        assert!(started.elapsed() >= Duration::from_secs(600));
+        let session = checked(runtime.session("timed").await)?;
+        println!("elapsed={:?} model_requests={} candidate_exists={} terminal={terminal:?}", started.elapsed(), session.bridge.model_requests.load(Ordering::Acquire), dir.path().join("candidate.txt").exists());
+        assert!(started.elapsed() >= Duration::from_secs(180));
+        assert!(started.elapsed() < Duration::from_secs(310));
         match terminal {
-            RuntimeEvent::Failed { error, usage } => {
-                assert!(error.message.contains("time limit"));
+            RuntimeEvent::Completed { outcome, usage } => {
+                assert_eq!(outcome, SessionTurnOutcome::BudgetExhausted);
                 assert!(usage.total_tokens > 0);
             },
-            other => panic!("expected timed-out turn, got {other:?}"),
+            other => panic!("expected completed time budget, got {other:?}"),
         }
-        assert!(checked(runtime.check_alive("boundary").await)?);
-        let state = checked(runtime.export_state("boundary").await)?;
+        assert!(checked(runtime.check_alive("timed").await)?);
+        let state = checked(runtime.export_state("timed").await)?;
+        println!("candidate history={}", state.state["export"]["messages"]);
+        assert_eq!(tokio::fs::read_to_string(dir.path().join("candidate.txt")).await?, "timeout-kept");
         assert!(!state.state["export"]["messages"].as_array().unwrap().is_empty());
-        println!("PASS live server and nonempty exported history after timeout; actual provider usage retained");
+        assert!(!session.poisoned.load(Ordering::Acquire));
+        println!("PASS Completed/BudgetExhausted; actual usage, candidate.txt and exported history retained; session usable");
         Ok(())
     }.await;
-    checked(runtime.stop("boundary").await)?;
+    checked(runtime.stop("timed").await)?;
     result
 }
