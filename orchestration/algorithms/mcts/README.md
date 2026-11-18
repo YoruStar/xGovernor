@@ -64,11 +64,21 @@ notifications remain namespaced extensions. Lifecycle events belong to the
 manager. Artifact references are published by the manager after export.
 
 Managed host call deadlines are bounded by the run's remaining time: forks and
-snapshots allow up to 120 seconds, agent turns and exec jobs up to 600 seconds,
-and other calls up to 30 seconds. These are RPC
-operation deadlines; accepted jobs still run under the overall time budget.
+snapshots allow up to 120 seconds and other short calls up to 30 seconds.
+Agent turns and exec jobs use the manager's `job_timeout_ms` ceiling (default
+1800000, 30 minutes), with no additional algorithm-side ten-minute cap.
+Accepted jobs still run under the overall time budget.
 The manager prepares the root with up to 120 seconds within that same budget.
 The hard time deadline cancels execution, including finishing; the reserve is
 an early expansion stop, not an extension of the approved deadline. Already
 admitted work can consume that reserve, so export is not guaranteed after the
 hard deadline or explicit cancellation.
+
+A failed host job during an Author or Solver turn is recorded as a failed node
+with a `turn_failed` extension event. Failed expansion paths have no candidate
+state or score and are not expanded again; other paths continue. A failed Author
+revision retains the previous oracle. If the initial Author cannot produce an
+oracle, Solver paths cannot be evaluated. Finishing selects only evaluated
+candidates and uses the usual export and official evaluation steps. With none,
+the result completes with `stop_reason=no_candidates`, an empty candidate list,
+and the failure reasons; it does not invent a solution or test score.

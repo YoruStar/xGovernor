@@ -34,7 +34,7 @@ class RpcHostCapabilities:
         require_capability(self.granted, capability)
         common = {"plugin_id": self.plugin_id, "run_id": self.run_id}
         if getattr(self, "operation_timeout_ms", None) is not None:
-            limit = (600_000 if method in {"host.agent_turn", "host.exec"} else
+            limit = (params.get("timeout_ms", 30000) if method in {"host.agent_turn", "host.exec"} else
                      120_000 if method in {"host.fork", "host.snapshot"} else 30_000)
             remaining = self.operation_timeout_ms()
             params = {**params, "timeout_ms": min(params.get("timeout_ms", 30000), remaining, limit)}

@@ -18,6 +18,7 @@ from xgovernor_mcts.engine.fork_policy import DEFAULT_FORK_THRESHOLD, dynamic_fo
 from xgovernor_mcts.engine.mcts_coordinator import (
     Coordinator,
     Expansion,
+    ExpansionFailed,
     Node,
     SolverInput,
     iter_tree,
@@ -37,6 +38,10 @@ from xgovernor_mcts.bridge.host_client import RpcHostCapabilities
 
 # Host RPC still requires a finite operation timeout for runs without a deadline.
 DEFAULT_HOST_OPERATION_TIMEOUT_MS = 1_800_000
+
+
+class HostJobFailed(ExpansionFailed):
+    """A terminal failed host job; cancellation and protocol errors stay distinct."""
 
 
 class RunCancelled(Exception):
@@ -313,6 +318,13 @@ class BenchmarkStrategy:
             raise self.author_error
 
     def _sync_author(self, executor: "RunExecutor", query: str) -> None:
+        try:
+            self._sync_author_once(executor, query)
+        except HostJobFailed as exc:
+            executor.event("node", node_id="author", parents=["root"], role="author", status="failed")
+            executor.extension("turn_failed", node_id="author", reason=str(exc))
+
+    def _sync_author_once(self, executor: "RunExecutor", query: str) -> None:
         if not query.strip() or not self.author_state_id:
             return
         with self._oracle_lock:
@@ -702,7 +714,7 @@ class RunExecutor:
             job = self.host.jobs.get(self.context.run_id, job_id)
             if job.status == "failed":
                 self._record_job_usage(job_id, job)
-                raise RuntimeError(f"host job failed: {job.failure}")
+                raise HostJobFailed(f"host job failed: {job.failure}")
             if job.status == "completed":
                 self._record_job_usage(job_id, job)
                 return job
@@ -922,7 +934,12 @@ class RunExecutor:
             raise RuntimeError("no benchmark strategy configured; start the plugin with a task mode")
         self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="running")
         self.extension("expansion", node_id=child.node_id, parent_id=parent.node_id)
-        expansion = self.strategy.expand(self, parent, child, host)
+        try:
+            expansion = self.strategy.expand(self, parent, child, host)
+        except HostJobFailed as exc:
+            self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="failed")
+            self.extension("turn_failed", node_id=child.node_id, reason=str(exc))
+            raise
         self.event("node", node_id=child.node_id, parents=[parent.node_id], role="solver", status="completed")
         self.event("score", node_id=child.node_id, metrics={"score": expansion.score},
                    evaluation_version=f"{getattr(self.strategy, 'evaluation_version', 'benchmark-v1')}:oracle-v{expansion.oracle_version}")
@@ -1034,6 +1051,8 @@ class RunExecutor:
                 author_init(self)
                 self.event("node", node_id="author", parents=["root"], role="author",
                            status="failed" if getattr(strategy, "author_error", None) else "completed")
+                if isinstance(strategy.author_error, HostJobFailed):
+                    self.extension("turn_failed", node_id="author", reason=str(strategy.author_error))
                 self.extension("oracle", node_id="author", revision=getattr(strategy, "oracle_version", None))
 
             author_thread = threading.Thread(
@@ -1058,7 +1077,7 @@ class RunExecutor:
             author_thread.join(timeout=30.0)
             if author_thread.is_alive():
                 raise TimeoutError("author init did not complete after search")
-            if getattr(strategy, "author_error", None) is not None:
+            if strategy.author_error is not None and not isinstance(strategy.author_error, HostJobFailed):
                 raise strategy.author_error
             nodes = [n for n in iter_tree(root) if n is not root and n.state_id]
             selected = None
@@ -1080,7 +1099,7 @@ class RunExecutor:
                         on_event=self.emit,
                     )
             self.event("selection", candidate_ids=[selected.node_id] if selected else [],
-                       reason="highest score; submission selector with stable fallback")
+                       reason="highest score; submission selector with stable fallback" if selected else "No evaluated candidates available")
             self.extension("search_stopped", reason=self._stop_reason(),
                            remaining_tokens=self.remaining_tokens if self.managed_parameters is not None else None)
             final_artifact = ""
@@ -1104,8 +1123,15 @@ class RunExecutor:
                 })
             candidates = [{"candidate_id": n.node_id, "state_id": n.state_id, "score": n.score, "evaluation_version": f"{version}:oracle-v{n.oracle_version}" if n.oracle_version is not None else version, "summary": n.feedback, "evidence_refs": [n.node_id]} for n in nodes]
             limitations = []
+            if not nodes:
+                limitations.append("No candidates: no Solver path completed with a valid evaluation")
+            for node in iter_tree(root):
+                if node.failed:
+                    limitations.append(f"Failed node {node.node_id}: {node.feedback}")
+            if strategy.author_error is not None:
+                limitations.append(f"Author failed: {strategy.author_error}")
             if self._official_target() is not None and official_result is None:
-                limitations.append("official evaluation was not configured")
+                limitations.append("official evaluation not run: no candidate" if not nodes else "official evaluation was not configured")
             elif official_result is not None and official_result[0] is None:
                 limitations.append("official evaluation not run: " + getattr(strategy.task, "official_reason", "unavailable"))
             elif official_result is not None and not official_result[0]:
@@ -1116,8 +1142,8 @@ class RunExecutor:
             self._write_search_trace(root, selected)
             result = ResultBuilder(root_state_id=self.context.root_state_id).build(
                 answer=final_artifact or (selected.solution if selected else ""),
-                summary=f"Evaluated {len(nodes)} candidates",
-                stop_reason=self._stop_reason(),
+                summary=f"Evaluated {len(nodes)} candidates" if nodes else "No candidates: all evaluation paths failed or search stopped before evaluation",
+                stop_reason=self._stop_reason() if nodes else "no_candidates",
                 candidates=candidates, evidence=evidence,
                 selected_candidate_id=selected.node_id if selected else None,
                 apply_plan={"kind": "continue_from_state", "state_id": selected.state_id, "base_state_id": root.state_id} if selected else None,

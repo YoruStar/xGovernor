@@ -75,8 +75,8 @@ cleared environment and bounded newline JSON frames. The worker negotiates
 `mcts.rpc.v1`, starts the algorithm, dispatches authorized run-owned host calls,
 publishes job terminal notifications after receipts, and deduplicates job usage.
 RPC deadlines are clamped to remaining run time and an operation ceiling:
-120 seconds for root preparation, fork and snapshot; 600 seconds for agent turns
-and exec jobs; 30 seconds for other calls. Run reclamation has a separate bounded
+120 seconds for root preparation, fork and snapshot; configured `job_timeout_ms`
+(default 1800000, 30 minutes) for agent turns and exec jobs; 30 seconds for other calls. Run reclamation has a separate bounded
 120-second deadline so an exhausted search budget does not prevent cleanup.
 Internal lease, reconciliation and cleanup control calls retain bounded deadlines. Mutation intents are journaled before
 dispatch; uncertain outcomes are reconciled with the same identity. Unresolved
@@ -112,8 +112,10 @@ is reserved and unsupported.
 
 Additional configuration fields are `backends` (kind and assembled driver),
 `lease_ttl_ms` (default 30000, minimum 300), `export_max_bytes` (default 256 MiB),
-optional `package_directory`, and `tasks`. Named model descriptors remain on the
-host side; the backend assembly is responsible for resolving `credential_ref`
+`job_timeout_ms` (default 1800000, positive), optional `package_directory`, and `tasks`.
+Agent turns and commands use the smaller of this job limit, the caller deadline,
+and the remaining run time. Configure the Agent adapter timeout consistently.
+Named model descriptors remain on the host side; the backend assembly is responsible for resolving `credential_ref`
 and injecting credentials into its Agent adapter. No model credential is sent
 to the algorithm or workspace. The CLI owns the native OwnBackend assembly and uses its actual capability declaration.
 

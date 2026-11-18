@@ -28,6 +28,9 @@ pub struct Configuration {
     pub tasks: BTreeMap<String, TaskDescriptor>,
     #[serde(default = "default_lease")]
     pub lease_ttl_ms: u64,
+    /// Maximum agent-turn/command duration, also clamped to the run deadline.
+    #[serde(default = "default_job_timeout")]
+    pub job_timeout_ms: u64,
     #[serde(default = "default_export_limit")]
     pub export_max_bytes: u64,
     /// Distribution root containing plugins/opencode and skills/mcts.
@@ -67,10 +70,22 @@ impl Configuration {
                 *directory = parent.join(&directory);
             }
         }
+        if config.job_timeout_ms == 0 {
+            return Err("job_timeout_ms must be positive".into());
+        }
         if config.lease_ttl_ms < 300 {
             return Err("lease ttl must be at least 300ms".into());
         }
         Ok(config)
+    }
+
+    pub(crate) fn operation_timeout_ms(&self, method: &str, remaining_ms: u64) -> u64 {
+        let limit = match method {
+            "host.agent_turn" | "host.exec" => self.job_timeout_ms,
+            "host.prepare_root" | "host.fork" | "host.snapshot" => 120_000,
+            _ => 30_000,
+        };
+        remaining_ms.min(limit).max(1)
     }
 
     pub fn algorithm_entry(&self, namespace: &str) -> Result<PathBuf> {
@@ -205,6 +220,10 @@ pub struct GitWorkspace {
     pub commit: String,
 }
 
+fn default_job_timeout() -> u64 {
+    1_800_000
+}
+
 fn default_lease() -> u64 {
     30_000
 }
@@ -285,5 +304,31 @@ impl Configuration {
             working_directory,
             network_policy: request.config.network_policy,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_deadlines_obey_configuration_and_remaining_budget() {
+        let mut config: Configuration = serde_json::from_value(serde_json::json!({
+            "runs_dir": "runs", "algorithms_dir": "algorithms", "models": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            config.operation_timeout_ms("host.agent_turn", 3_600_000),
+            1_800_000
+        );
+        config.job_timeout_ms = 2_400_000;
+        assert_eq!(
+            config.operation_timeout_ms("host.exec", 3_600_000),
+            2_400_000
+        );
+        assert_eq!(
+            config.operation_timeout_ms("host.agent_turn", 900_000),
+            900_000
+        );
     }
 }

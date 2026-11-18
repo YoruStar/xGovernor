@@ -449,12 +449,8 @@ impl Worker<'_> {
     }
 
     fn call_timeout(&self, method: &str) -> u64 {
-        let limit = match method {
-            "host.agent_turn" | "host.exec" => 600_000,
-            "host.prepare_root" | "host.fork" | "host.snapshot" => 120_000,
-            _ => 30_000,
-        };
-        self.remaining_time_ms().min(limit).max(1)
+        self.config
+            .operation_timeout_ms(method, self.remaining_time_ms())
     }
 
     fn non_token_budget_available(&self) -> bool {

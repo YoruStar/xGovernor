@@ -10,6 +10,10 @@ from typing import Callable
 from .host_api import Clock, HostCapabilities, RunContext, SystemClock
 from .fork_policy import ForkContext, ForkDecision
 
+class ExpansionFailed(RuntimeError):
+    """A failed evaluation path, excluded from candidates and future expansion."""
+
+
 @dataclass(frozen=True)
 class SolverInput:
     """The immutable head and request to replay for a dynamic sibling."""
@@ -43,6 +47,7 @@ class Node:
     turn_id: int = 0
     progress_sequence: int = 0
     visible_text: str = ''
+    failed: bool = False
     def uct(self, c: float = 1.0) -> float:
         if self.visits == 0: return float('inf')
         if not self.parent or self.parent.visits <= 0: return self.value / self.visits
@@ -148,6 +153,9 @@ class Coordinator:
                     child.solution, child.query = exp.output, exp.query
                     child.oracle_version = exp.oracle_version
                     parent.children.append(child); backprop(child, exp.score)
+                except ExpansionFailed as exc:
+                    child.failed, child.feedback = True, str(exc)
+                    parent.children.append(child)
                 finally:
                     self.host.release(child.branch_id, timeout_ms=self.timeout_ms, idempotency_key=f'{self.run_context.run_id}:{child.node_id}:release')
             self.expansion_count += 1
@@ -183,6 +191,11 @@ class Coordinator:
                     job = futures.pop(future)
                     try:
                         result = future.result()
+                    except ExpansionFailed as exc:
+                        job.child.failed, job.child.feedback = True, str(exc)
+                        job.parent.children.append(job.child)
+                        job.parent.pending_children = max(0, job.parent.pending_children - 1)
+                        continue
                     except BaseException as exc:
                         if first_error is None:
                             first_error = exc
@@ -317,10 +330,11 @@ class Coordinator:
         backprop(child, exp.score)
 
     def _select_leaf(self, node: Node) -> Node | None:
-        if node.pending_children > 0:
+        if node.failed or node.pending_children > 0:
             return None
-        if node.children:
-            for child in sorted(node.children, key=lambda item: item.uct(), reverse=True):
+        children = [child for child in node.children if not child.failed]
+        if children:
+            for child in sorted(children, key=lambda item: item.uct(), reverse=True):
                 selected = self._select_leaf(child)
                 if selected is not None:
                     return selected
