@@ -1,7 +1,6 @@
 use crate::follow::{patch_line, patch_message};
 use crate::RunClient;
 use orchestration_contract::run::*;
-use serde_json::Value;
 
 fn retrieval(client: &impl RunClient, id: &str) -> String {
     match client.local_runs_dir() {
@@ -22,14 +21,14 @@ pub(crate) fn unavailable(
     )
 }
 
-pub async fn query(client: &impl RunClient, request: ResultRequest) -> Result<Value, String> {
-    let mut entry = client.result_entry(request).await?;
-    let mut reply: ResultResponse =
-        serde::Deserialize::deserialize(&entry).map_err(|e: serde_json::Error| e.to_string())?;
+pub async fn query(
+    client: &impl RunClient,
+    request: ResultRequest,
+) -> Result<(ResultResponse, String), RunError> {
+    let mut reply = client.result(request).await?;
     reply.run = crate::summary(&reply.run, reply.failure.as_ref());
-    entry["run"]["summary"] = reply.run.summary.clone().into();
-    entry["display"] = handoff(&reply, client).into();
-    Ok(entry)
+    let display = handoff(&reply, client);
+    Ok((reply, display))
 }
 
 fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
@@ -85,6 +84,12 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
         && matches!(run.patch_application, Some(PatchApplication::NotAttempted))
     {
         lines.push(patch);
+    }
+    if let Some(error) = &reply.last_model_error {
+        lines.push(format!(
+            "Last model error (job {}): {}",
+            error.job_id, error.diagnostic.message
+        ));
     }
     lines.push(format!("Cleanup: {:?}", run.cleanup));
     if reply.usage.token_usage_incomplete {

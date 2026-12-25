@@ -11,6 +11,15 @@ Run `xg-go check` to [check the default environment](../../docs/install.md#配�
 [run a task in a local Git repository](../../docs/usage.md#发起运行).
 Use the [run ID to reconnect](../../docs/usage.md#实时跟随).
 
+## Errors
+
+In JSON mode (including redirected stdout), `run`, `status`, `result`,
+`cancel`, `list` without `--ids`, `export`, `reap` and `reconcile-usage`
+write one [error object](../contract/README.md#公共错误) under `error` on
+stdout and exit 1 on an application error. Interactive errors and errors from
+other commands go to stderr. CLI syntax errors use stderr and exit 2.
+A successful query exits 0 even when the run failed.
+
 ## Export and view run records
 
 [Replay a run or share a single record](../../docs/viewer.md).

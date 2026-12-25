@@ -41,6 +41,28 @@ impl Service {
     }
 
     pub(crate) fn spawn_accepted(&self, response: StartResponse) -> Result<StartResponse> {
+        if self.launch(&response).is_err() {
+            // A disconnect can cancel this run before we look up its receipt.
+            self.manager
+                .check_open()
+                .map_err(|_| RunError::start_incomplete(&response.run_id))?;
+            // Another submission may already have launched the same durable run.
+            if let Ok(current) = self.manager.result_run(ResultRequest {
+                run_id: response.run_id.clone(),
+            }) {
+                if current.run.status != RunStatus::Accepted {
+                    return Ok(StartResponse {
+                        run_id: response.run_id,
+                        status: current.run.status,
+                    });
+                }
+            }
+            return Err(RunError::start_incomplete(&response.run_id).into());
+        }
+        Ok(response)
+    }
+
+    fn launch(&self, response: &StartResponse) -> Result<()> {
         if response.status == RunStatus::Accepted {
             // Multiple identical entry requests may spawn workers; the durable
             // claim admits exactly one. Children have no entry-owned stdio.
@@ -74,6 +96,6 @@ impl Service {
                 let _ = child.wait();
             });
         }
-        Ok(response)
+        Ok(())
     }
 }

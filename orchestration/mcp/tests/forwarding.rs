@@ -9,7 +9,7 @@ use tokio::io::BufReader;
 
 struct LocalClient {
     polls: AtomicUsize,
-    response: Result<Reply, String>,
+    response: Result<Reply, RunError>,
 }
 
 #[derive(Clone, Serialize)]
@@ -33,7 +33,7 @@ impl RunClient for &LocalClient {
         &self,
         text: &str,
         fields: serde_json::Map<String, Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RunError> {
         if text == "wait for observation to stop" {
             while self.polls.load(Ordering::SeqCst) != 2 {
                 tokio::task::yield_now().await;
@@ -46,7 +46,7 @@ impl RunClient for &LocalClient {
         Some(std::path::Path::new("runs"))
     }
 
-    async fn status(&self, request: StatusRequest) -> Result<StatusPage, String> {
+    async fn status(&self, request: StatusRequest) -> Result<StatusPage, RunError> {
         if request.run_id == "watch" {
             struct Observation<'a>(&'a AtomicUsize);
             impl Drop for Observation<'_> {
@@ -60,6 +60,7 @@ impl RunClient for &LocalClient {
         }
         let status = |mut page: StatusResponse| {
             if page.run.status == RunStatus::Failed {
+                page.failure = Some(failure());
                 page.run = orchestration_mcp::query::summary(&page.run, Some(&failure()));
             }
             Ok(StatusPage {
@@ -98,13 +99,23 @@ impl RunClient for &LocalClient {
             _ => panic!("unexpected action"),
         }
     }
-    async fn cancel(&self, _request: CancelRequest) -> Result<CancelResponse, String> {
+    async fn cancel(&self, _request: CancelRequest) -> Result<CancelResponse, RunError> {
         panic!("unexpected cancellation")
     }
-    async fn result(&self, _request: ResultRequest) -> Result<ResultResponse, String> {
+    async fn result(&self, request: ResultRequest) -> Result<ResultResponse, RunError> {
+        if request.run_id == "unavailable" {
+            return Err(RunError::internal());
+        }
         match self.response.clone()? {
             Reply::Result(response) => Ok(response),
             Reply::StatusAfterPolls(r) | Reply::FailedStatus(r) => Ok(ResultResponse {
+                last_model_error: (r.run.status == RunStatus::Failed).then(|| {
+                    serde_json::from_value(json!({
+                    "job_id":"job","code":"llm_auth","category":"authentication","message":"auth",
+                    "rpc_code":-32000,"http_status":401,"timed_out":false,
+                    "request_id":"req_auth","request_retryable":false
+                })).unwrap()
+                }),
                 usage: Default::default(),
                 goal: "fix greeting".into(),
                 next_sequence: r.next_sequence,
@@ -125,7 +136,7 @@ impl RunClient for &LocalClient {
             }),
         }
     }
-    async fn list(&self, _request: ListRequest) -> Result<ListResponse, String> {
+    async fn list(&self, _request: ListRequest) -> Result<ListResponse, RunError> {
         panic!("unexpected list")
     }
 }
@@ -148,15 +159,15 @@ async fn call(name: &str, arguments: impl Serialize, reply: Reply) -> Value {
 async fn stdio_advertises_local_and_task_sources_with_optional_provenance() {
     let client = LocalClient {
         polls: AtomicUsize::new(0),
-        response: Err("unexpected query".into()),
+        response: Err(RunError::internal()),
     };
     let reply = McpServer::new(&client)
         .handle(json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}))
         .await
         .unwrap();
-    let command = reply["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|tool| tool.get("outputSchema").is_none()));
+    let command = tools
         .iter()
         .find(|tool| tool["name"] == "xg_go_command")
         .unwrap();
@@ -175,11 +186,26 @@ async fn stdio_advertises_local_and_task_sources_with_optional_provenance() {
 }
 
 #[tokio::test]
+async fn non_object_tool_arguments_are_a_protocol_error() {
+    let client = LocalClient {
+        polls: AtomicUsize::new(0),
+        response: Err(RunError::internal()),
+    };
+    let reply = McpServer::new(&client)
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"run_status","arguments":[]}}))
+        .await
+        .unwrap();
+    assert_eq!(reply["error"]["code"], -32602);
+    assert!(reply.get("result").is_none());
+}
+
+#[tokio::test]
 async fn command_forwards_opencode_model_in_run_config() {
     let model = json!({"providerID":"one","id":"family/alpha","variant":"high"});
     let client = LocalClient {
         polls: AtomicUsize::new(0),
-        response: Err("unexpected query".into()),
+        response: Err(RunError::internal()),
     };
     let answer = McpServer::new(&client)
         .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -214,6 +240,7 @@ async fn result_preserves_summary_and_artifact_references() {
             run_id: "run-1".into(),
         },
         Reply::Result(ResultResponse {
+            last_model_error: None,
             usage: Default::default(),
             goal: "test".into(),
             next_sequence: 1,
@@ -249,6 +276,8 @@ async fn failed_run_reports_the_reason_and_preserves_the_saved_patch_location() 
     let mut run = summary(RunStatus::Failed);
     run.patch_application = Some(PatchApplication::NotAttempted);
     let reply = Reply::FailedStatus(StatusResponse {
+        failure: None,
+        last_model_error: None,
         usage: Default::default(),
         run,
         patch_view: PatchView::Delivered { bytes: 42 },
@@ -279,6 +308,8 @@ async fn explicit_zero_cursor_requests_the_first_hundred_events() {
         event.sequence = index as u64 + 1;
     }
     let reply = Reply::FailedStatus(StatusResponse {
+        failure: None,
+        last_model_error: None,
         usage: Default::default(),
         patch_view: PatchView::Unregistered,
         run: summary(RunStatus::Failed),
@@ -300,6 +331,8 @@ fn follow_client() -> (LocalClient, u64) {
     let client = LocalClient {
         polls: AtomicUsize::new(0),
         response: Ok(Reply::FailedStatus(StatusResponse {
+            failure: None,
+            last_model_error: None,
             usage: Default::default(),
             patch_view: PatchView::Unregistered,
             run: summary(RunStatus::Failed),
@@ -334,6 +367,24 @@ async fn follow_rebuilds_state_and_only_prints_events_after_the_observer_cursor(
     assert!(body.ends_with(finished));
     assert_eq!(result["next_sequence"], page_end);
     assert_eq!(result["terminal"], true);
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["failure"], json!(failure()));
+    assert_eq!(result["last_model_error"]["request_id"], "req_auth");
+    assert!(result["result_error"].is_null());
+}
+
+#[tokio::test]
+async fn follow_preserves_the_cursor_when_the_final_result_cannot_be_read() {
+    let (client, end) = follow_client();
+    let reply = McpServer::new(&client)
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"run_follow","arguments":{"run_id":"unavailable"}}}))
+        .await
+        .unwrap();
+    let result = &reply["result"]["structuredContent"]["result"];
+    assert_eq!(result["next_sequence"], end);
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["result_error"]["code"], "internal");
 }
 
 fn long_answer() -> String {
@@ -345,6 +396,8 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
     let client = LocalClient {
         polls: AtomicUsize::new(0),
         response: Ok(Reply::StatusAfterPolls(StatusResponse {
+            failure: None,
+            last_model_error: None,
             usage: Default::default(),
             run: summary(RunStatus::Completed),
             patch_view: PatchView::Unregistered,
@@ -397,6 +450,8 @@ async fn stdio_follows_past_two_idle_reads_after_a_large_malformed_request() {
         let result = &page["result"]["structuredContent"]["result"];
         assert_eq!(result["next_sequence"], 8);
         assert_eq!(result["terminal"], true);
+        assert_eq!(result["status"], "completed");
+        assert!(result["failure"].is_null());
         assert!(page["result"]["content"][0]["text"]
             .as_str()
             .unwrap()

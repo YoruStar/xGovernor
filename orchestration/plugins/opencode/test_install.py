@@ -41,6 +41,9 @@ for line in sys.stdin:
         finished = "report\n" + "答" * 400000 + "\n\n```\n    sample\n```\nTAIL"
         page = {"terminal": True, "next_sequence": 17, "frame": "progress", "finished": finished}
         result = {"structuredContent": {"result": page}}
+        if message["params"]["arguments"]["run_id"] == "missing":
+            result = {"isError": True, "structuredContent": {"error": {"message": "structured rejection"}},
+                      "content": [{"type": "text", "text": "display text"}]}
     print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
 ''')
             cli.chmod(0o700)
@@ -60,4 +63,7 @@ const reply = await follow.execute({ run_id: "run" }, {
   signal: new AbortController().signal, progress() {},
 });
 assert.equal(reply.content, finished);
+await assert.rejects(follow.execute({ run_id: "missing" }, {
+  signal: new AbortController().signal, progress() {},
+}), { message: "structured rejection" });
 """)

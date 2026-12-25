@@ -330,14 +330,14 @@ mod tests {
         for (explicit, configured) in [(Some(Opencode), Some(Xiaoo)), (None, Some(Opencode))] {
             let error = select(explicit, configured, path).unwrap_err();
             assert_eq!(
-                error.downcast_ref::<RunError>().map(|e| e.code),
+                error.downcast_ref::<RunError>().map(|e| e.code()),
                 Some(RunErrorCode::BackendUnavailable)
             );
         }
         fs::remove_file(xiaoo)?;
         let error = select(None, None, path).unwrap_err();
         assert_eq!(
-            error.downcast_ref::<RunError>().map(|e| e.code),
+            error.downcast_ref::<RunError>().map(|e| e.code()),
             Some(RunErrorCode::BackendUnavailable)
         );
         Ok(())

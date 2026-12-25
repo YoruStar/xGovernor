@@ -42,6 +42,18 @@ test("a retest without a separate score supplies the current best", () => {
 const stateFile = (patch_view = { status: "unregistered" }) => JSON.stringify({ run_id: "r", status: "completed", patch_view });
 const files = { "state.json": stateFile(), "config.json": "{}" };
 
+test("model errors follow the replay cursor independently of completion", () => {
+  const diagnostic = { job_id: "j", category: "gateway" };
+  const row = ev("extension", { namespace: "agent", name: "job_usage", data: { model_error: diagnostic } });
+  const rec = R.fromFiles({ ...files, "events.jsonl": JSON.stringify(row) + "\n",
+    "state.json": JSON.stringify({ ...JSON.parse(stateFile()), record: { last_model_error: diagnostic } }) });
+  const summary = (count, end) => R.summarize(rec, R.project(rec, count), end);
+  assert.equal(summary(0, false).last_model_error, null);
+  assert.deepEqual(summary(row.sequence, false).last_model_error, diagnostic);
+  assert.deepEqual(summary(row.sequence, true).last_model_error, diagnostic);
+  assert.equal(summary(row.sequence, true).status, "completed");
+});
+
 test("missing configuration and broken record JSON prevent directory replay", () => {
   assert.throws(() => R.fromFiles({ "state.json": stateFile() }));
   for (const name of ["config.json", "selection.json", "cleanup.json"]) {

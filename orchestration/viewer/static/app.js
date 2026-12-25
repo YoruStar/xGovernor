@@ -297,6 +297,7 @@
       ...(s.qualified ? [stat("首次通过评分", s.qualified)] : []),
       stat("选中", s.selected.length ? s.selected.join("、") : null),
       s.failureReason ? stat("失败原因", s.failureReason, { wide: true }) : stat("停止原因", s.stopText),
+      ...(s.last_model_error ? [stat("最近一次模型错误", s.last_model_error.message, { wide: true, small: s.last_model_error.job_id })] : []),
       ...(s.challenge ? [stat("满分挑战", s.challenge.text, { tone: s.challenge.incomplete ? null : s.challenge.success === true ? "ok" : s.challenge.success === false ? "bad" : "running" })] : []),
       ...(s.epochs ? [stat("整树重测", `${s.epochs} 次`)] : []),
       stat("官方评测", official, { tone: s.official && s.official.status === "passed" ? "ok" : s.official && s.official.status === "failed" ? "bad" : null }),
@@ -834,6 +835,15 @@
       ["限制", result && result.limitations && result.limitations.length ? el("span", { class: "prose", text: result.limitations.join("\n") }) : none("无")],
     ]));
     if (record.failure) parts.push(el("h2", { text: "失败" }), fields([["代码", value(record.failure.code)], ["说明", el("span", { class: "prose", text: record.failure.message ?? "" })]]));
+    if (record.last_model_error) {
+      const error = record.last_model_error;
+      parts.push(el("h2", { text: "最近一次模型错误" }), fields([
+        ["作业", value(error.job_id)], ["类别", value(error.category)], ["代码", value(error.code)],
+        ["说明", value(error.message)], ["请求 ID", value(error.request_id)],
+        ["HTTP 状态", value(error.http_status)], ["ACP 错误码", value(error.rpc_code)],
+        ["请求超时", error.timed_out ? "是" : "否"], ["单次请求可重试", error.request_retryable ? "是" : "否"],
+      ]));
+    }
     const official = R.officialEvaluation(record);
     if (official) parts.push(el("h2", { text: "官方评测" }), fields([["结论", el("span", { class: "pill " + (official.status === "passed" ? "ok" : official.status === "failed" ? "bad" : ""), text: official.text })], ["候选", value(official.candidate)]]));
     if (state.official) {
@@ -935,7 +945,7 @@
     }
     const usage = atEnd ? record.usage : state.usage;
     if (usage) parts.push(el("h2", { text: "用量" }), block(jsonText(usage)));
-    const known = new Set(["format", "exported_at", "run", "request", "usage", "result", "failure", "events", "selection", "patch", "patch_view", "cleanup", "omitted"]);
+    const known = new Set(["format", "exported_at", "run", "request", "usage", "result", "failure", "last_model_error", "events", "selection", "patch", "patch_view", "cleanup", "omitted"]);
     const extra = Object.keys(record).filter((key) => !known.has(key));
     if (extra.length) {
       parts.push(el("h2", { text: "其他字段" }));

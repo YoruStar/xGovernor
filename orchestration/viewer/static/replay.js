@@ -113,6 +113,7 @@
       usage: projected("usage", "usage.json"),
       result: projected("result", "result.json"),
       failure: projected("failure", "failure.json"),
+      last_model_error: projection.last_model_error,
       events: parseLines(files["events.jsonl"] ?? "", projection.last_sequence),
       selection: parseJson(files["selection.json"], true),
       patch,
@@ -134,7 +135,7 @@
     const record = Object.assign({}, input);
     record.events = Array.isArray(input.events) ? input.events.filter((e) => e && typeof e === "object") : [];
     record.events.sort((a, b) => (Number(a.sequence) || 0) - (Number(b.sequence) || 0));
-    for (const key of ["run", "request", "usage", "result", "failure", "selection", "patch", "cleanup"]) {
+    for (const key of ["run", "request", "usage", "result", "failure", "last_model_error", "selection", "patch", "cleanup"]) {
       if (record[key] === undefined) record[key] = null;
     }
     if (status !== "delivered") record.patch = null;
@@ -511,6 +512,7 @@
           const data = payload.data && typeof payload.data === "object" ? payload.data : {};
           if (payload.namespace === "agent" && ["job_started", "job_usage"].includes(payload.name)) {
             state.jobs.set(data.job_id, { ...state.jobs.get(data.job_id), ...data });
+            if (payload.name === "job_usage" && data.model_error) state.last_model_error = data.model_error;
             if (data.run_usage) state.usage = data.run_usage;
             break;
           }
@@ -659,6 +661,7 @@
       usage,
       cleanup: atEnd ? ((record.run && record.run.cleanup) || state.cleanup) : state.cleanup,
       official: atEnd ? officialEvaluation(record) : null,
+      last_model_error: (atEnd ? record : state).last_model_error ?? null,
       failure: atEnd ? (record.failure || null) : null,
       failureReason: atEnd && status === "failed" ? record.failure?.message ?? run.summary : null,
       challenge: challenge ? { text: challengeText(challenge.result), success: challenge.result?.success ?? null,

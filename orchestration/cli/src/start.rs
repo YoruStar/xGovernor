@@ -56,7 +56,7 @@ fn confirm(text: &str) -> Result<()> {
     let mut reply = String::new();
     io::stdin().read_line(&mut reply)?;
     if reply.trim() != "yes" {
-        return Err("run confirmation declined".into());
+        return Err(orchestration_mcp::query::invalid("run confirmation declined").into());
     }
     Ok(())
 }
@@ -150,29 +150,29 @@ impl RunClient for McpEntry {
         &self,
         text: &str,
         fields: serde_json::Map<String, Value>,
-    ) -> std::result::Result<Value, String> {
+    ) -> std::result::Result<Value, RunError> {
         command(
             self,
             Command::parse(text, false)
                 .and_then(|cmd| cmd.with_fields(fields))
-                .map_err(public_error)?,
+                .map_err(|error| public_error(&self.config, error))?,
             None,
             false,
             false,
         )
         .await
         .map(|(response, _)| response)
-        .map_err(public_error)
+        .map_err(|error| public_error(&self.config, error))
     }
 
     async fn status(
         &self,
         request: StatusRequest,
-    ) -> std::result::Result<orchestration_mcp::query::StatusPage, String> {
+    ) -> std::result::Result<orchestration_mcp::query::StatusPage, RunError> {
         self.service
             .manager
             .status_with_patch_limit(request, None)
-            .map_err(public_error)
+            .map_err(|error| public_error(&self.config, error))
     }
 
     async fn follow_checkpoint(
@@ -180,31 +180,37 @@ impl RunClient for McpEntry {
         run: &str,
         after: u64,
         layout: &orchestration_mcp::display::Settings,
-    ) -> std::result::Result<Option<orchestration_mcp::follow::Follow>, String> {
+    ) -> std::result::Result<Option<orchestration_mcp::follow::Follow>, RunError> {
         self.service
             .manager
             .follow_checkpoint(run, after, layout)
-            .map_err(public_error)
+            .map_err(|error| public_error(&self.config, error))
     }
-    async fn cancel(&self, request: CancelRequest) -> std::result::Result<CancelResponse, String> {
+    async fn cancel(
+        &self,
+        request: CancelRequest,
+    ) -> std::result::Result<CancelResponse, RunError> {
         self.service
             .manager
             .cancel_with_config(request, &self.config)
-            .map_err(public_error)
+            .map_err(|error| public_error(&self.config, error))
     }
 
-    async fn result(&self, request: ResultRequest) -> std::result::Result<ResultResponse, String> {
+    async fn result(
+        &self,
+        request: ResultRequest,
+    ) -> std::result::Result<ResultResponse, RunError> {
         self.service
             .manager
             .result_run(request)
-            .map_err(public_error)
+            .map_err(|error| public_error(&self.config, error))
     }
 
-    async fn list(&self, request: ListRequest) -> std::result::Result<ListResponse, String> {
+    async fn list(&self, request: ListRequest) -> std::result::Result<ListResponse, RunError> {
         self.service
             .manager
             .list_runs(request)
-            .map_err(public_error)
+            .map_err(|error| public_error(&self.config, error))
     }
 }
 

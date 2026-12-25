@@ -212,6 +212,8 @@ pub struct RunSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResponse {
+    pub failure: Option<Failure>,
+    pub last_model_error: Option<ModelErrorObservation>,
     #[serde(default)]
     pub usage: Usage,
     pub run: RunSummary,
@@ -305,6 +307,7 @@ pub enum PatchView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultResponse {
+    pub last_model_error: Option<ModelErrorObservation>,
     #[serde(default)]
     pub usage: Usage,
     pub goal: String,
@@ -329,36 +332,139 @@ pub struct ListResponse {
     pub next_cursor: Option<String>,
 }
 
-/// Shared application rejection, serialized identically by CLI and MCP.
-/// A rejected start has no run_id and never creates execution resources.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Serialize)]
+pub struct UsageReport {
+    #[serde(flatten)]
+    pub usage: Usage,
+    pub failure: Option<Failure>,
+    pub last_model_error: Option<ModelErrorObservation>,
+}
+
+/// Last model request failure in ledger order, independent of the run outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct ModelErrorObservation {
+    pub job_id: String,
+    #[serde(flatten)]
+    pub diagnostic: crate::execution::ModelDiagnostic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(tag = "code", rename_all = "snake_case")]
 pub enum RunErrorCode {
     InvalidRequest,
+    RunNotFound,
     CapabilityMismatch,
     BackendUnavailable,
     WorkspaceApprovalMismatch,
     WorkspaceUnsupported,
     StartKeyConflict,
+    StartIncomplete {
+        #[cfg_attr(feature = "json-schema", schemars(length(min = 1)))]
+        run_id: String,
+    },
     Internal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("{code:?}: {message}")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+enum ErrorCategory {
+    Validation,
+    NotFound,
+    Capability,
+    Backend,
+    Approval,
+    Workspace,
+    Conflict,
+    Execution,
+    Internal,
+}
+
+/// Output only. No business operation is safe to replay automatically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[error("{message}")]
 pub struct RunError {
-    pub code: RunErrorCode,
+    #[serde(flatten)]
+    code: RunErrorCode,
+    category: ErrorCategory,
     pub message: String,
+    retryable: bool,
+    request_id: Option<String>,
+}
+
+// Close each tagged branch separately. A closed outer object would reject
+// fields declared only by a flattened variant (notably run_id).
+#[cfg(feature = "json-schema")]
+impl schemars::JsonSchema for RunError {
+    fn schema_name() -> String {
+        "RunError".into()
+    }
+
+    fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut schema = RunErrorCode::json_schema(gen).into_object();
+        for variant in schema
+            .subschemas()
+            .one_of
+            .as_mut()
+            .expect("tagged error codes")
+        {
+            let mut branch = variant.clone().into_object();
+            let fields = branch.object();
+            fields.additional_properties = Some(Box::new(false.into()));
+            for (key, ty) in [
+                ("message", gen.subschema_for::<String>()),
+                ("category", gen.subschema_for::<ErrorCategory>()),
+                ("retryable", gen.subschema_for::<bool>()),
+                ("request_id", gen.subschema_for::<Option<String>>()),
+            ] {
+                fields.properties.insert(key.into(), ty);
+                fields.required.insert(key.into());
+            }
+            *variant = branch.into();
+        }
+        schema.into()
+    }
 }
 
 impl RunError {
     pub fn new(code: RunErrorCode, message: impl Into<String>) -> Self {
+        use RunErrorCode::*;
+        let category = match &code {
+            InvalidRequest => ErrorCategory::Validation,
+            RunNotFound => ErrorCategory::NotFound,
+            CapabilityMismatch => ErrorCategory::Capability,
+            BackendUnavailable => ErrorCategory::Backend,
+            WorkspaceApprovalMismatch => ErrorCategory::Approval,
+            WorkspaceUnsupported => ErrorCategory::Workspace,
+            StartKeyConflict => ErrorCategory::Conflict,
+            StartIncomplete { run_id } if run_id.trim().is_empty() => return Self::internal(),
+            StartIncomplete { .. } => ErrorCategory::Execution,
+            Internal => ErrorCategory::Internal,
+        };
         Self {
             code,
+            category,
             message: message.into(),
+            retryable: false,
+            request_id: None,
         }
     }
-    pub fn json(&self) -> String {
-        serde_json::to_string(self).expect("run error serializes")
+
+    pub fn code(&self) -> RunErrorCode {
+        self.code.clone()
+    }
+
+    pub fn internal() -> Self {
+        Self::new(RunErrorCode::Internal, "run operation unavailable")
+    }
+
+    pub fn start_incomplete(id: &str) -> Self {
+        Self::new(
+            RunErrorCode::StartIncomplete { run_id: id.into() },
+            format!("Start incomplete. Check run {id} before taking further action."),
+        )
     }
 }
 
@@ -368,4 +474,35 @@ pub struct Usage {
     pub cost_microunits: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub token_usage_incomplete: bool,
+}
+
+#[test]
+fn public_errors_identify_the_operation_and_only_accepted_starts_carry_an_id() {
+    use serde_json::json;
+    use RunErrorCode::*;
+    for (code, name, category) in [
+        (InvalidRequest, "invalid_request", "validation"),
+        (RunNotFound, "run_not_found", "not_found"),
+        (CapabilityMismatch, "capability_mismatch", "capability"),
+        (BackendUnavailable, "backend_unavailable", "backend"),
+        (
+            WorkspaceApprovalMismatch,
+            "workspace_approval_mismatch",
+            "approval",
+        ),
+        (WorkspaceUnsupported, "workspace_unsupported", "workspace"),
+        (StartKeyConflict, "start_key_conflict", "conflict"),
+        (Internal, "internal", "internal"),
+    ] {
+        assert_eq!(
+            json!(RunError::new(code, "detail")),
+            json!({"code":name,"category":category,
+            "message":"detail","retryable":false,"request_id":null})
+        );
+    }
+    let accepted = json!(RunError::start_incomplete("r1"));
+    assert_eq!(accepted["code"], "start_incomplete");
+    assert_eq!(accepted["category"], "execution");
+    assert_eq!(accepted["run_id"], "r1");
+    assert_eq!(RunError::start_incomplete(" ").code(), Internal);
 }

@@ -97,7 +97,7 @@ fn worktree_submodule_confirmation_binds_the_command_and_records_omissions() {
         let response: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         let result = &response["result"];
         if result["isError"] == true {
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+            result["structuredContent"]["error"].clone()
         } else {
             result["structuredContent"]["result"].clone()
         }
@@ -220,7 +220,10 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
 
     let rejected = run(&config, &["--agent", "xiaoo"], root.as_os_str());
     assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("xiaoO was not found on PATH"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rejected.stdout).unwrap()["error"]["code"],
+        "backend_unavailable"
+    );
 
     let preview = run(&config, &[], &search_path);
     assert!(
@@ -239,8 +242,8 @@ fn check_stale_confirmation(change: impl FnOnce(&Path, &mut Value)) {
         &search_path,
     );
     assert!(!stale.status.success());
-    let error: Value = serde_json::from_slice(&stale.stderr).unwrap();
-    assert_eq!(error["code"], "workspace_approval_mismatch");
+    let error: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "workspace_approval_mismatch");
     let db = rusqlite::Connection::open(root.join("runs/runs.sqlite")).unwrap();
     let count: u32 = db
         .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
@@ -282,13 +285,10 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
             .output()
             .unwrap();
         assert!(!output.status.success());
-        serde_json::from_slice::<Value>(&output.stderr).unwrap()
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].take()
     };
 
-    assert_eq!(
-        run(&request)["message"],
-        "algorithm conflicts with config.algorithm.namespace"
-    );
+    assert_eq!(run(&request)["code"], "invalid_request");
     request["config"]
         .as_object_mut()
         .unwrap()
@@ -296,10 +296,7 @@ fn run_rejects_conflicting_or_uninstalled_algorithm_before_acceptance() {
     request["algorithm"] = json!("mcts");
     assert_eq!(run(&request)["code"], "invalid_request");
     request["algorithm"] = json!("missing");
-    assert_eq!(
-        run(&request)["message"],
-        "algorithm \"missing\" is not installed"
-    );
+    assert_eq!(run(&request)["code"], "invalid_request");
     let db = rusqlite::Connection::open(root.join("runs/runs.sqlite")).unwrap();
     let count: u32 = db
         .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))

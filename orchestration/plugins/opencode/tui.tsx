@@ -15,6 +15,13 @@ async function query(args, signal) {
   return JSON.parse(stdout)
 }
 
+function queryError(err) {
+  let rejection
+  try { rejection = JSON.parse(err.stdout).error } catch { /* Process or transport failure. */ }
+  const message = String(rejection?.message || err.stderr || err.message).trim().split("\n")[0]
+  return { message, rejection }
+}
+
 const dashed = {
   topLeft: "╭", topRight: "╮", bottomLeft: "╰", bottomRight: "╯",
   horizontal: "┄", vertical: "┆", topT: "┬", bottomT: "┴", leftT: "├", rightT: "┤", cross: "┼",
@@ -233,8 +240,9 @@ function Tree(props) {
           timer = setTimeout(refresh, page.has_more ? 0 : 2000)
       } catch (err) {
         if (controller.signal.aborted) return
-        setError(String(err.stderr || err.message).trim().split("\n")[0])
-        if (live) timer = setTimeout(refresh, 5000)
+        const { message, rejection } = queryError(err)
+        setError(message)
+        if (live && !rejection) timer = setTimeout(refresh, 5000)
       }
     }
     refresh()
@@ -311,6 +319,7 @@ function isMctsPage(id, page) {
 }
 
 function acceptedRunId(state) {
+  if (state.isError || state.structuredContent?.error) return
   for (const item of state.content ?? []) {
     if (item.type !== "text") continue
     try {
@@ -386,7 +395,7 @@ export default {
                 value: run.run_id, title: run.run_id, description: Replay.STATUS_TEXT[run.status] || run.status,
               })) })
             } catch (err) {
-              context.ui.toast.show({ message: String(err.message), variant: "error" })
+              context.ui.toast.show({ message: queryError(err).message, variant: "error" })
               return
             }
           }

@@ -210,6 +210,7 @@ def read_record(runs_dir, run_id, after=0, offset=0, include_patch=True):
         "usage": projected("usage", "usage.json"),
         "result": result,
         "failure": projected("failure", "failure.json"),
+        "last_model_error": projection.get("last_model_error"),
         "events": events,
         "event_offset": event_offset,
         "selection": selection,

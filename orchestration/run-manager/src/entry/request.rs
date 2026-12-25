@@ -383,7 +383,7 @@ mod tests {
         ] {
             request["algorithm_parameters"] = parameters;
             let error = normalize_start_request(request.clone(), None, None, None).unwrap_err();
-            assert_eq!(error.code, RunErrorCode::InvalidRequest);
+            assert_eq!(error.code(), RunErrorCode::InvalidRequest);
             assert!(error.message.contains(key), "{error}");
         }
     }

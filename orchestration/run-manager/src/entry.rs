@@ -28,13 +28,17 @@ use std::{
 };
 
 /// Render a stable rejection without exposing internal storage diagnostics.
-pub fn public_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
+pub fn public_error(
+    config: &Configuration,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> RunError {
     let mut public = error
         .downcast_ref::<RunError>()
         .cloned()
-        .unwrap_or_else(|| RunError::new(RunErrorCode::Internal, "run operation unavailable"));
-    public.message = crate::redaction::text(public.message, &[]);
-    public.json()
+        .unwrap_or_else(RunError::internal);
+    public.message =
+        crate::redaction::text(public.message, &crate::worker::configured_secrets(config));
+    public
 }
 
 /// Prepare the human confirmation prompt without exposing the approval proof.
@@ -225,8 +229,12 @@ fn worktree_root(path: &Path, request: &StartRequest) -> Result<RootDescription>
 }
 
 fn receipt(manager: &RunManager, response: StartResponse) -> Result<Value> {
-    let mut value = serde_json::to_value(&response)?;
-    if manager.worktree_isolation(&response.run_id)? == Some(WorktreeIsolation::None) {
+    let mut value = json!(response);
+    if manager
+        .worktree_isolation(&response.run_id)
+        .map_err(|_| RunError::start_incomplete(&response.run_id))?
+        == Some(WorktreeIsolation::None)
+    {
         value["warning"] = json!("Warning: worktree.isolation is none. Commands can read, modify or delete host files with your permissions.");
     }
     Ok(value)
@@ -293,8 +301,7 @@ pub async fn start(
             )
             .into());
         }
-        let _ = service.spawn_accepted(existing.clone());
-        return receipt(&service.manager, existing);
+        return receipt(&service.manager, service.spawn_accepted(existing)?);
     }
     if local.is_none() && token.is_none() && (!service.manager.local_entry || archive.is_some()) {
         return Ok(command::confirmation(&request, None, archive));
@@ -323,7 +330,7 @@ pub async fn start(
     let local_entry = service.manager.local_entry;
     let service = admitted_service(service, config, &request).await?;
     if local.is_none() {
-        return Ok(serde_json::to_value(service.start_run(request)?)?);
+        return Ok(json!(service.start_run(request)?));
     }
     let path = local.expect("local upload path");
     let backend = service.manager.workspace_backend(&request)?;
@@ -341,7 +348,7 @@ pub async fn start(
     request.config.backend = BackendSelection::Explicit(backend);
     request.approval.workspace = Some(approval);
     let accepted = service.manager.start_repository(request, &[], auto_apply)?;
-    Ok(serde_json::to_value(service.spawn_accepted(accepted)?)?)
+    Ok(json!(service.spawn_accepted(accepted)?))
 }
 
 /// Claim execution before opening the real backend or resolving credentials.
@@ -388,7 +395,7 @@ pub async fn run_worker(manager: &RunManager, config: &Configuration, run_id: &s
         Err(error) => {
             let code = if error
                 .downcast_ref::<RunError>()
-                .is_some_and(|error| error.code == RunErrorCode::WorkspaceApprovalMismatch)
+                .is_some_and(|error| error.code() == RunErrorCode::WorkspaceApprovalMismatch)
             {
                 "workspace_approval_mismatch"
             } else {
@@ -417,7 +424,12 @@ pub async fn reconcile_usage(
     manager: &RunManager,
     config: &Configuration,
     run_id: &str,
-) -> Result<Usage> {
+) -> Result<UsageReport> {
+    settle_usage(manager, config, run_id).await?;
+    manager.usage_report(run_id)
+}
+
+async fn settle_usage(manager: &RunManager, config: &Configuration, run_id: &str) -> Result<Usage> {
     manager.reconcile_interruption(run_id)?;
     let summary = manager
         .result_run(ResultRequest {
@@ -425,7 +437,10 @@ pub async fn reconcile_usage(
         })?
         .run;
     if summary.status != RunStatus::Interrupted {
-        return Err("usage reconciliation requires an interrupted run".into());
+        return Err(orchestration_query::invalid(
+            "usage reconciliation requires an interrupted run",
+        )
+        .into());
     }
     let directory = manager.run_directory(run_id)?;
     let lock = lock_backend(&directory)?;
@@ -590,6 +605,31 @@ assert not sys.stdin.readline()
         fs::remove_file(&file)?;
         std::os::unix::fs::symlink("turn_solver_init.txt", &file)?;
         assert!(selected.snapshot("fast").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_launch_and_repeat_identify_the_accepted_run() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (service, config, request) = e2b_fixture(root.path(), "controlled-coding")?;
+        let admitted =
+            admitted_service_on_path(&service, &config, &request, Some(root.path().as_os_str()))
+                .await?;
+        fs::write(&service.configuration, serde_json::to_vec(&config)?)?;
+        let error = admitted.start_run(request.clone()).unwrap_err();
+        let id = service
+            .manager
+            .find_start(&request.start_key)?
+            .unwrap()
+            .run_id;
+        let expected = RunErrorCode::StartIncomplete { run_id: id.clone() };
+        assert_eq!(public_error(&config, error).code(), expected);
+        let repeated = start(&service, &config, request.clone(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(public_error(&config, repeated).code(), expected);
+        service.manager.claim(&id)?;
+        assert_eq!(start(&service, &config, request, None).await?["run_id"], id);
         Ok(())
     }
 
@@ -793,7 +833,7 @@ assert not sys.stdin.readline()
             json!({"requirements":crate::config::task_requirements(Isolation::Sandbox)}),
         )?;
         assert_eq!(
-            manager.start_run(strict).unwrap_err().code,
+            manager.start_run(strict).unwrap_err().code(),
             RunErrorCode::CapabilityMismatch
         );
         let root = config.root_description(&request)?;
@@ -1038,7 +1078,10 @@ if (cg / 'cgroup.controllers').exists():
         let reservations = || ledger.run_capacity_reservations(ProviderKind("worktree".into()));
         assert!(!reservations().await?.is_empty());
         let job = json!({"branch":"branch","agent":true,"turn_id":"turn",
-            "state":{"status":"completed","output":"","usage":{"total_tokens":37},"truncated":false}});
+            "state":{"status":"failed","failure":{"code":"llm_timeout","message":"timeout"},
+                "usage":{"total_tokens":37},"model_diagnostic":{"code":"llm_timeout","message":"timeout",
+                "category":"timeout","rpc_code":-32000,"http_status":408,"timed_out":true,
+                "request_id":"req_408","request_retryable":true}}});
         let db = rusqlite::Connection::open(dir.join("backend.sqlite"))?;
         db.execute(
             "UPDATE own_objects SET body=json_set(body,'$.expires_at','2000-01-01T00:00:00Z')
@@ -1062,7 +1105,9 @@ if (cg / 'cgroup.controllers').exists():
                 .await
                 .err()
                 .unwrap();
-        assert!(public_error(rejected).contains("protected worktree mount"));
+        assert!(public_error(&config, rejected)
+            .message
+            .contains("protected worktree mount"));
         config.workspace_approval_key_ref = None;
         fs::remove_dir(input)?;
         let rejected =
@@ -1070,8 +1115,12 @@ if (cg / 'cgroup.controllers').exists():
                 .await
                 .err()
                 .unwrap();
-        assert!(public_error(rejected).contains("read_only_paths"));
-        assert_eq!(reconcile_usage(&manager, &config, id).await?.tokens, 37);
+        assert!(public_error(&config, rejected)
+            .message
+            .contains("read_only_paths"));
+        let report = reconcile_usage(&manager, &config, id).await?;
+        assert_eq!(report.usage.tokens, 37);
+        assert_eq!(json!(report)["last_model_error"]["request_id"], "req_408");
         let result = reap(&config).await?;
         assert_eq!(
             result["runs"][0]["cleanup"]["status"], "complete",
@@ -1080,7 +1129,16 @@ if (cg / 'cgroup.controllers').exists():
         assert!(reservations().await?.is_empty());
         assert!(!dir.join("quota.sqlite").exists());
         assert!(!dir.join("worktree/repository").exists());
-        assert_eq!(reconcile_usage(&manager, &config, id).await?.tokens, 37);
+        assert_eq!(
+            json!(reconcile_usage(&manager, &config, id).await?),
+            json!(report)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("events.jsonl"))?
+                .matches(r#""model_error":"#)
+                .count(),
+            1
+        );
         Ok(())
     }
 
@@ -1170,7 +1228,11 @@ if (cg / 'cgroup.controllers').exists():
         db.execute_batch("COMMIT")?;
         cancel.join().unwrap()?;
         assert!(start.join().unwrap().is_err());
-        assert!(admitted.spawn_accepted(receipt).is_err());
+        let error = admitted.spawn_accepted(receipt).unwrap_err();
+        assert_eq!(
+            public_error(&config, error).code(),
+            RunErrorCode::StartIncomplete { run_id: id.clone() }
+        );
         assert!(admitted.manager.try_claim(&id)?.is_none());
         let run = reader.result_run(ResultRequest { run_id: id })?.run;
         assert_eq!(run.status, RunStatus::Cancelled);
@@ -1268,9 +1330,15 @@ if (cg / 'cgroup.controllers').exists():
         );
         config.agent = Some(SolverAgentKind::Opencode);
         fs::write(&executable, ACP_PROBE.replace("MODE", "controlled-text"))?;
-        let retry = start(&service, &config, request.clone(), None).await?;
-        assert_eq!(retry["run_id"], run_id);
-        assert_eq!(retry["status"], "accepted");
+        let retry = start(&service, &config, request.clone(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            public_error(&config, retry).code(),
+            RunErrorCode::StartIncomplete {
+                run_id: run_id.clone()
+            }
+        );
         // Recovery can inspect and reap without starting the recorded executable.
         open_run_backend(
             &admitted.manager,

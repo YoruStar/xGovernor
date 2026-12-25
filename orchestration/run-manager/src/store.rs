@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
 use orchestration_contract::execution::{
-    Capability, Failure, ForkRequest, ReclaimStatus, RunReclaimed,
+    Capability, Failure, ForkRequest, ModelDiagnostic, ReclaimStatus, RunReclaimed,
 };
 use orchestration_contract::rpc::{CandidateStatus, CandidateUpdate, HostForkParams};
 use orchestration_contract::run::*;
@@ -163,7 +163,8 @@ struct Record {
     accounted_jobs: BTreeSet<String>,
     result: Option<RunResult>,
     #[serde(default)]
-    failure: Option<orchestration_contract::execution::Failure>,
+    failure: Option<Failure>,
+    last_model_error: Option<ModelErrorObservation>,
 }
 
 impl Record {
@@ -186,6 +187,9 @@ impl Record {
     fn redact_diagnostics(&mut self, secrets: &[String]) {
         self.summary.summary =
             crate::redaction::text(std::mem::take(&mut self.summary.summary), secrets);
+        if let Some(error) = &mut self.last_model_error {
+            redact_model_error(error, secrets);
+        }
         if let Some(failure) = &mut self.failure {
             failure.message = crate::redaction::text(std::mem::take(&mut failure.message), secrets);
         }
@@ -195,8 +199,17 @@ impl Record {
     }
 }
 
+fn redact_model_error(error: &mut ModelErrorObservation, secrets: &[String]) {
+    let diagnostic = &mut error.diagnostic;
+    diagnostic.message = crate::redaction::text(std::mem::take(&mut diagnostic.message), secrets);
+    diagnostic.request_id = diagnostic
+        .request_id
+        .take()
+        .filter(|id| crate::redaction::text(id.clone(), secrets) == *id);
+}
+
 fn run_not_found() -> RunError {
-    RunError::new(RunErrorCode::InvalidRequest, "run was not found")
+    RunError::new(RunErrorCode::RunNotFound, "run was not found")
 }
 
 /// SQLite is authoritative. Per-run JSON files are crash-repairable projections
@@ -558,7 +571,8 @@ impl RunManager {
                     .into());
                 }
                 tx.commit()?;
-                self.project(&record.summary.run_id)?;
+                self.project(&record.summary.run_id)
+                    .map_err(|_| RunError::start_incomplete(&record.summary.run_id))?;
                 return Ok(StartResponse {
                     run_id: record.summary.run_id,
                     status: record.summary.status,
@@ -604,6 +618,7 @@ impl RunManager {
             accounted_jobs: BTreeSet::new(),
             result: None,
             failure: None,
+            last_model_error: None,
         };
         // Publish the private snapshot before workers can claim this run.
         // A changed profile must never reuse a previous confirmation.
@@ -642,7 +657,8 @@ impl RunManager {
         )?;
         append_lifecycle(&tx, &record)?;
         tx.commit()?;
-        self.project(&record.summary.run_id)?;
+        self.project(&record.summary.run_id)
+            .map_err(|_| RunError::start_incomplete(&record.summary.run_id))?;
         Ok(StartResponse {
             run_id: record.summary.run_id,
             status: RunStatus::Accepted,
@@ -1005,6 +1021,7 @@ impl RunManager {
             }
         }
         Ok(ResultResponse {
+            last_model_error: record.last_model_error.clone(),
             usage: record.usage.clone(),
             goal: crate::redaction::text(record.request.goal.clone(), &self.secrets),
             next_sequence: tx.query_row(
@@ -1081,7 +1098,12 @@ impl RunManager {
 
     fn public_request(&self, record: &Record) -> Result<serde_json::Value> {
         let directory = self.root.join(&record.summary.run_id);
-        let unsupported = || format!("Unsupported run record ({})", record.summary.run_id);
+        let unsupported = || {
+            RunError::new(
+                RunErrorCode::Internal,
+                format!("Unsupported run record ({})", record.summary.run_id),
+            )
+        };
         let mut request = export::read_optional_json(&directory.join("config.json"))
             .map_err(|_| unsupported())?
             .filter(serde_json::Value::is_object)
@@ -1116,6 +1138,7 @@ impl RunManager {
                 "usage": view.usage,
                 "result": view.result,
                 "failure": view.failure,
+                "last_model_error": view.last_model_error,
                 "events": events,
                 "selection": export::read_optional_json(&directory.join("selection.json")).ok().flatten(),
                 "patch": patch,
@@ -1347,6 +1370,16 @@ impl RunManager {
         })
     }
 
+    pub(crate) fn usage_report(&self, run_id: &str) -> Result<UsageReport> {
+        self.read(run_id, |_, record| {
+            Ok(UsageReport {
+                usage: record.usage.clone(),
+                failure: record.failure.clone(),
+                last_model_error: record.last_model_error.clone(),
+            })
+        })
+    }
+
     pub(crate) fn interrupted_usage(&self, run_id: &str) -> Result<Usage> {
         self.update(run_id, |_, record| {
             if record.summary.status != RunStatus::Interrupted {
@@ -1362,6 +1395,7 @@ impl RunManager {
         job: &str,
         delta: Usage,
         mut data: serde_json::Value,
+        diagnostic: Option<ModelDiagnostic>,
     ) -> Result<Usage> {
         self.update(run_id, |tx, record| {
             require_accountant(record)?;
@@ -1373,6 +1407,15 @@ impl RunManager {
                     u64::MAX
                 });
                 total.cost_microunits = total.cost_microunits.saturating_add(delta.cost_microunits);
+                if let Some(diagnostic) = diagnostic {
+                    let mut error = ModelErrorObservation {
+                        job_id: job.into(),
+                        diagnostic,
+                    };
+                    redact_model_error(&mut error, &self.secrets);
+                    data["model_error"] = serde_json::to_value(&error)?;
+                    record.last_model_error = Some(error);
+                }
                 data["run_usage"] = serde_json::to_value(&total)?;
                 crate::redaction::value(&mut data, &self.secrets);
                 append_event(
@@ -1483,7 +1526,7 @@ impl RunManager {
                 r.get::<_, String>(0)
             })
             .optional()?
-            .ok_or_else(|| RunError::new(RunErrorCode::InvalidRequest, "run was not found"))?,
+            .ok_or_else(run_not_found)?,
         )?;
         if record.owner.is_none() && record.stdio_owner_exited() {
             cancel_for_stdio_exit(&tx, &mut record)?;
@@ -1945,6 +1988,7 @@ mod tests {
                 stdio_owner: None,
                 result: None,
                 failure: None,
+                last_model_error: None,
                 solver_agent: None,
                 worktree_isolation: None,
                 worktree_read_only_paths: Vec::new(),

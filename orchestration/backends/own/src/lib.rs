@@ -1659,6 +1659,7 @@ fn completed_turn(
 
 fn failed(code: &str, message: &str, usage: BTreeMap<String, u64>) -> JobState {
     JobState::Failed(JobFailed {
+        model_diagnostic: None,
         trace: None,
         failure: Failure {
             code: code.into(),
@@ -1713,7 +1714,30 @@ fn failed_runtime_turn(
             Some(observed) => format!("{}; original turn result: {observed}", error.message),
             None => error.message,
         };
-        failed(&error.code, &message, counts)
+        let mut state = failed(&error.code, &message, counts);
+        if let JobState::Failed(job) = &mut state {
+            if matches!(
+                error.code.as_str(),
+                "llm_auth"
+                    | "llm_model"
+                    | "llm_timeout"
+                    | "llm_gateway"
+                    | "llm_server"
+                    | "acp_prompt_failed"
+            ) {
+                let details = &error.details;
+                job.model_diagnostic =
+                    serde_json::from_value::<ModelDiagnostic>(serde_json::json!({
+                        "code":error.code, "message":message, "category":details["category"],
+                        "rpc_code":details["rpc_code"], "http_status":details["http_status"],
+                        "timed_out":details["timed_out"], "request_id":details["request_id"],
+                        "request_retryable":details["request_retryable"]
+                    }))
+                    .ok()
+                    .filter(|d| d.http_status.is_none_or(|s| (100..=599).contains(&s)));
+            }
+        }
+        state
     }
 }
 
@@ -1743,6 +1767,25 @@ fn usage_counts(usage: RuntimeUsage) -> BTreeMap<String, u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_and_expired_turns_do_not_attribute_a_model_failure() {
+        for (code, expired) in [
+            ("operation_result_unknown", false),
+            ("llm_timeout", true),
+            ("deadline_exceeded", false),
+        ] {
+            let error = platform_contracts_agent::RuntimeFailure {
+                code: code.into(),
+                message: "timeout".into(),
+                retryable: false,
+                details: serde_json::json!({"category":"timeout","rpc_code":-32000,
+                    "http_status":408,"timed_out":true,"request_id":"req","request_retryable":true}),
+            };
+            let state = failed_runtime_turn(error, RuntimeUsage::default(), expired);
+            assert!(matches!(state, JobState::Failed(job) if job.model_diagnostic.is_none()));
+        }
+    }
 
     #[tokio::test]
     async fn recovery_publishes_the_original_settlement_after_restart() {

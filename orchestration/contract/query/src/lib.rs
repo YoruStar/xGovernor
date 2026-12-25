@@ -50,24 +50,24 @@ pub trait RunClient: Send + Sync {
     fn local_runs_dir(&self) -> Option<&std::path::Path> {
         None
     }
-    async fn command(&self, _text: &str, _fields: Map<String, Value>) -> Result<Value, String> {
-        Err(RunError::new(RunErrorCode::InvalidRequest, "command is unavailable").json())
+    async fn command(&self, _text: &str, _fields: Map<String, Value>) -> Result<Value, RunError> {
+        Err(RunError::new(
+            RunErrorCode::InvalidRequest,
+            "command is unavailable",
+        ))
     }
-    async fn status(&self, request: StatusRequest) -> Result<StatusPage, String>;
+    async fn status(&self, request: StatusRequest) -> Result<StatusPage, RunError>;
     async fn follow_checkpoint(
         &self,
         _run: &str,
         _after: u64,
         _layout: &display::Settings,
-    ) -> Result<Option<follow::Follow>, String> {
+    ) -> Result<Option<follow::Follow>, RunError> {
         Ok(None)
     }
-    async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, String>;
-    async fn result(&self, request: ResultRequest) -> Result<ResultResponse, String>;
-    async fn result_entry(&self, request: ResultRequest) -> Result<Value, String> {
-        self.result(request).await.map(result_value)
-    }
-    async fn list(&self, request: ListRequest) -> Result<ListResponse, String>;
+    async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, RunError>;
+    async fn result(&self, request: ResultRequest) -> Result<ResultResponse, RunError>;
+    async fn list(&self, request: ListRequest) -> Result<ListResponse, RunError>;
 }
 
 #[async_trait]
@@ -192,11 +192,6 @@ pub fn validate_page_size(limit: u32) -> Result<(), RunError> {
     }
 }
 
-pub fn client_error(error: String) -> RunError {
-    serde_json::from_str(&error)
-        .unwrap_or_else(|_| RunError::new(RunErrorCode::Internal, "run operation unavailable"))
-}
-
 pub fn auto_follow(algorithm: &str) -> bool {
     orchestration_contract::algorithm(algorithm).is_some_and(|s| s.auto_follow)
 }
@@ -285,7 +280,7 @@ impl Query {
             .ok_or_else(|| invalid("expected query arguments"))?;
         for key in fields.keys() {
             if schema["properties"].get(key).is_none() {
-                return Err(invalid(format!("unknown query argument {key}")));
+                return Err(invalid("unknown query argument"));
             }
         }
         let snapshot = !fields.contains_key("after_sequence") && !fields.contains_key("limit");
@@ -333,23 +328,17 @@ impl Query {
         wait: bool,
         progress: Option<&mut dyn Progress>,
     ) -> Result<Value, RunError> {
-        self.dispatch(client, wait, progress)
-            .await
-            .map_err(client_error)
-    }
-
-    async fn dispatch(
-        self,
-        client: &impl RunClient,
-        wait: bool,
-        progress: Option<&mut dyn Progress>,
-    ) -> Result<Value, String> {
         match self {
             Self::Status(req, true) => follow::snapshot(client, req).await,
             Self::Status(req, false) => follow::status(client, req).await,
             Self::List(req) => client.list(req).await.map(encode),
             Self::Cancel(req) => client.cancel(req).await.map(encode),
-            Self::Result(req) => result::query(client, req).await,
+            Self::Result(req) => {
+                let (reply, display) = result::query(client, req).await?;
+                let mut value = result_value(reply);
+                value["display"] = display.into();
+                Ok(value)
+            }
             Self::Follow(id, after, limit) => {
                 let mut reader = follow::Follow::default();
                 if wait {
