@@ -1,5 +1,4 @@
 //! Translate text commands to the existing run operations.
-use super::normalize_start_request;
 use crate::{
     config::{Configuration, SolverAgentKind},
     Result,
@@ -215,6 +214,18 @@ impl Command {
         config: &Configuration,
         hint: Option<&str>,
     ) -> Result<(StartRequest, Option<String>)> {
+        self.request_for(config, hint, None)
+    }
+
+    pub fn request_for(
+        self,
+        config: &Configuration,
+        hint: Option<&str>,
+        manager: Option<&crate::RunManager>,
+    ) -> Result<(StartRequest, Option<String>)> {
+        if let Some(manager) = manager {
+            manager.check_open()?;
+        }
         let options = Value::Object(self.options);
         let mut fields = self.fields;
         if fields.contains_key("approval") {
@@ -282,11 +293,12 @@ impl Command {
         fields.insert("code_source".into(), code_source);
         fields.entry("config").or_insert_with(|| json!({}));
         fields.insert("approval".into(), json!({}));
-        let request = normalize_start_request(
+        let request = super::request::normalize(
             Value::Object(fields),
             algorithm.or(hint),
             (!parameters.is_empty()).then_some(parameters),
             Some(config),
+            manager.and_then(|manager| manager.closed.as_deref()),
         )?;
         Ok((request, token.map(str::to_owned)))
     }

@@ -6,7 +6,7 @@ pub use orchestration_query::{
 };
 use orchestration_query::{actions, start_schema};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+pub mod transport;
 use tokio::sync::mpsc;
 
 pub const PROTOCOL: &str = "2025-11-25";
@@ -177,83 +177,6 @@ impl<C: RunClient> McpServer<C> {
             _ => return Some(rpc_error(id, -32601, "Method not found")),
         };
         Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
-    }
-
-    /// Serve newline-delimited MCP messages; stdout contains protocol output only.
-    /// On EOF, return control to the application to cancel runs owned by this connection.
-    pub async fn serve<R, W>(&self, mut input: R, mut output: W) -> std::io::Result<()>
-    where
-        R: AsyncBufRead + Unpin,
-        W: AsyncWrite + Unpin,
-    {
-        use std::future::{poll_fn, Future};
-        use std::pin::Pin;
-        use std::task::Poll;
-
-        type FollowCall<'a> = Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>>;
-        let mut follows: Vec<(Value, FollowCall<'_>)> = Vec::new();
-        let mut bytes = Vec::new();
-        let mut text_progress = false;
-        let (output_tx, mut messages) = mpsc::channel(1);
-        loop {
-            let response = tokio::select! {
-                biased;
-                (index, response) = poll_fn(|cx| {
-                    for (index, (_, call)) in follows.iter_mut().enumerate() {
-                        if let Poll::Ready(response) = call.as_mut().poll(cx) {
-                            return Poll::Ready((index, response));
-                        }
-                    }
-                    Poll::Pending
-                }), if !follows.is_empty() => {
-                    drop(follows.swap_remove(index));
-                    response
-                }
-                message = messages.recv() => message,
-                length = input.read_until(b'\n', &mut bytes) => {
-                    if length? == 0 {
-                        return Ok(());
-                    }
-                    let parsed = serde_json::from_slice::<UniqueJson>(&bytes);
-                    bytes.clear();
-                    match parsed {
-                        Ok(UniqueJson(request)) if request["method"] == "notifications/cancelled" => {
-                            follows.retain(|(id, _)| id != &request["params"]["requestId"]);
-                            None
-                        }
-                        Ok(UniqueJson(request)) if request["method"] == "tools/call"
-                            && request["params"]["name"] == RunAction::Follow.name()
-                            && request.get("id").is_some() =>
-                        {
-                            let id = request["id"].clone();
-                            let call: FollowCall<'_> = if text_progress && Progress::requested(&request) {
-                                let stream = self.stream(request, output_tx.clone());
-                                Box::pin(async { stream.await; None })
-                            } else {
-                                Box::pin(self.handle(request))
-                            };
-                            follows.push((id, call));
-                            None
-                        }
-                        Ok(UniqueJson(request)) => {
-                            let initialize = request["method"] == "initialize";
-                            let reply = self.handle(request).await;
-                            if initialize {
-                                text_progress = reply.as_ref().and_then(|r| r["result"]["protocolVersion"].as_str())
-                                    .is_some_and(|v| v != "2024-11-05");
-                            }
-                            reply
-                        }
-                        Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
-                    }
-                }
-            };
-            if let Some(response) = response {
-                output.write_all(response.to_string().as_bytes()).await?;
-                output.write_all(b"\n").await?;
-                output.flush().await?;
-            }
-        }
     }
 }
 

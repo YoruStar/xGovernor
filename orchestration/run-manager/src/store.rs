@@ -4,6 +4,10 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orchestration_contract::event::{EventPayload, EventSource, RunEvent};
@@ -26,6 +30,15 @@ use crate::recording::RecordingBackend;
 use crate::Result;
 
 mod projection;
+
+pub(crate) const CLAIM_GRACE_MS: u64 = 30_000;
+
+pub(crate) enum ReapDisposition {
+    Active,
+    Terminal(Option<BackendKind>, Option<SolverIdentity>),
+    Unrecorded,
+}
+
 const STDIO_OWNER_EXIT_REASON: &str = "The agent that started this run has exited.";
 
 pub(crate) enum ExecutionOutcome {
@@ -202,6 +215,7 @@ pub struct RunManager {
     pub(crate) solver_override: Option<crate::config::SolverAgentKind>,
     stdio_owner: Option<ProcessIdentity>,
     pub(crate) local_entry: bool,
+    pub(crate) closed: Option<Arc<AtomicBool>>,
 }
 
 impl RunManager {
@@ -245,6 +259,7 @@ impl RunManager {
             stdio_owner: None,
             candidate_archive_max_bytes: None,
             local_entry: false,
+            closed: None,
         };
         manager.connection()?.execute_batch(
             "CREATE TABLE IF NOT EXISTS runs (
@@ -284,13 +299,26 @@ impl RunManager {
         self.admitted_solver = Some((backend.kind, solver));
         self.admitted_isolation = backend.worktree_isolation();
         self.admitted_read_only_paths = backend.read_only_paths().to_vec();
+        self.closed = entry.closed.clone();
         self.stdio_owner = entry.stdio_owner.clone();
         self
     }
 
-    pub fn with_stdio_owner(mut self) -> Result<Self> {
+    pub fn with_stdio_owner(mut self, closed: Arc<AtomicBool>) -> Result<Self> {
+        self.closed = Some(closed);
         self.stdio_owner = Some(ProcessIdentity::read(std::process::id())?);
         Ok(self)
+    }
+
+    pub(crate) fn check_open(&self) -> Result<()> {
+        if self
+            .closed
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err("stdio connection closed".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn solver_identity(&self, run_id: &str) -> Result<Option<SolverIdentity>> {
@@ -312,21 +340,43 @@ impl RunManager {
         })
     }
 
+    fn lookup(&self, id: &str) -> Result<Option<Record>> {
+        let Some(reader) = self.reader_if_present()? else {
+            return Ok(None);
+        };
+        let json = reader
+            .query_row("SELECT record FROM runs WHERE id=?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        json.map(|json| Ok(serde_json::from_str(&json)?))
+            .transpose()
+    }
+
     pub(crate) fn recorded_solver(
         &self,
         run_id: &str,
     ) -> Result<Option<(Option<BackendKind>, Option<SolverIdentity>)>> {
-        let json = self
-            .reader_connection()?
-            .query_row("SELECT record FROM runs WHERE id=?1", [run_id], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()?;
-        json.map(|json| {
-            let record: Record = serde_json::from_str(&json)?;
-            Ok((record.summary.backend, record.solver_agent))
-        })
-        .transpose()
+        Ok(self
+            .lookup(run_id)?
+            .map(|record| (record.summary.backend, record.solver_agent)))
+    }
+
+    pub(crate) fn reap_disposition(&self, id: &str) -> Result<ReapDisposition> {
+        let Some(record) = self.lookup(id)? else {
+            return Ok(ReapDisposition::Unrecorded);
+        };
+        let disposition = |record: &Record| {
+            if terminal(record.summary.status) {
+                ReapDisposition::Terminal(record.summary.backend, record.solver_agent.clone())
+            } else {
+                ReapDisposition::Active
+            }
+        };
+        if needs_reconciliation(&record) {
+            return self.update(id, |_, current| Ok(disposition(current)));
+        }
+        Ok(disposition(&record))
     }
 
     fn connection(&self) -> Result<Connection> {
@@ -356,6 +406,7 @@ impl RunManager {
             stdio_owner: None,
             candidate_archive_max_bytes: None,
             local_entry: false,
+            closed: None,
         };
         manager.reader_if_present()?;
         Ok(manager)
@@ -443,6 +494,7 @@ impl RunManager {
         missing: &[String],
         auto_apply: bool,
     ) -> Result<StartResponse> {
+        self.check_open()?;
         crate::entry::validate_start_request(&request)?;
         if let CodeSource::WorkspacePackage {
             digest,
@@ -489,6 +541,7 @@ impl RunManager {
         }
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.check_open()?;
         let existing = tx.query_row(
             "SELECT record FROM runs WHERE start_key=?1",
             [&request.start_key],
@@ -661,14 +714,18 @@ impl RunManager {
         let Some(owner) = &self.stdio_owner else {
             return Ok(());
         };
-        let connection = self.reader_connection()?;
-        let mut query = connection.prepare(
+        // Serialize with starts that passed check_open inside their write transaction.
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut query = tx.prepare(
             "SELECT id FROM runs WHERE json_extract(record, '$.stdio_owner.pid') = ?1
              AND json_extract(record, '$.summary.status') IN ('accepted', 'running')",
         )?;
         let ids = query
             .query_map([owner.pid], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        tx.commit()?;
         let mut outcome = Ok(());
         for id in ids {
             let result = self.transition_lock(&id).and_then(|_transition| {
@@ -981,10 +1038,7 @@ impl RunManager {
     }
 
     pub(crate) fn reconcile_interruption(&self, run_id: &str) -> Result<()> {
-        let vanished = self.read(run_id, |_, record| {
-            Ok((record.owner.is_none() && record.stdio_owner_exited())
-                || (!terminal(record.summary.status) && worker_vanished(record)))
-        })?;
+        let vanished = self.read(run_id, |_, record| Ok(needs_reconciliation(record)))?;
         if vanished {
             self.update(run_id, |_, _| Ok(()))?;
         } else {
@@ -1009,17 +1063,20 @@ impl RunManager {
         })
     }
 
-    pub(crate) fn worker_exited(&self, run_id: &str) -> Result<()> {
-        self.update(run_id, |tx, record| {
-            // A redundant worker can exit while the claimant is still alive.
-            if !terminal(record.summary.status)
-                && record.owner.as_ref().is_none_or(|owner| !owner.alive())
-            {
-                mark_interrupted(record);
-                append_lifecycle(tx, record)?;
-            }
-            Ok(())
+    pub(crate) fn worker_exited(&self, run_id: &str) -> Result<Option<Duration>> {
+        self.update(run_id, |_, record| {
+            Ok((record.owner.is_none() && !terminal(record.summary.status))
+                .then(|| Duration::from_millis(claim_remaining(record.accepted_ms, now_ms()))))
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_claim(&self, id: &str) -> Result<()> {
+        self.connection()?.execute(
+            "UPDATE runs SET record=json_set(record, '$.accepted_ms', 0) WHERE id=?1",
+            [id],
+        )?;
+        Ok(())
     }
 
     fn public_request(&self, record: &Record) -> Result<serde_json::Value> {
@@ -1444,9 +1501,19 @@ impl RunManager {
     }
 }
 
+fn claim_remaining(accepted: u64, now: u64) -> u64 {
+    let elapsed = now.saturating_sub(accepted);
+    (CLAIM_GRACE_MS + 1).saturating_sub(elapsed)
+}
+
+fn needs_reconciliation(record: &Record) -> bool {
+    (record.owner.is_none() && record.stdio_owner_exited())
+        || (!terminal(record.summary.status) && worker_vanished(record))
+}
+
 fn worker_vanished(record: &Record) -> bool {
     record.owner.as_ref().is_some_and(|owner| !owner.alive())
-        || (record.owner.is_none() && now_ms().saturating_sub(record.accepted_ms) > 30000)
+        || (record.owner.is_none() && claim_remaining(record.accepted_ms, now_ms()) == 0)
 }
 
 fn observe_interruption(record: &mut Record) -> bool {
@@ -1838,6 +1905,12 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclaimed_run_keeps_the_last_millisecond_of_grace() {
+        assert_eq!(claim_remaining(100, 100 + CLAIM_GRACE_MS), 1);
+        assert_eq!(claim_remaining(100, 101 + CLAIM_GRACE_MS), 0);
+    }
 
     #[test]
     fn authorization_is_applied_before_the_page_boundary() -> Result<()> {

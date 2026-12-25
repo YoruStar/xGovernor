@@ -238,6 +238,7 @@ pub async fn start(
     mut request: StartRequest,
     token: Option<&str>,
 ) -> Result<Value> {
+    service.manager.check_open()?;
     validate_start_request(&request)?;
     config.limits.validate_run_input(&request)?;
     let worktree = select_local_worktree(service, config, &request);
@@ -1051,6 +1052,7 @@ if (cg / 'cgroup.controllers').exists():
         fs::write(dir.join("execution.json"), json!({
             "states":[], "branches":[], "jobs":{"done":false}, "turn_jobs":["done"], "operations":{}
         }).to_string())?;
+        manager.expire_claim(id)?;
         manager.worker_exited(id)?;
         // A protected input inside the system mount makes every new probe fail.
         config.backends[0] = serde_json::from_value(default)?;
@@ -1130,6 +1132,55 @@ if (cg / 'cgroup.controllers').exists():
     }
 
     #[tokio::test]
+    async fn disconnect_fences_admission_and_supervisor_launch() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let reader = RunManager::open_read_only(path.join("runs"))?;
+        let (mut service, config, mut request) = e2b_fixture(path, "controlled-coding")?;
+        let closed = Arc::new(AtomicBool::new(false));
+        service.manager = service.manager.with_stdio_owner(closed.clone())?;
+        let mut admitted =
+            admitted_service_on_path(&service, &config, &request, Some(path.as_os_str())).await?;
+        let receipt = admitted.manager.start_run(request.clone())?;
+        let id = receipt.run_id.clone();
+        assert!(matches!(
+            reader.reap_disposition(&id)?,
+            crate::store::ReapDisposition::Active
+        ));
+        fs::write(&service.configuration, serde_json::to_vec(&config)?)?;
+        admitted.executable = "/bin/true".into();
+        // Replay the accepted row under an uncommitted writer. A read-only scan
+        // would see no owned run and finish before the pending commit.
+        let db = rusqlite::Connection::open(config.runs_dir.join("runs.sqlite"))?;
+        db.execute_batch(
+            "CREATE TEMP TABLE pending AS SELECT * FROM runs;
+             DELETE FROM runs;
+             BEGIN IMMEDIATE;
+             INSERT INTO runs SELECT * FROM pending;",
+        )?;
+        request.start_key = "late".into();
+        let late = admitted.manager.clone();
+        let start = std::thread::spawn(move || late.start_run(request));
+        closed.store(true, Ordering::Release);
+        let entry = service.manager.clone();
+        let cancel = std::thread::spawn(move || entry.cancel_stdio_runs());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!cancel.is_finished());
+        db.execute_batch("COMMIT")?;
+        cancel.join().unwrap()?;
+        assert!(start.join().unwrap().is_err());
+        assert!(admitted.spawn_accepted(receipt).is_err());
+        assert!(admitted.manager.try_claim(&id)?.is_none());
+        let run = reader.result_run(ResultRequest { run_id: id })?.run;
+        assert_eq!(run.status, RunStatus::Cancelled);
+        assert_eq!(run.cleanup, CleanupStatus::Complete);
+
+        assert!(reader.find_start("late")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn reap_updates_cleanup_without_repeating_the_failed_terminal() -> Result<()> {
         use orchestration_contract::execution::{MutationContext, ReclaimRunRequest};
 
@@ -1141,6 +1192,11 @@ if (cg / 'cgroup.controllers').exists():
             .manager;
         let id = manager.start_run(request.clone())?.run_id;
         manager.claim(&id)?;
+        let dir = manager.run_directory(&id)?;
+        fs::write(dir.join("backend.sqlite"), b"initializing")?;
+        assert_eq!(reap(&config).await?["runs"], json!([]));
+        assert!(!dir.join("execution.lock").exists());
+        fs::remove_file(dir.join("backend.sqlite"))?;
         let kind = Some(BackendKind::E2b);
         let backend = open_run_backend(&manager, &config, &id, kind, &request, false, None).await?;
         backend

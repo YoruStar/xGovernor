@@ -2180,8 +2180,18 @@ mod tests {
             },
             &manager,
         );
-        let id = manager.start_run(test_request("fixture"))?.run_id;
+        let request = test_request("fixture");
+        let id = manager.start_run(request.clone())?.run_id;
+        assert_eq!(manager.start_run(request)?.run_id, id);
+        assert!(manager.worker_exited(&id)?.is_some());
         let dir = manager.run_directory(&id)?;
+        let runtime = dir.join("opencode-abc123");
+        let create = || std::fs::DirBuilder::new().mode(0o700).create(&runtime);
+        create()?;
+        std::fs::create_dir(dir.join("worktree"))?;
+        crate::entry::reap(&config).await?;
+        assert_eq!(manager.poll_run_status(&id)?, RunStatus::Accepted);
+        assert!(runtime.is_dir() && !dir.join("execution.lock").exists());
         let mut worker = Worker::new(
             &manager,
             &config,
@@ -2190,18 +2200,46 @@ mod tests {
             &id,
             dir.clone(),
         );
+        assert!(manager.worker_exited(&id)?.is_none());
+        crate::entry::reap(&config).await?;
+        assert!(runtime.is_dir() && !dir.join("execution.lock").exists());
+        std::fs::remove_dir(dir.join("worktree"))?;
         let lock = orchestration_backend_own::lock_run(&dir)?.unwrap();
-        let runtime = dir.join("opencode-abc123");
-        let create = || std::fs::DirBuilder::new().mode(0o700).create(&runtime);
-        create()?;
         assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
         assert!(!runtime.exists());
         create()?;
+        drop(lock);
+        manager.cancel_run(CancelRequest {
+            run_id: id.clone(),
+            reason: "stop".into(),
+        })?;
+        manager.worker_exited(&id)?;
         crate::entry::reap(&config).await?;
         assert!(runtime.is_dir());
+        let lock = orchestration_backend_own::lock_run(&dir)?.unwrap();
+        manager.finish(&id, RunStatus::Cancelled, CleanupStatus::Complete, None)?;
+        manager.worker_exited(&id)?;
+        crate::entry::reap(&config).await?;
+        assert!(runtime.is_dir());
+        assert_eq!(manager.poll_run_status(&id)?, RunStatus::Cancelled);
         drop(lock);
         crate::entry::reap(&config).await?;
         assert!(!runtime.exists());
+        let page = manager.status_run(StatusRequest {
+            run_id: id.clone(),
+            after_sequence: 0,
+            limit: 10,
+        })?;
+        let statuses: Vec<_> = page
+            .events
+            .into_iter()
+            .filter_map(|row| match row.event {
+                EventPayload::Lifecycle { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect();
+        use RunStatus::*;
+        assert_eq!(statuses, [Accepted, Running, Cancelling, Cancelled]);
         Ok(())
     }
 
@@ -3131,7 +3169,13 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             configuration: root.path().join("config"),
             executable: "false".into(),
         };
-        service.supervise_worker(&run_id).await?;
+        // Exercise the supervisor's last wait without sleeping for the entire grace period.
+        let accepted = crate::store::now_ms() - crate::store::CLAIM_GRACE_MS + 100;
+        rusqlite::Connection::open(root.path().join("runs.sqlite"))?.execute(
+            "UPDATE runs SET record=json_set(record, '$.accepted_ms', ?1) WHERE id=?2",
+            rusqlite::params![accepted, run_id],
+        )?;
+        tokio::time::timeout(Duration::from_secs(3), service.supervise_worker(&run_id)).await??;
         service.supervise_worker(&run_id).await?;
         let reader = RunManager::open_read_only(root.path())?;
         let page = reader.status_run(StatusRequest {
@@ -3569,6 +3613,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 }
                 worker.persist().await?;
                 let usage = if interrupted {
+                    manager.expire_claim(&id)?;
                     manager.worker_exited(&id)?;
                     reconcile_interrupted_usage(&manager, &config, backend.clone(), &id).await?
                 } else {
@@ -3674,7 +3719,8 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 .unwrap()
         };
 
-        manager.reconcile_interruption(&run_id)?;
+        assert!(manager.worker_exited(&run_id)?.is_none());
+        assert_eq!(manager.poll_run_status(&run_id)?, RunStatus::Interrupted);
         for _ in 0..2 {
             crate::store::atomic_json(&journal_path, &initial)?;
             let usage =

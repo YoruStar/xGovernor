@@ -426,7 +426,7 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         .spawn()
         .unwrap();
     writeln!(
-        stdio.stdin.take().unwrap(),
+        stdio.stdin.as_mut().unwrap(),
         "{}",
         json!({
             "jsonrpc":"2.0", "id":1, "method":"tools/call",
@@ -439,9 +439,14 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         })
     )
     .unwrap();
-    let output = stdio.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    use std::io::{BufRead, BufReader};
+    let mut line = String::new();
+    BufReader::new(stdio.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    drop(stdio.stdin.take());
+    assert!(stdio.wait().unwrap().success());
     assert_eq!(response["result"]["isError"], false, "{response}");
     let mcp = &response["result"]["structuredContent"]["result"];
     assert_eq!(cli["status"], "accepted");

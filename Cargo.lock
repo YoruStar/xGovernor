@@ -1145,6 +1145,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
+ "libc",
  "orchestration-contract",
  "orchestration-mcp",
  "orchestration-run-manager",
@@ -1182,6 +1183,7 @@ name = "orchestration-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "orchestration-contract",
  "orchestration-query",
  "serde",

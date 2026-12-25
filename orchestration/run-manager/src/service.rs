@@ -4,6 +4,7 @@ use orchestration_contract::run::*;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub struct Service {
     pub manager: RunManager,
@@ -24,7 +25,17 @@ impl Service {
             .arg(run_id)
             .status()
             .await;
-        self.manager.worker_exited(run_id)?;
+        // Allow one final recheck across clock rounding, but bound wall-clock rollback.
+        let deadline = Instant::now()
+            + Duration::from_millis(crate::store::CLAIM_GRACE_MS)
+            + Duration::from_secs(1);
+        while let Some(remaining) = self.manager.worker_exited(run_id)? {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            if budget.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(budget)).await;
+        }
         exit?;
         Ok(())
     }
@@ -56,6 +67,7 @@ impl Service {
                     Ok(())
                 });
             }
+            self.manager.check_open()?;
             let child = command.spawn()?;
             std::thread::spawn(move || {
                 let mut child = child;

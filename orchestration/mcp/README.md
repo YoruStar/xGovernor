@@ -1,6 +1,6 @@
 # 运行 MCP 适配器
 
-`orchestration-mcp` 通过经典 MCP JSON-RPC stdio 暴露 `run_status`、`run_cancel`、`run_result`、`run_follow`、`xg_go_command` 和 `run_list`。它本身不包含运行引擎或存储。CLI 的 `xg-go mcp` 入口构造 `McpServer::new(client)`，并在带缓冲的 stdin 和 stdout 上调用 `serve`；诊断输出一律写到 stderr。
+`orchestration-mcp` 通过经典 MCP JSON-RPC stdio 暴露 `run_status`、`run_cancel`、`run_result`、`run_follow`、`xg_go_command` 和 `run_list`。它本身不包含运行引擎或存储。本机 `xg-go mcp` 分别用独立线程读取 stdin、处理请求和写入 stdout。诊断输出一律写到 stderr。
 
 使用 `xg_go_command` 发起运行，在 `command` 中传入目标描述与选项。启动请求还接受 `start_key`、`content`、`code_source`、`config`、`algorithm_parameters`、`prompt_profile` 和 `source_session`。
 

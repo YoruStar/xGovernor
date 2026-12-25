@@ -21,7 +21,8 @@ pub async fn command(
     if command.action.is_some() {
         return Ok((command.query(entry).await?, false));
     }
-    let (request, token) = command.request(&entry.config, hint)?;
+    let (request, token) =
+        command.request_for(&entry.config, hint, Some(&entry.service.manager))?;
     let auto = orchestration_mcp::query::auto_follow(&request.config.algorithm.namespace);
     let mut response = start(
         &entry.service,

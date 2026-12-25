@@ -31,9 +31,14 @@ fn failure() -> Failure {
 impl RunClient for &LocalClient {
     async fn command(
         &self,
-        _: &str,
+        text: &str,
         fields: serde_json::Map<String, Value>,
     ) -> Result<Value, String> {
+        if text == "wait for observation to stop" {
+            while self.polls.load(Ordering::SeqCst) != 2 {
+                tokio::task::yield_now().await;
+            }
+        }
         Ok(Value::Object(fields))
     }
 
@@ -42,6 +47,17 @@ impl RunClient for &LocalClient {
     }
 
     async fn status(&self, request: StatusRequest) -> Result<StatusPage, String> {
+        if request.run_id == "watch" {
+            struct Observation<'a>(&'a AtomicUsize);
+            impl Drop for Observation<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            let _watch = Observation(&self.polls);
+            std::future::pending::<()>().await;
+        }
         let status = |mut page: StatusResponse| {
             if page.run.status == RunStatus::Failed {
                 page.run = orchestration_mcp::query::summary(&page.run, Some(&failure()));
@@ -402,12 +418,22 @@ async fn stdio_sends_the_whole_tree_before_the_unchanged_follow_reply() {
     let plain = call.to_string();
     call["params"]["_meta"] = json!({"progressToken":"watch"});
     let input = format!("{init}\n{plain}\n{call}\n");
-    let mut output = Vec::new();
-    server.serve(input.as_bytes(), &mut output).await.unwrap();
-    let messages: Vec<Value> = serde_json::Deserializer::from_slice(&output)
-        .into_iter()
-        .collect::<Result<_, _>>()
-        .unwrap();
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (entry, caller) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(entry);
+    let (responses, mut requests) = tokio::io::split(caller);
+    let (served, messages) = tokio::join!(server.serve(BufReader::new(reader), writer), async {
+        requests.write_all(input.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(responses).lines();
+        let mut messages: Vec<Value> = Vec::new();
+        for _ in 0..4 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            messages.push(serde_json::from_str(&line).unwrap());
+        }
+        requests.shutdown().await.unwrap();
+        messages
+    });
+    served.unwrap();
     let [_, reply, frame, last] = messages.as_slice() else {
         panic!("expected one notification across two calls")
     };
@@ -425,4 +451,66 @@ async fn stdio_sends_the_whole_tree_before_the_unchanged_follow_reply() {
     assert!(a.contains("↖ b") && a.contains('◆'));
     assert!(b.starts_with("└─ b") && b.contains('◇'));
     assert_eq!(reply, last);
+}
+
+#[tokio::test]
+async fn cancellation_bypasses_a_busy_dispatcher_and_stops_only_matching_follows() {
+    let (client, _) = follow_client();
+    let server = McpServer::new(&client);
+    let (mut input, requests, mut replies) = orchestration_mcp::transport::channel();
+    let follow = |id| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"run_follow","arguments":{"run_id":"watch","after_sequence":0}
+        }})
+    };
+    let cancel = |id| {
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":id}})
+    };
+    let mut send = |msg: Value| input.receive(msg.to_string().as_bytes());
+    send(follow(1));
+    send(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"xg_go_command","arguments":{"command":"wait for observation to stop"}
+        }}),
+    );
+    send(follow(3));
+    let check = async {
+        while client.polls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        send(cancel(3));
+        send(cancel(1));
+        send(json!({"jsonrpc":"2.0","id":4,"method":"ping"}));
+        assert_eq!(replies.recv().await.unwrap()["id"], 2);
+        assert_eq!(replies.recv().await.unwrap()["id"], 4);
+        assert_eq!(client.polls.load(Ordering::SeqCst), 2);
+    };
+    tokio::select! {
+        _ = server.dispatch_requests(requests) => panic!("dispatcher stopped"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(2), check) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn eof_wins_over_full_response_and_request_queues() {
+    use tokio::io::AsyncWriteExt;
+    let (client, _) = follow_client();
+    let server = McpServer::new(&client);
+    let (input, mut caller) = tokio::io::duplex(256);
+    let (output, _unread) = tokio::io::duplex(1);
+    let serve = server.serve(BufReader::new(input), output);
+    let send = async {
+        let ping = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        for _ in 0..100 {
+            caller.write_all(ping).await.unwrap();
+            caller.write_all(b"bad json\n").await.unwrap();
+        }
+        caller.shutdown().await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(serve, send).0.unwrap();
+    })
+    .await
+    .unwrap();
 }
