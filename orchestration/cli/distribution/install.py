@@ -357,11 +357,15 @@ def clean_account_lock(prefix, retained):
             directory = os.fstat(parent)
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, "rb") as lock:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
                     return
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(fd)
+                if info.st_uid != os.geteuid() or info.st_nlink != 1:
+                    return
                 marker = lock.read(8192)
+                if len(marker) != info.st_size:
+                    return
                 created = marker == lock_marker(prefix, info, directory)
                 if not created and marker != lock_marker(prefix, info):
                     return

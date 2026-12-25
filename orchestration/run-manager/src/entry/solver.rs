@@ -108,7 +108,7 @@ pub(super) async fn verify(identity: &SolverIdentity) -> Result<()> {
 }
 
 async fn admit_installation(identity: &SolverIdentity) -> Result<AdmittedExecutable> {
-    let adapter = runtime(identity, None, &Default::default(), None);
+    let adapter = runtime(identity, None, None, None);
     let probe = adapter
         .executable_probe()
         .map_err(|error| RunError::new(RunErrorCode::BackendUnavailable, format!("{error:?}")))?;
@@ -145,13 +145,24 @@ fn agent_error(input: String) -> String {
     crate::redaction::text(input, &secrets)
 }
 
+fn opencode_agent(executable: &Path, package: Option<&Path>) -> OpenCodeAgent {
+    // A custom configuration can point at a different installation.
+    let owner = package.and_then(|path| {
+        let prefix = path.canonicalize().ok()?;
+        let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+        let manifest = prefix.join("deployment.json").symlink_metadata().ok()?;
+        (manifest.is_file() && exe.parent() == Some(&prefix.join("bin"))).then_some(prefix)
+    });
+    OpenCodeAgent::new(executable).with_account_lock_owner(owner)
+}
+
 pub(super) fn runtime(
     identity: &SolverIdentity,
     run_directory: Option<&Path>,
-    limits: &crate::limits::Limits,
+    config: Option<&Configuration>,
     run: Option<&orchestration_contract::run::RunConfig>,
 ) -> Arc<dyn AgentRuntime> {
-    let limits = limits.agent();
+    let limits = config.map(|c| c.limits.agent()).unwrap_or_default();
     let effective = limits.with_tool_environment(|name| std::env::var_os(name));
     let search_entries = effective.as_ref().ok().and_then(|l| l.search_entries);
     let tools = effective
@@ -179,7 +190,8 @@ pub(super) fn runtime(
                 .into_iter()
                 .flat_map(|r| r.values())
                 .filter_map(|role| role["model"].as_str());
-            let mut agent = OpenCodeAgent::new(&identity.executable)
+            let package = config.and_then(|c| c.package_directory.as_deref());
+            let mut agent = opencode_agent(&identity.executable, package)
                 .with_role_models(models)
                 .with_search_entries(search_entries);
             if let Some(model) = run.and_then(|run| run.opencode_model.as_ref()) {
@@ -202,6 +214,102 @@ pub(super) fn runtime(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn uninstall_only_removes_its_own_runtime_account_lock() -> Result<()> {
+        use platform_agent_acp::AcpAgent;
+        use std::{os::unix::fs::symlink, process::Command};
+
+        // Isolate the adapter's XDG lookup from other tests and the user's account.
+        if let Some(package) = std::env::var_os("XG_TEST_LOCK_PREFIX") {
+            let fixture = std::env::current_exe()?.with_file_name("opencode");
+            let agent = opencode_agent(&fixture, Some(Path::new(&package))).with_wrapper(fixture);
+            let cwd = std::env::current_dir()?;
+            drop(agent.prepare(&cwd, "test", "worktree").await.unwrap());
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let prefix = root.join("安装");
+        fs::create_dir_all(prefix.join("bin"))?;
+        let manifest = prefix.join("deployment.json");
+        fs::write(&manifest, "{}")?;
+        let binary = prefix.join("bin/xg-go-native");
+        let test = std::env::current_exe()?;
+        if fs::hard_link(&test, &binary).is_err() {
+            fs::copy(test, &binary)?;
+        }
+        let orchestration = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let fixture = prefix.join("bin/opencode");
+        fs::copy(
+            orchestration.join("../platform/tests/compat/tests/fixtures/native.py"),
+            &fixture,
+        )?;
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700))?;
+        let prepare = |package: &Path| -> Result<()> {
+            assert!(Command::new(&binary)
+                .current_dir(&root)
+                .args([
+                    "--exact",
+                    "entry::solver::tests::uninstall_only_removes_its_own_runtime_account_lock"
+                ])
+                .env("XDG_DATA_HOME", &root)
+                .env("XG_TEST_LOCK_PREFIX", package)
+                .status()?
+                .success());
+            Ok(())
+        };
+        let clean = |installation: &Path| -> Result<()> {
+            assert!(Command::new("python3")
+                .current_dir(orchestration.join("cli/distribution"))
+                .args([
+                    "-B",
+                    "-c",
+                    "import install, sys; install.clean_account_lock(sys.argv[1], {})"
+                ])
+                .arg(installation)
+                .env("XDG_DATA_HOME", &root)
+                .status()?
+                .success());
+            Ok(())
+        };
+
+        let folder = root.join("xg-go/opencode");
+        let lock = folder.join("auth.lock");
+        let other = root.join("other");
+        fs::create_dir(&other)?;
+        fs::write(other.join("deployment.json"), "{}")?;
+        symlink(&prefix, root.join("alias"))?;
+        prepare(Path::new("./alias/bin/../"))?;
+        clean(&other)?;
+        assert!(lock.is_file());
+        clean(&prefix)?;
+        assert!(!folder.exists());
+
+        fs::create_dir(&folder)?;
+        prepare(&prefix)?;
+        assert!(lock.is_file());
+        clean(&prefix)?;
+        assert!(folder.is_dir() && !lock.exists());
+
+        prepare(&other)?;
+        assert!(fs::read(&lock)?.is_empty());
+        for contents in ["", "user lock"] {
+            fs::write(&lock, contents)?;
+            prepare(&prefix)?;
+            assert_eq!(fs::read_to_string(&lock)?, contents);
+            clean(&prefix)?;
+            assert_eq!(fs::read_to_string(&lock)?, contents);
+        }
+
+        fs::remove_file(&lock)?;
+        fs::remove_file(&manifest)?;
+        symlink(other.join("deployment.json"), manifest)?;
+        prepare(&prefix)?;
+        assert!(fs::read(&lock)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn selection_prefers_override_then_config_then_available_default() -> Result<()> {

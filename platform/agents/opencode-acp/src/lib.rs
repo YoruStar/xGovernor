@@ -10,8 +10,8 @@ use rustix::fs::{accessat, Access, AtFlags, CWD};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
-    fs::{DirBuilder, File, OpenOptions},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    fs::{DirBuilder, File},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Instant,
@@ -27,6 +27,7 @@ pub const MIN_OPENCODE_VERSION: &str = "2.3.0";
 pub struct OpenCodeAgent {
     executable: PathBuf,
     run_directory: Option<PathBuf>,
+    account_lock_owner: Option<PathBuf>,
     wrapper: Option<PathBuf>,
     model: Option<ModelSelection>,
     providers: BTreeSet<String>,
@@ -91,26 +92,76 @@ fn private_opencode_command(executable: &Path, root: &Path) -> Command {
     command
 }
 
-async fn lock_user_opencode(data_dir: &Path) -> Result<File, RuntimeError> {
-    let directory = data_dir.join("opencode");
+fn open_account_lock(data_dir: &Path, owner: Option<&Path>) -> std::io::Result<File> {
+    for _ in 0..3 {
+        match try_account_lock(data_dir, owner) {
+            Ok(Some(lock)) => return Ok(lock),
+            Ok(None) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other("Account lock changed repeatedly"))
+}
+
+fn try_account_lock(data_dir: &Path, owner: Option<&Path>) -> std::io::Result<Option<File>> {
+    use rustix::fs::{fstat, mkdirat, openat, statat, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data_dir)?;
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let data = openat(CWD, data_dir, directory, Mode::empty())?;
+    let created_directory = match mkdirat(&data, "opencode", Mode::RWXU) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let parent = File::from(openat(&data, "opencode", directory, Mode::empty())?);
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let (fd, created) = match openat(
+        &parent,
+        "auth.lock",
+        flags | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(fd) => (fd, true),
+        Err(Errno::EXIST) => (openat(&parent, "auth.lock", flags, Mode::empty())?, false),
+        Err(error) => return Err(error.into()),
+    };
+    let lock = File::from(fd);
+    let info = fstat(&lock)?;
+    if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile {
+        return Err(std::io::Error::other("Expected a regular account lock"));
+    }
+    lock.lock()?;
+    // Uninstall may have removed the lock while we waited for it.
+    let current = statat(&parent, "auth.lock", AtFlags::SYMLINK_NOFOLLOW)?;
+    if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino) {
+        return Ok(None);
+    }
+    if let Some(prefix) = owner.filter(|_| created).and_then(Path::to_str) {
+        let dir = parent.metadata()?;
+        let marker = json!({
+            "created_directory": created_directory.then_some([dir.dev(), dir.ino()]),
+            "lock": [info.st_dev, info.st_ino],
+            "xg-go": prefix,
+        });
+        serde_json::to_writer(&lock, &marker)?;
+    }
+    Ok(Some(lock))
+}
+
+async fn lock_user_opencode(data_dir: &Path, owner: Option<&Path>) -> Result<File, RuntimeError> {
+    let data_dir = data_dir.to_owned();
+    let owner = owner.map(Path::to_owned);
     let lock_error = || failure("Cannot lock user OpenCode configuration and credentials");
-    tokio::task::spawn_blocking(move || {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(directory.join("auth.lock"))?;
-        lock.lock()?;
-        Ok::<_, std::io::Error>(lock)
-    })
-    .await
-    .map_err(|_| lock_error())?
-    .map_err(|_| lock_error())
+    tokio::task::spawn_blocking(move || open_account_lock(&data_dir, owner.as_deref()))
+        .await
+        .map_err(|_| lock_error())?
+        .map_err(|_| lock_error())
 }
 
 async fn export_login(
@@ -159,6 +210,7 @@ async fn import_credentials(
     executable: &Path,
     root: &Path,
     data_dir: &Path,
+    account_lock_owner: Option<&Path>,
     selected_provider: Option<&str>,
     providers: &BTreeSet<String>,
 ) -> Result<Option<PathBuf>, RuntimeError> {
@@ -174,7 +226,7 @@ async fn import_credentials(
         command
     };
     // Standalone reads share the user's OpenCode state across branches and xg-go workers.
-    let account_lock = lock_user_opencode(data_dir).await?;
+    let account_lock = lock_user_opencode(data_dir, account_lock_owner).await?;
     let deadline = Instant::now() + STANDALONE_TIMEOUT;
     let (status, config, _) = run_standalone(
         user_command().args(["api", "GET", "/api/config", "--standalone"]),
@@ -339,12 +391,20 @@ impl OpenCodeAgent {
         Self {
             executable: executable.into(),
             run_directory: None,
+            account_lock_owner: None,
             wrapper: None,
             model: None,
             providers: BTreeSet::new(),
             search_entries: None,
         }
     }
+
+    /// Only a newly created account lock can be attributed to this installation.
+    pub fn with_account_lock_owner(mut self, prefix: Option<PathBuf>) -> Self {
+        self.account_lock_owner = prefix;
+        self
+    }
+
     pub fn with_wrapper(mut self, path: PathBuf) -> Self {
         self.wrapper = Some(path);
         self
@@ -397,8 +457,6 @@ impl OpenCodeAgent {
 
     /// Remove private runtime directories once the caller holds the run lock.
     pub fn reap_run_directory(directory: &Path) -> std::io::Result<usize> {
-        use std::os::unix::fs::MetadataExt;
-
         let owner = directory.metadata()?.uid();
         let mut removed = 0;
         for entry in directory.read_dir()? {
@@ -482,6 +540,7 @@ impl platform_agent_acp::AcpAgent for OpenCodeAgent {
             &executable,
             root.path(),
             &data_dir,
+            self.account_lock_owner.as_deref(),
             self.model.as_ref().map(|model| model.provider.as_str()),
             &self.providers,
         )
@@ -639,6 +698,7 @@ esac
             &command,
             root.path(),
             account.path(),
+            None,
             selected,
             &agent.providers,
         )

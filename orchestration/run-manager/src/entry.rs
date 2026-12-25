@@ -440,7 +440,7 @@ pub async fn reconcile_usage(
             &assembly::deployment_db(),
             run_id,
             assembly::OWN_BACKEND_OWNER,
-            solver::runtime(&identity, None, &config.limits, None),
+            solver::runtime(&identity, None, Some(config), None),
             lock,
         )?;
         return crate::worker::reconcile_interrupted_usage(
