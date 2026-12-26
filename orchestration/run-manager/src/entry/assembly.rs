@@ -82,7 +82,7 @@ pub(super) async fn assemble(
     let runtime = solver::runtime(
         identity,
         (resolve_files && identity.kind.uses_run_directory(descriptor.kind)).then_some(directory),
-        &config.limits,
+        Some(config),
         Some(run_config),
     );
     let owner = OWN_BACKEND_OWNER.into();
@@ -338,7 +338,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 &db,
                 id,
                 OWN_BACKEND_OWNER,
-                solver::runtime(&local_solver, Some(&path), &config.limits, None),
+                solver::runtime(&local_solver, Some(&path), Some(config), None),
             )
             .await
             {
@@ -372,7 +372,7 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                     OWN_BACKEND_OWNER,
                     descriptor,
                     provider.clone(),
-                    solver::runtime(&local_solver, None, &config.limits, None),
+                    solver::runtime(&local_solver, None, Some(config), None),
                 )
                 .await
                 {

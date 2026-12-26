@@ -77,8 +77,10 @@ def host_root(target):
 
 
 def lock_marker(prefix, info, directory=None):
-    return json_bytes({"xg-go": str(prefix), "lock": [info.st_dev, info.st_ino],
-                       "created_directory": [directory.st_dev, directory.st_ino] if directory else None})
+    owner = {"xg-go": str(prefix), "lock": [info.st_dev, info.st_ino],
+             "created_directory": [directory.st_dev, directory.st_ino] if directory else None}
+    # Match the OpenCode runtime's compact UTF-8 JSON in key order.
+    return json.dumps(owner, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 @contextmanager
