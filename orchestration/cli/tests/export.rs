@@ -207,7 +207,7 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
         json!({
             "format": "urn:xgovernor:run-record:1",
             "run": state, "request": projection("config.json")?, "usage": projection("usage.json")?,
-            "result": projection("result.json")?, "failure": failure, "events": events,
+            "result": projection("result.json")?, "failure": failure, "last_model_error":null, "events": events,
             "selection": projection("selection.json")?, "patch": result_patch, "patch_view": patch_view,
             "cleanup": projection("cleanup.json")?,
             "omitted": [{"artifact_id":"workspace.tar","bytes":7,"reason":"binary"}],
@@ -258,8 +258,10 @@ fn exports_committed_records_without_mutating_projections() -> orchestration_run
     fs::write(directory.join("config.json"), b"{broken")?;
     let refused = export("invalid.json")?;
     assert!(!refused.status.success());
-    let unsupported = format!("Unsupported run record ({run_id})");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains(&unsupported));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stdout)?["error"]["code"],
+        "internal"
+    );
     Ok(())
 }
 
@@ -442,6 +444,24 @@ fn terminal_queries_and_follow_agree_over_cli_and_stdio() -> orchestration_run_m
         .stdout(Stdio::piped())
         .spawn()?;
     let mut replies = BufReader::new(server.stdout.take().unwrap()).lines();
+    let failed = command().args(["result", "missing"]).output()?;
+    assert_eq!(failed.status.code(), Some(1));
+    let body: Value = serde_json::from_slice(&failed.stdout)?;
+    assert_eq!(body["error"]["code"], "run_not_found");
+    writeln!(
+        server.stdin.as_mut().unwrap(),
+        "{}",
+        json!({
+            "jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{"name":"run_result","arguments":{"run_id":"missing"}}
+        })
+    )?;
+    let response: Value = serde_json::from_str(&replies.next().unwrap()?)?;
+    assert!(response.get("error").is_none());
+    let rejected = &response["result"];
+    assert_eq!(rejected["isError"], true);
+    assert_eq!(rejected["structuredContent"], body);
+    assert_eq!(rejected["content"][0]["text"], body["error"]["message"]);
     let mut cursor = Value::Null;
     let mut report = Value::Null;
     for (index, verb) in ["status", "result", "follow", "result", "follow"]
@@ -465,6 +485,10 @@ fn terminal_queries_and_follow_agree_over_cli_and_stdio() -> orchestration_run_m
         let value = &reply["structuredContent"]["result"];
         if verb == "follow" {
             assert_eq!(value["terminal"], true);
+            assert_eq!(value["status"], "completed");
+            if !selection.exists() {
+                assert_eq!(value["failure"]["code"], "artifact_missing");
+            }
             assert_eq!(value["next_sequence"], cursor);
             assert_eq!(value["finished"], report);
         } else {

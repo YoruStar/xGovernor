@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use orchestration_contract::run::RunError;
 use orchestration_run_manager::{
     config::{installed_algorithms, Configuration},
-    entry::command::Command,
+    entry::{command::Command, public_error},
     service::Service,
     Result, RunManager,
 };
@@ -33,6 +33,20 @@ fn run_words(
 }
 
 impl Arguments {
+    fn managed(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Run { .. }
+                | Action::Status(_)
+                | Action::Result(_)
+                | Action::Cancel(_)
+                | Action::List { ids: false, .. }
+                | Action::Export { .. }
+                | Action::Reap
+                | Action::ReconcileUsage { .. }
+        )
+    }
+
     fn normalize_output_flags(&mut self) {
         let words = match &mut self.action {
             Action::Run { direct, detach, .. } => {
@@ -69,6 +83,7 @@ async fn main() {
     let mut args = Arguments::parse();
     args.normalize_output_flags();
     let human = !args.json && std::io::stdout().is_terminal();
+    let managed = args.managed();
     let setup = matches!(args.action, Action::Setup);
     if let Err(error) = run(args, human).await {
         if setup {
@@ -83,25 +98,25 @@ async fn main() {
             );
             std::process::exit(1);
         }
-        eprintln!(
-            "{}",
-            error.downcast_ref::<RunError>().map_or_else(
-                || error.to_string(),
-                |error| {
-                    if human {
-                        output::first_line(&error.message)
-                    } else {
-                        error.json()
-                    }
-                }
-            )
-        );
+        if managed {
+            let public = error
+                .downcast::<RunError>()
+                .map(|e| *e)
+                .unwrap_or_else(|_| RunError::internal());
+            if human {
+                eprintln!("{}", output::first_line(&public.message));
+            } else {
+                println!("{}", serde_json::json!({"error": public}));
+            }
+        } else {
+            eprintln!("{}", error);
+        }
         std::process::exit(1);
     }
 }
 
-async fn run(args: Arguments, human: bool) -> Result<()> {
-    let path = match args.config {
+async fn run(mut args: Arguments, human: bool) -> Result<()> {
+    let path = match args.config.take() {
         Some(path) => path,
         None => {
             let home = std::env::var_os("HOME")
@@ -129,6 +144,20 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         return Ok(());
     }
     let config = config?;
+    if args.managed() {
+        return run_configured(args, human, config_path, config.clone())
+            .await
+            .map_err(|error| public_error(&config, error).into());
+    }
+    run_configured(args, human, config_path, config).await
+}
+
+async fn run_configured(
+    args: Arguments,
+    human: bool,
+    config_path: PathBuf,
+    config: Configuration,
+) -> Result<()> {
     let setup_script = config
         .package_directory
         .as_ref()
@@ -273,7 +302,8 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         } => {
             let mut command = if let Some(path) = request {
                 let wire =
-                    serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)?;
+                    serde_json::from_slice::<orchestration_mcp::UniqueJson>(&std::fs::read(path)?)
+                        .map_err(|_| orchestration_mcp::query::invalid("invalid request JSON"))?;
                 Command::file(wire.0)?
             } else {
                 run_words(direct, prompt_profile, preset)?
@@ -414,7 +444,7 @@ mod tests {
         let repeated = format!("{text} --param branching=2");
         let error = Command::parse(&repeated, true).err().unwrap();
         assert_eq!(
-            error.downcast_ref::<RunError>().unwrap().code,
+            error.downcast_ref::<RunError>().unwrap().code(),
             orchestration_contract::run::RunErrorCode::InvalidRequest
         );
         let args =

@@ -82,7 +82,9 @@ impl RunManager {
             let patch_view = self.patch_metadata(record, patch_limit.into());
             let run = orchestration_query::summary(&record.summary, record.failure.as_ref());
             Ok(orchestration_query::StatusPage {
-                page: StatusResponse { usage: record.usage.clone(), run, patch_view, events, next_sequence, has_more },
+                page: StatusResponse {
+                    failure: record.failure.clone(), last_model_error: record.last_model_error.clone(),
+                    usage: record.usage.clone(), run, patch_view, events, next_sequence, has_more },
                 algorithm: record.request.config.algorithm.namespace.clone(),
                 agent: record.solver_agent.as_ref().map(|a| a.kind.command().into()),
             })
@@ -253,6 +255,7 @@ impl RunManager {
             "usage": usage,
             "result": result,
             "failure": failure,
+            "last_model_error": view.last_model_error,
             "last_sequence": last_sequence,
         });
         if state != previous {

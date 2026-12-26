@@ -553,7 +553,7 @@ mod tests {
         fn assert_mismatch(result: Result<impl Sized>) {
             let error = result.err().expect("approval must be rejected");
             assert_eq!(
-                error.downcast_ref::<RunError>().map(|error| error.code),
+                error.downcast_ref::<RunError>().map(|error| error.code()),
                 Some(RunErrorCode::WorkspaceApprovalMismatch)
             );
         }

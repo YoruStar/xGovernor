@@ -142,11 +142,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(value["omitted"][0], {"artifact_id": "selected.patch", "bytes": 25, "reason": "size_limit"})
 
     def test_record_follows_a_cursor(self):
+        path = self.runs / RUN / "state.json"
+        diagnostic = {"job_id": "j", "request_id": "req_1"}
+        path.write_text(json.dumps({**json.loads(path.read_text()), "record": {"last_model_error": diagnostic}}))
         self.start_server()
         status, body = self.get(f"/api/runs/{RUN}?after=2")
         self.assertEqual(status, 200)
         value = json.loads(body)
         self.assertEqual(value["format"], record.FORMAT)
+        self.assertEqual(value["last_model_error"], diagnostic)
         self.assertEqual([item["sequence"] for item in value["events"]], [3])
         self.assertEqual(value["omitted"], [{"artifact_id": "workspace.tar", "bytes": 10, "reason": "binary"}])
         self.assertIsNone(value["result"])

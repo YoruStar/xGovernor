@@ -6,7 +6,11 @@ use chrono::{DateTime, Utc};
 use orchestration_contract::run::PatchApplication::{self, Applied, Failed, NotAttempted};
 use orchestration_contract::{
     event::{EventPayload, RunEvent},
-    run::{PatchView, ResultRequest, RunStatus, RunSummary, StatusRequest, StatusResponse},
+    execution::Failure,
+    run::{
+        ModelErrorObservation, PatchView, ResultRequest, RunError, RunStatus, RunSummary,
+        StatusRequest, StatusResponse,
+    },
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -102,8 +106,10 @@ fn elapsed_clock(seconds: i64) -> String {
 
 #[derive(Serialize)]
 pub struct Update {
-    #[serde(skip)]
     pub status: RunStatus,
+    pub failure: Option<Failure>,
+    pub last_model_error: Option<ModelErrorObservation>,
+    pub result_error: Option<RunError>,
     pub text: String,
     pub state: String,
     pub frame: String,
@@ -761,6 +767,9 @@ impl Follow {
         lines.extend(finished.iter().cloned());
         Update {
             status: page.run.status,
+            failure: if terminal { page.failure.clone() } else { None },
+            last_model_error: page.last_model_error.clone(),
+            result_error: None,
             text: lines.join("\n"),
             frame,
             state,
@@ -797,7 +806,7 @@ impl Follow {
         run: &str,
         after: u64,
         settings: &Settings,
-    ) -> Result<(), String> {
+    ) -> Result<(), RunError> {
         if self.cursor == 0 && after >= u64::from(MAX_PAGE_SIZE) {
             if let Some(mut state) = client.follow_checkpoint(run, after, settings).await? {
                 state.compact = self.compact;
@@ -813,7 +822,7 @@ impl Follow {
         run: &str,
         after: Option<u64>,
         limit: u32,
-    ) -> Result<Update, String> {
+    ) -> Result<Update, RunError> {
         let page = self.next_update(client, run, after, limit, None).await?;
         Ok(self.with_report(page))
     }
@@ -825,11 +834,14 @@ impl Follow {
         mut after: Option<u64>,
         limit: u32,
         mut progress: Option<&mut dyn crate::Progress>,
-    ) -> Result<Update, String> {
+    ) -> Result<Update, RunError> {
         loop {
             let page = self.read_update(client, run, after, limit, None).await?;
             if let Some(progress) = &mut progress {
-                progress.send(self.tree(run, &page)).await?;
+                progress
+                    .send(self.tree(run, &page))
+                    .await
+                    .map_err(|_| RunError::internal())?;
             }
             if page.terminal || page.has_more || !page.text.is_empty() {
                 return Ok(page);
@@ -845,7 +857,7 @@ impl Follow {
         run: &str,
         after: Option<u64>,
         limit: u32,
-    ) -> Result<Update, String> {
+    ) -> Result<Update, RunError> {
         self.read_page_with_settings(client, run, after, limit, None)
             .await
     }
@@ -857,7 +869,7 @@ impl Follow {
         after: Option<u64>,
         limit: u32,
         settings: Option<Settings>,
-    ) -> Result<Update, String> {
+    ) -> Result<Update, RunError> {
         let page = self
             .read_update(client, run, after, limit, settings)
             .await?;
@@ -879,13 +891,21 @@ impl Follow {
         after: Option<u64>,
         limit: u32,
         settings: Option<Settings>,
-    ) -> Result<Update, String> {
+    ) -> Result<Update, RunError> {
         let mut page = self.progress(client, run, after, limit, settings).await?;
         if page.terminal {
             let request = ResultRequest { run_id: run.into() };
             let body = match crate::result::query(client, request).await {
-                Ok(entry) => entry["display"].as_str().unwrap().to_owned(),
-                Err(error) => crate::result::unavailable(client, run, page.status, &error),
+                Ok((result, display)) => {
+                    page.failure = result.failure;
+                    page.last_model_error = result.last_model_error;
+                    display
+                }
+                Err(error) => {
+                    let body = crate::result::unavailable(client, run, page.status, &error.message);
+                    page.result_error = Some(error);
+                    body
+                }
             };
             page.finished = Some(body);
         }
@@ -899,11 +919,11 @@ impl Follow {
         after: Option<u64>,
         limit: u32,
         settings: Option<Settings>,
-    ) -> Result<Update, String> {
-        crate::validate_page_size(limit).map_err(|error| error.json())?;
+    ) -> Result<Update, RunError> {
+        crate::validate_page_size(limit)?;
         let settings = match settings {
             Some(settings) => settings,
-            None => Settings::from_env()?,
+            None => Settings::from_env().map_err(crate::invalid)?,
         };
         self.resume(client, run, after.unwrap_or(u64::MAX), &settings)
             .await?;
@@ -929,7 +949,7 @@ impl Follow {
                 || after.is_some_and(|cursor| self.cursor > cursor)
             {
                 if after.is_some_and(|cursor| cursor > self.cursor) {
-                    return Err(crate::invalid("follow cursor is beyond the recorded run").json());
+                    return Err(crate::invalid("follow cursor is beyond the recorded run"));
                 }
                 let prefix = EventPrefix::ElapsedSince(self.first);
                 return Ok(self.render(&page, after, details, &settings, prefix));
@@ -941,8 +961,8 @@ impl Follow {
 pub async fn snapshot(
     client: &impl RunClient,
     mut request: StatusRequest,
-) -> Result<Value, String> {
-    let mut settings = Settings::from_env()?;
+) -> Result<Value, RunError> {
+    let mut settings = Settings::from_env().map_err(crate::invalid)?;
     settings.width = usize::MAX;
     let mut follow = Follow::default();
     follow
@@ -956,7 +976,7 @@ pub async fn snapshot(
         follow.project(page, None, &settings);
         if attached || !page.has_more {
             let update = follow.render(page, None, Vec::new(), &settings, EventPrefix::Sequence);
-            let mut value = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
+            let mut value = crate::encode(&entry);
             value["display"] = format!("run_id={}\n{}", page.run.run_id, update.text).into();
             return Ok(value);
         }
@@ -964,12 +984,12 @@ pub async fn snapshot(
     }
 }
 
-pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<Value, String> {
+pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<Value, RunError> {
     let after = request.after_sequence;
     let entry = client.status(request.clone()).await?;
     let page = &entry.page;
     let mut follow = Follow::default();
-    let settings = Settings::from_env()?;
+    let settings = Settings::from_env().map_err(crate::invalid)?;
     follow
         .resume(client, &request.run_id, after, &settings)
         .await?;
@@ -990,7 +1010,7 @@ pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<V
     }
     let details = follow.project(page, Some(after), &settings);
     let update = follow.render(page, Some(after), details, &settings, EventPrefix::Sequence);
-    let mut value = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
+    let mut value = crate::encode(&entry);
     let text = if update.text.is_empty() {
         &update.state
     } else {

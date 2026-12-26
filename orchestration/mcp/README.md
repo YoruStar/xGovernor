@@ -28,7 +28,11 @@
 
 对于 `status`、`list`、`cancel` 和 `result`，只需发送 `command`。实时跟随使用 `run_follow`。
 
-`run_status` 返回包含算法及已记录求解者 Agent 的快照。传入 `after_sequence` 或 `limit` 可分页读取事件；状态查询与实时跟随均从 `next_sequence` 续读。`status`、`follow` 和 `list` 默认每页 100 条（范围 1–1000）。调用 `run_list` 时初次不传参数，后续把 `next_cursor` 作为 `cursor` 传入继续翻页。调用 `run_cancel` 时可省略 `reason` 以记录用户主动取消，并检查返回的 `effective` 判断是否生效。结构化响应位于 `structuredContent.result`。无效查询参数会置 `isError` 并在文本内容中返回错误码 `invalid_request`。
+`run_status` 返回包含算法及已记录求解者 Agent 的快照。传入 `after_sequence` 或 `limit` 可分页读取事件；状态查询与实时跟随均从 `next_sequence` 续读。`status`、`follow` 和 `list` 默认每页 100 条（范围 1–1000）。调用 `run_list` 时初次不传参数，后续把 `next_cursor` 作为 `cursor` 传入继续翻页。调用 `run_cancel` 时可省略 `reason` 以记录用户主动取消，并检查返回的 `effective` 判断是否生效。调用成功时，`isError=false`，数据位于 `structuredContent.result`。
+
+未知工具或非对象形式的工具参数返回 JSON-RPC 错误 `-32602`。已识别工具的业务错误通过正常的 JSON-RPC `result` 返回，`isError=true`，`structuredContent.error` 包含[公共错误对象](../contract/README.md#公共错误)。例如，无效分页参数的错误码为 `invalid_request`。`content[].text` 供人阅读。工具列表只声明输入 Schema。
+
+查询到失败的运行仍属调用成功。读取 `run.status`、`failure` 和 `last_model_error`。`run_follow` 在页顶层返回 `status`。终态页从结果查询获取失败和模型诊断。读取结果失败时保留已取得的状态和游标，`result_error` 返回公共错误对象。
 
 应用层负责强制校验工作区确认与准入、对 `start_key` 去重、在返回运行 ID 前持久化受理记录、管理后台执行、确认取消以及返回带受控产物引用的摘要。本机 `xg-go mcp` 入口在 stdio 传输关闭时，会取消经由该连接启动的活跃运行。调用方提供运行客户端；测试客户端仅记录调用并返回回执，不执行实际任务。
 

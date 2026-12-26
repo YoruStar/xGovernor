@@ -351,6 +351,25 @@ pub struct ToolActivity {
     pub summary: String,
 }
 
+/// Algorithm notifications exclude host-only diagnostics and traces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireJobFailed {
+    pub failure: Failure,
+    pub usage: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_output: Option<String>,
+}
+
+impl From<JobFailed> for WireJobFailed {
+    fn from(job: JobFailed) -> Self {
+        Self {
+            failure: job.failure,
+            usage: job.usage,
+            partial_output: job.partial_output,
+        }
+    }
+}
+
 /// Publish receipt first, deduplicate by (job_id, sequence), exactly one terminal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
@@ -366,7 +385,7 @@ pub enum JobNotification {
     #[serde(rename = "host.job.completed")]
     Completed(JobEvent<JobCompleted>),
     #[serde(rename = "host.job.failed")]
-    Failed(JobEvent<JobFailed>),
+    Failed(JobEvent<WireJobFailed>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

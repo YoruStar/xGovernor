@@ -26,6 +26,18 @@ Linux 默认启用 [worktree 命令隔离](configuration.md#worktree-命令隔�
 
 如果启动或任务加载失败并提示缺少 Python 模块，先核对报错中的解释器路径，再用同一配置执行 `xg-go check`。例如缺少 `_sqlite3` 时，请换用支持 SQLite 的 Python 并重新安装 xg-go。已取得运行 ID 时，可用 `xg-go result RUN_ID` 查看失败原因。
 
+### 在脚本里处理错误
+
+运行命令使用 `--json` 或将标准输出重定向后，业务错误会以退出码 1 返回。以 `xg-go result RUN_ID --json` 查不到运行为例，标准输出为
+
+```json
+{"error":{"code":"run_not_found","category":"not_found","message":"run was not found","retryable":false,"request_id":null}}
+```
+
+如果启动返回 `start_incomplete`，任务已受理。用 `error.run_id` 查询进度，避免重复提交。完整的命令范围和退出码见 [CLI 说明](../orchestration/cli/README.md#errors)。
+
+查询成功时退出码为 0。先看 `run.status`，再看 `failure`。例如，任务完成后制品缺失，状态仍是 `completed`，`result` 的 `failure.code` 为 `artifact_missing`。某个分支的模型请求失败后，其他分支仍可能成功。可在状态、结果、导出记录和查看器中查看最近一次模型错误 `last_model_error`，用 `job_id` 定位作业。
+
 ### 选择求解算法
 
 希望各路从同一份代码独立尝试、使用同一份脚本评分时，选 BoN（Best-of-N）。希望根据上一轮结果继续改进时，选 MCTS。用 `xg-go algorithms` 列出已安装的算法。

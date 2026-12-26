@@ -115,7 +115,14 @@ can continue to show it as active. Updates such as cancellation reconcile the
 worker state before updating the run. See [scheduled cleanup](../../docs/configuration.md#定期回收).
 `xg-go reconcile-usage RUN_ID` also checks for interruption, then reconciles
 usage for an interrupted run under its run lock. Subsequent queries reflect the
-committed interruption.
+committed interruption. The usage response includes `failure` and
+`last_model_error` alongside the counters.
+
+Each failed model request is accounted once per job. The same transaction
+records `agent.job_usage` with `payload.data.model_error` and updates
+`last_model_error` in ledger order. The run outcome remains independent.
+The own backend persists the diagnostic in `backend.sqlite`. The algorithm
+receives only the existing `host.job.failed` fields.
 
 Workers disconnect stdio and start a new session. When launching inside a service
 manager, place the launcher/worker in a persistent unit separate from polling or

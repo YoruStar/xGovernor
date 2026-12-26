@@ -1439,12 +1439,14 @@ mod jobs {
                 } else {
                     self.poll_job_with_trace(&id).await
                 };
-                let (status, usage) = match state {
-                    Ok(Some(JobState::Completed(value))) => ("completed", value.usage),
-                    Ok(Some(JobState::Failed(value))) => ("failed", value.usage),
+                let (status, usage, diagnostic) = match state {
+                    Ok(Some(JobState::Completed(value))) => ("completed", value.usage, None),
+                    Ok(Some(JobState::Failed(value))) => {
+                        ("failed", value.usage, value.model_diagnostic)
+                    }
                     _ => continue,
                 };
-                self.account_job(&id, &usage, status).await?;
+                self.account_job(&id, &usage, status, diagnostic).await?;
             }
             Ok(())
         }
@@ -1471,6 +1473,7 @@ mod jobs {
             job: &str,
             usage: &BTreeMap<String, u64>,
             status: &str,
+            diagnostic: Option<ModelDiagnostic>,
         ) -> Result<bool> {
             let count = |key: &str| usage.get(key).copied();
             let input = count("input_tokens").max(count("observed_input_tokens"));
@@ -1505,7 +1508,9 @@ mod jobs {
                 "cost_microunits":usage.get("cost_microunits")});
             let job_id = job.to_owned();
             self.usage = self
-                .ledger(move |manager, id| manager.account_job_usage(id, &job_id, delta, data))
+                .ledger(move |manager, id| {
+                    manager.account_job_usage(id, &job_id, delta, data, diagnostic)
+                })
                 .await?;
             self.resources.jobs.insert(job.into(), true);
             self.persist().await?;
@@ -1562,7 +1567,9 @@ mod jobs {
                 }
                 let (method, call) = match self.poll_job_with_trace(&job).await? {
                     Some(JobState::Completed(value)) => {
-                        let incomplete = self.account_job(&job, &value.usage, "completed").await?;
+                        let incomplete = self
+                            .account_job(&job, &value.usage, "completed", None)
+                            .await?;
                         (
                             "host.job.completed",
                             JobNotification::Completed(JobEvent {
@@ -1574,8 +1581,15 @@ mod jobs {
                             }),
                         )
                     }
-                    Some(JobState::Failed(value)) => {
-                        let incomplete = self.account_job(&job, &value.usage, "failed").await?;
+                    Some(JobState::Failed(mut value)) => {
+                        let incomplete = self
+                            .account_job(
+                                &job,
+                                &value.usage,
+                                "failed",
+                                value.model_diagnostic.take(),
+                            )
+                            .await?;
                         (
                             "host.job.failed",
                             JobNotification::Failed(JobEvent {
@@ -1583,7 +1597,7 @@ mod jobs {
                                 job_id: job.clone(),
                                 sequence: 2,
                                 token_usage_incomplete: incomplete,
-                                payload: value,
+                                payload: value.into(),
                             }),
                         )
                     }
@@ -2666,6 +2680,70 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn model_failure_survives_a_successful_run_without_changing_algorithm_notifications(
+    ) -> Result<()> {
+        let plugin = r#"
+import json
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+def receive():
+    return json.loads(input())
+send(id=receive()["id"], result=dict(api_version="mcts.rpc.v1", plugin_version="1",
+    required_host_capabilities=["fork", "agent_turn"], optional_host_capabilities=[]))
+start = receive()
+params = start["params"]
+identity = {key: params[key] for key in ("plugin_id", "run_id")}
+send(id=start["id"], result=dict(run_id=params["run_id"], status="accepted"))
+send(id=1, method="host.fork", params=dict(**identity, idempotency_key="fork", parent_state_id=params["root_state_id"]))
+send(id=2, method="host.agent_turn", params=dict(**identity, idempotency_key="turn",
+    branch_id=receive()["result"]["branch_id"], input="model failure"))
+job = receive()["result"]["job_id"]
+assert receive()["method"] == "host.job.started"
+failure = receive()
+assert failure["method"] == "host.job.failed" and failure["params"]["job_id"] == job
+assert set(failure["params"]) == {"run_id","job_id","sequence","failure","usage","partial_output"}
+send(method="plugin.completed", params=dict(**identity, sequence=1,
+    result=dict(status="completed", summary="done", stop_reason="completed")))
+"#;
+        let (root, run) = run_worktree_plugin(plugin, fixture_agent()).await?;
+        let id = run.file_name().unwrap().to_str().unwrap().to_owned();
+        let manager = RunManager::open_read_only(root.path().join("runs"))?;
+        let result = manager.result_run(ResultRequest { run_id: id.clone() })?;
+        assert!(result.failure.is_none());
+        let error = result.last_model_error.unwrap();
+        assert_eq!(error.diagnostic.request_id.as_deref(), Some("req_503"));
+        assert!(error.diagnostic.request_retryable);
+        let page = manager.status_run(StatusRequest {
+            run_id: id.clone(),
+            after_sequence: 0,
+            limit: 100,
+        })?;
+        assert_eq!(page.last_model_error.as_ref(), Some(&error));
+        let export = root.path().join("export.json");
+        manager.export_run(&id, &export, None)?;
+        let exported: Value = serde_json::from_slice(&std::fs::read(export)?)?;
+        assert_eq!(exported["last_model_error"], json!(error));
+        assert!(exported["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["payload"]["data"]["model_error"] == json!(error)));
+        assert!(!exported.to_string().contains("private-detail"));
+        let db = rusqlite::Connection::open(root.path().join("state/backend.sqlite"))?;
+        let body: String = db.query_row(
+            "SELECT body FROM own_objects WHERE kind='job' AND id=?1",
+            [&error.job_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body)?["state"]["model_diagnostic"],
+            json!(error.diagnostic)
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn concurrent_permissions_follow_reply_ids_within_one_turn() -> Result<()> {
         let plugin = r#"
 import json
@@ -2814,7 +2892,11 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
                     });
                     return Ok(receiver);
                 }
-                let turn = self.turns.fetch_add(1, Ordering::SeqCst);
+                let turn = if request.text == "model failure" {
+                    2
+                } else {
+                    self.turns.fetch_add(1, Ordering::SeqCst)
+                };
                 let output = match turn {
                     0 => "unusable step-limited reply",
                     1 => "truncated model reply",
@@ -2855,10 +2937,12 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
                     }
                     _ => RuntimeEvent::Failed {
                         error: RuntimeFailure {
-                            code: "fixture_failed".into(),
-                            message: "provider stopped".into(),
+                            code: "llm_gateway".into(),
+                            message: "gateway".into(),
                             retryable: false,
-                            details: Value::Null,
+                            details: json!({"category":"gateway","http_status":503,"rpc_code":-32000,
+                                "timed_out":false,"request_id":"req_503","request_retryable":true,
+                                "unused":"private-detail"}),
                         },
                         usage,
                         trace: None,
@@ -3382,7 +3466,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         );
         assert!(
             !worker
-                .account_job("command", &BTreeMap::new(), "completed")
+                .account_job("command", &BTreeMap::new(), "completed", None)
                 .await?
         );
         assert!(!worker.usage.token_usage_incomplete);
@@ -3393,17 +3477,17 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         let observed = [("observed_total_tokens".into(), 17)].into();
         assert!(
             worker
-                .account_job("partial", &observed, "completed")
+                .account_job("partial", &observed, "completed", None)
                 .await?
         );
         assert!(
             worker
-                .account_job("partial", &observed, "completed")
+                .account_job("partial", &observed, "completed", None)
                 .await?
         );
         assert!(
             worker
-                .account_job("missing", &BTreeMap::new(), "completed")
+                .account_job("missing", &BTreeMap::new(), "completed", None)
                 .await?
         );
         let contradictory = [
@@ -3414,7 +3498,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         .into();
         assert!(
             worker
-                .account_job("conflict", &contradictory, "failed")
+                .account_job("conflict", &contradictory, "failed", None)
                 .await?
         );
         assert_eq!(worker.usage.tokens, 32);
@@ -3526,7 +3610,8 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
 
         // Usage accounting must yield while the writer still holds the lock.
         let writes = worker.writes.clone();
-        let mut account = std::pin::pin!(worker.account_job("candidate", &observed, "completed"));
+        let mut account =
+            std::pin::pin!(worker.account_job("candidate", &observed, "completed", None));
         poll_fn(|cx| {
             assert!(account.as_mut().poll(cx).is_pending());
             Poll::Ready(())

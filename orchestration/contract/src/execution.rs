@@ -384,7 +384,37 @@ pub struct JobCompleted {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelErrorCategory {
+    Authentication,
+    Model,
+    RateLimit,
+    Gateway,
+    Timeout,
+    Server,
+    Prompt,
+}
+
+/// Only the sanitized fields supplied by the ACP adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ModelDiagnostic {
+    pub code: String,
+    pub category: ModelErrorCategory,
+    pub message: String,
+    pub rpc_code: i32,
+    #[cfg_attr(feature = "json-schema", schemars(range(min = 100, max = 599)))]
+    pub http_status: Option<u16>,
+    pub timed_out: bool,
+    pub request_id: Option<String>,
+    pub request_retryable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobFailed {
+    pub model_diagnostic: Option<ModelDiagnostic>,
     pub failure: Failure,
     pub usage: BTreeMap<String, u64>,
     /// Output captured before the failure, when the backend kept any.

@@ -21,3 +21,5 @@
 缺失子模块和工作区上传的确认流程见 [MCP 确认说明](../../mcp/README.md)。
 
 MCTS 和 BoN 都可用 `--prompt-profile NAME` 选择配置中的提示词，或在 MCP 请求中指定 `prompt_profile`。确认时保留名称，不传模板正文。
+
+MCP 工具返回 `isError=true` 时，读取 `structuredContent.error` 并停止当前操作。`content[].text` 提供可读提示。若错误码为 `start_incomplete`，按返回的 `run_id` 查询已受理的运行。查询成功后分别检查运行状态、`failure` 和 `last_model_error`。

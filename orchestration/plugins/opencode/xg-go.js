@@ -6,7 +6,8 @@ import { createInterface } from "node:readline";
 const command = ["xg-go", "mcp", "--agent", "opencode"];
 
 function rpcResult({ result, error }) {
-  if (error || result?.isError) throw new Error(error?.message || result.content[0].text);
+  if (error) throw new Error(error.message);
+  if (result?.isError) throw new Error(result.structuredContent?.error?.message || result.content?.[0]?.text || "MCP tool failed");
   return result;
 }
 
@@ -121,6 +122,7 @@ function modelBindings() {
       return model;
     },
     record(session, model, result) {
+      if (result.isError || result.structuredContent?.error) return;
       let receipt = result.structuredContent?.result;
       if (!receipt) {
         const content = result.content ?? result.output;

@@ -116,6 +116,9 @@ impl<C: RunClient> McpServer<C> {
                     return Some(rpc_error(id, -32602, "Unknown tool"));
                 };
                 let mut arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+                if !arguments.is_object() {
+                    return Some(rpc_error(id, -32602, "Invalid tool arguments"));
+                }
                 let response = match action {
                     RunAction::Command => {
                         let schema = command_schema();
@@ -128,19 +131,20 @@ impl<C: RunClient> McpServer<C> {
                             {
                                 self.client.command(&text, fields).await
                             }
-                            _ => Err(query::invalid("invalid command arguments").json()),
+                            _ => Err(query::invalid("invalid command arguments")),
                         }
                     }
                     action => match query::Query::parse(action, arguments) {
-                        Ok(query) => query
-                            .execute_with_progress(
-                                &self.client,
-                                true,
-                                progress.as_mut().map(|p| p as &mut dyn query::Progress),
-                            )
-                            .await
-                            .map_err(|e| e.json()),
-                        Err(error) => Err(error.json()),
+                        Ok(query) => {
+                            query
+                                .execute_with_progress(
+                                    &self.client,
+                                    true,
+                                    progress.as_mut().map(|p| p as &mut dyn query::Progress),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
                     },
                 };
                 match response {
@@ -169,8 +173,9 @@ impl<C: RunClient> McpServer<C> {
                             "content": [{"type":"text","text":text}], "structuredContent": {"result": value}, "isError": false
                         })
                     }
-                    Err(message) => json!({
-                        "content": [{"type": "text", "text": message}], "isError": true
+                    Err(error) => json!({
+                        "content": [{"type": "text", "text": error.message}],
+                        "structuredContent": {"error":error}, "isError": true
                     }),
                 }
             }

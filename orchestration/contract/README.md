@@ -26,7 +26,7 @@ Agent 回合与命令执行先返回回执，随后按序发送 `host.job.*` 通
 
 结果不确定的变更会在有界后端调用超时内按原标识对账。若仍未决，worker 会终止算法并在清理前记录运行失败及未决的操作/资源标识，不返回可能诱导换键重试的普通 RPC 错误。`RpcError::try_from` 拒绝 `OutcomeUnknown`，强制调用方显式处理。
 
-运行准入失败时返回 `run::RunError`（含 `code`、`message`），不生成运行 ID。CLI 与 MCP 适配器返回一致的 JSON 拒绝结构。后端选择、能力不匹配、工作区审批不匹配和启动键冲突均有稳定错误码。隔离级别满足顺序为 `none`、`workspace`、`container`、`sandbox`：裸 worktree 无安全隔离，Docker 与宿主机共享内核（`container`），E2B 提供沙箱边界（`sandbox`）。能力声明须如实反映部署保障。需求项包含 `can_reset_history`；若后端不支持该能力，准入阶段必须拒绝不继承历史的评分模式。
+隔离级别满足顺序为 `none`、`workspace`、`container`、`sandbox`：裸 worktree 无安全隔离，Docker 与宿主机共享内核（`container`），E2B 提供沙箱边界（`sandbox`）。能力声明须如实反映部署保障。需求项包含 `can_reset_history`；若后端不支持该能力，准入阶段必须拒绝不继承历史的评分模式。
 
 已完成的作业携带可选的 `outcome`。缺省表示自然完成；`max_turns` 表示适配器拒绝了继续发起模型步进；`model_output_limit` 表示最终响应触及模型输出上限并携带 `truncated: true`。两者均保留 `output` 和 `usage`。未完整结束的回合仍可产出通过独立评分的不可变工作区交付物，最终选择会记录停止原因。失败的作业保留错误信息和用量，并可能通过 `partial_output` 附带失败前已收到的文本。
 
@@ -53,3 +53,21 @@ Agent 回合与命令执行先返回回执，随后按序发送 `host.job.*` 通
 被拒绝的工具不会执行，该回合会在 `host.job.completed` 中以 `policy_rejected` 结束。
 
 ACP 搜索操作计为 `read`；编辑、移动和删除计为 `write`。该策略不影响 `think`、`switch_mode` 和 `fetch`。宿主会拒绝缺失或未知类别的请求（包括 `other`）。
+
+## 公共错误
+
+CLI 的 `error` 与 MCP 工具的 `structuredContent.error` 共用 `RunError`。按 `code` 和 `category` 分支，`message` 仅用于展示。当前 `retryable` 固定为 `false`，`request_id` 为 `null`。仅 `start_incomplete` 带必填的 `run_id`。
+
+| code | category | 处理方式 |
+|---|---|---|
+| `invalid_request` | `validation` | 修正参数或游标 |
+| `run_not_found` | `not_found` | 核对运行 ID |
+| `capability_mismatch` | `capability` | 核对任务要求与后端能力 |
+| `backend_unavailable` | `backend` | 检查部署和求解器 |
+| `workspace_approval_mismatch` | `approval` | 重新预览并取得确认 |
+| `workspace_unsupported` | `workspace` | 更换工作区来源或后端 |
+| `start_key_conflict` | `conflict` | 核对原请求，不自动换键重试 |
+| `start_incomplete` | `execution` | 已受理，按返回的运行 ID 查询 |
+| `internal` | `internal` | 调用失败，检查本机环境 |
+
+`last_model_error` 为 `null` 或最近登记的模型请求诊断。字段包括 `job_id`、`code`、`category`、`message`、`rpc_code`、`http_status`、`timed_out`、`request_id` 和 `request_retryable`。类别为 `authentication`、`model`、`rate_limit`、`gateway`、`timeout`、`server` 或 `prompt`。请求号和 HTTP 状态可以为空。模型请求可重试不代表可以重放工具调用或重新提交运行。

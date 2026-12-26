@@ -919,7 +919,7 @@ async fn admission_rejects_open_host_for_container_task() {
         "approval":{}
     })).unwrap();
     assert_eq!(
-        manager.start_run(request).unwrap_err().code,
+        manager.start_run(request).unwrap_err().code(),
         RunErrorCode::CapabilityMismatch
     );
     assert!(provider.list_instances().await.unwrap().is_empty());

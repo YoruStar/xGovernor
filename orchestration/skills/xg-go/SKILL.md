@@ -14,6 +14,8 @@ the goal clearly needs no code changes, give a one-line reason why search is
 unnecessary and answer directly. Start that goal only if the user explicitly
 asks again in a later turn.
 
+When a tool returns `isError=true`, stop the current workflow and report `structuredContent.error.message`. For `start_incomplete`, check the returned `run_id`. Never change the start key or replay a run automatically. On a successful query, check the run status and `failure` separately from `last_model_error`.
+
 Read the default and capabilities from the xg_go_command description. Only for preset=true on the selected algorithm, ask the user to choose Low (smaller search), Medium (wider search), High (longer search with whole-tree rescoring), or Custom (use the active xg-go configuration). Wait for the choice. If the user already specified a level, search settings, or their configured defaults, use that choice directly. Pass the choice with `--preset LEVEL` before any `--` separator, or as `algorithm_parameters.preset` in a structured request. For Custom the service reads `algorithm_parameters.mcts` from its configuration. Keep the choice on confirmations and retries.
 
 If prompt_profile=true and the user requests a profile, keep `--prompt-profile NAME` before any `--` separator or set the structured MCP field `prompt_profile` once. Keep the same algorithm, parameters, profile and start_key on confirmation and retries. Never inline templates. Omit the field for default prompts. The Custom search preset does not select a profile.
