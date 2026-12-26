@@ -32,6 +32,7 @@ function workspacePath(cwd, path) {
 }
 
 class UnknownOutcome extends Error {}
+class TerminalRejected extends Error {}
 
 async function call(socket, method, params, signal) {
   signal?.throwIfAborted();
@@ -68,6 +69,10 @@ async function call(socket, method, params, signal) {
     throw cause;
   });
   if (frame?.error?.message && !(mutates && frame.error.code === -32800)) {
+    if (method === "terminal/wait_for_exit" && frame.error.code === -32602 &&
+        ["permission_denied", "invalid_path"].includes(frame.error.data?.reason)) {
+      throw new TerminalRejected(frame.error.message);
+    }
     throw new Error(frame.error.message);
   }
   if (!frame?.result || typeof frame.result !== "object" ||
@@ -103,27 +108,34 @@ function sideEffects() {
 
 async function terminal(rpc, signal, command, args, cwd) {
   let terminalId;
-  let exited = false;
+  let settled = false;
   try {
     ({ terminalId } = await rpc("terminal/create", { command, args, cwd }, signal));
     const { exitCode } = await rpc("terminal/wait_for_exit", { terminalId }, signal);
-    exited = true;
+    settled = true;
     const { output, truncated } = await rpc("terminal/output", { terminalId }, signal);
     return { output, truncated, exitCode };
+  } catch (error) {
+    // A rejected working directory prevents launch. Only the handle needs release.
+    if (error instanceof TerminalRejected) settled = true;
+    throw error;
   } finally {
     if (terminalId) {
       try {
-        await cleanup(rpc, { terminalId }, exited);
+        await cleanup(rpc, { terminalId }, settled);
       } catch (cause) {
-        throw new UnknownOutcome("Terminal cleanup unconfirmed", { cause });
+        // An aborted wait may receive the rejection only during cleanup.
+        if (!(cause instanceof TerminalRejected)) {
+          throw new UnknownOutcome("Terminal cleanup unconfirmed", { cause });
+        }
       }
     }
   }
 }
 
-async function cleanup(rpc, id, exited) {
+async function cleanup(rpc, id, settled) {
   try {
-    if (!exited) {
+    if (!settled) {
       // A stop request alone does not establish that the command exited.
       try {
         await rpc("terminal/kill", id);

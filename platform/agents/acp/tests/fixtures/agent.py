@@ -20,9 +20,10 @@ def update(session, text):
     }})
 
 
-def tool(call, status):
+def tool(call, status, **fields):
     send(method="session/update", params={"sessionId": session, "update": {
         "sessionUpdate": "tool_call", "toolCallId": str(call), "title": "read", "status": status,
+        **fields,
     }})
 
 
@@ -52,6 +53,19 @@ for line in sys.stdin:
             for path in ["/lines", "/bytes"]:
                 assert "error" in callback("fs/read_text_file", path=path)
             assert callback("fs/read_text_file", path="/exact")["result"]["content"] == "你\r\n"
+        if scenario == "path_errors":
+            terminal = callback("terminal/create", command="pwd", cwd="/outside")["result"]
+            for response in (
+                callback("fs/read_text_file", path="/outside"),
+                callback("fs/write_text_file", path="/outside", content="data"),
+                callback("terminal/wait_for_exit", **terminal),
+                callback("terminal/output", **terminal),
+            ):
+                assert response["error"]["code"] == -32602
+                assert response["error"]["data"]["reason"] == "permission_denied"
+            assert "result" in callback("terminal/release", **terminal)
+            assert callback("fs/read_text_file", path="/invalid")["error"]["code"] == -32602
+            assert callback("fs/read_text_file", path="/offline")["error"]["code"] == -32603
         if scenario == "cleanup":
             terminal = callback("terminal/create", command="run")["result"]
             tool(0, "in_progress")
@@ -77,6 +91,8 @@ for line in sys.stdin:
             update(session, "finish")
             receipt = json.loads(sys.stdin.readline())
             assert receipt["id"] == "write" and "result" in receipt
+        if scenario == "orphan_result":
+            tool(0, "completed", sessionUpdate="tool_call_update", rawInput={}, rawOutput="ok")
         if scenario == "burst":
             for i in range(128):
                 tool(i, "completed")
@@ -120,7 +136,7 @@ for line in sys.stdin:
             assert output["output"] == "partial" and output["truncated"]
             assert "result" in callback("terminal/release", **terminal)
             assert "error" in callback("terminal/output", **terminal)
-            tool(0, "completed")
+            tool(0, "completed", rawInput={}, rawOutput=output)
         if scenario == "ignore_cancel":
             tool(0, "completed")
             continue

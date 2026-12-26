@@ -164,7 +164,7 @@ impl ActiveTurn {
             }) if self.cancel.is_cancelled() => {
                 Ok(json!({"output":"","truncated":false,"exitStatus":{"exitCode":null}}))
             }
-            Err(_) => Err(Error::internal_error()),
+            Err(error) => Err(operation_error(error)),
         }
     }
 
@@ -178,6 +178,21 @@ impl ActiveTurn {
             .await
             .map_err(|_| unknown())?;
         Ok(())
+    }
+}
+
+fn operation_error(error: OperationError) -> Error {
+    // ACP v1 has no permission-denied code. Report the rejected path without
+    // exposing resolved host paths or backend diagnostics.
+    match error {
+        OperationError::PermissionDenied { .. } | OperationError::SandboxPolicyDenied { .. } => {
+            Error::new(-32602, "Permission denied for the requested path")
+                .data(json!({"reason": "permission_denied"}))
+        }
+        OperationError::InvalidPath { .. } => {
+            Error::new(-32602, "Invalid path").data(json!({"reason": "invalid_path"}))
+        }
+        _ => Error::internal_error(),
     }
 }
 
@@ -239,7 +254,7 @@ impl Operations for AcpOperations {
                     }),
                 )
                 .await
-                .map_err(|_| Error::internal_error())?;
+                .map_err(operation_error)?;
                 let text = String::from_utf8(bytes).map_err(|_| Error::invalid_params())?;
                 let offset = request.line.unwrap_or(1).saturating_sub(1) as usize;
                 let requested = request.limit.map(|n| n as usize);
@@ -275,7 +290,7 @@ impl Operations for AcpOperations {
                     }),
                 )
                 .await
-                .map_err(|_| Error::internal_error())?;
+                .map_err(operation_error)?;
                 Ok(json!({}))
             }
             Operation::CreateTerminal(request) => {
