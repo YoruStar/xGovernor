@@ -282,13 +282,9 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 e2b_recovery_descriptor(settings),
             ))
         });
-    let manager = config
-        .runs_dir
-        .join("runs.sqlite")
-        .is_file()
-        .then(|| RunManager::open_read_only(&config.runs_dir))
-        .transpose()?
-        .map(|manager| manager.with_configuration(config));
+    use crate::store::ReapDisposition;
+    // A read-only manager probes runs.sqlite on each lookup, even if absent at startup.
+    let manager = RunManager::open_read_only(&config.runs_dir)?.with_configuration(config);
     let mut results = Vec::new();
     if config.runs_dir.exists() {
         for directory in std::fs::read_dir(&config.runs_dir)? {
@@ -302,24 +298,28 @@ pub async fn reap(config: &Configuration) -> Result<serde_json::Value> {
                 continue;
             }
             let path = directory.path();
-            let recorded = match manager
-                .as_ref()
-                .map(|manager| manager.recorded_solver(id))
-                .transpose()
-            {
-                Ok(recorded) => recorded.flatten(),
+            let disposition = manager.reap_disposition(id).and_then(|state| {
+                if !matches!(state, ReapDisposition::Unrecorded) {
+                    return Ok(Some(state));
+                }
+                if !path.join("worktree").try_exists()?
+                    && !path.join("backend.sqlite").try_exists()?
+                {
+                    return Ok(None);
+                }
+                // Backend state can appear after the first ledger lookup.
+                manager.reap_disposition(id).map(Some)
+            });
+            let recorded = match disposition {
+                Ok(None | Some(ReapDisposition::Active)) => continue,
+                Ok(Some(ReapDisposition::Terminal(kind, solver))) => Some((kind, solver)),
+                Ok(Some(ReapDisposition::Unrecorded)) => None,
                 Err(error) => {
                     results.push(json!({"run_id": id, "error": error.to_string()}));
                     continue;
                 }
             };
-            let run = manager.as_ref().filter(|_| recorded.is_some());
-            if let Some(manager) = run {
-                if let Err(error) = manager.reconcile_interruption(id) {
-                    results.push(json!({"run_id": id, "error": error.to_string()}));
-                    continue;
-                }
-            }
+            let run = recorded.as_ref().map(|_| &manager);
             let report = |backend, receipt: RunReclaimed| {
                 if let Some(manager) = run {
                     if let Err(error) = manager.record_reap(id, backend, &receipt) {

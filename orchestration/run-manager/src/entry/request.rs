@@ -2,8 +2,10 @@ use orchestration_contract::execution::{Isolation, NetworkPolicy};
 use orchestration_contract::run::{RunError, RunErrorCode, StartRequest};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::{task_requirements, Configuration};
 
@@ -50,10 +52,20 @@ pub(crate) fn validate_start_request(request: &StartRequest) -> Result<(), RunEr
 }
 
 pub fn normalize_start_request(
+    value: Value,
+    cli_name: Option<&str>,
+    options: Option<Map<String, Value>>,
+    deployment: Option<&Configuration>,
+) -> Result<StartRequest, RunError> {
+    normalize(value, cli_name, options, deployment, None)
+}
+
+pub(super) fn normalize(
     mut value: Value,
     cli_name: Option<&str>,
     options: Option<Map<String, Value>>,
     deployment: Option<&Configuration>,
+    closed: Option<&AtomicBool>,
 ) -> Result<StartRequest, RunError> {
     orchestration_query::validate_start_fields(&value)?;
     let fields = value
@@ -217,6 +229,7 @@ pub fn normalize_start_request(
             &parameters,
             &algorithm.parameters,
             snapshot.as_ref(),
+            closed,
         )?;
     } else {
         parameters.append(&mut algorithm.parameters);
@@ -237,6 +250,7 @@ fn managed_parameters(
     configured: &BTreeMap<String, Value>,
     overrides: &BTreeMap<String, Value>,
     snapshot: Option<&Value>,
+    closed: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, Value>, RunError> {
     let unavailable = || {
         invalid_start(&format!(
@@ -244,6 +258,16 @@ fn managed_parameters(
             spec.module
         ))
     };
+    let layers = [configured, overrides];
+    let input = match snapshot {
+        Some(data) => serde_json::to_vec(&json!({"layers": layers, "snapshot":data})),
+        None => serde_json::to_vec(&layers),
+    }
+    .map_err(|_| unavailable())?;
+    let disconnected = || closed.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if disconnected() {
+        return Err(unavailable());
+    }
     let mut child = Command::new(python)
         .args(["-I", "-B", "-m", &spec.module])
         .env_clear()
@@ -253,17 +277,37 @@ fn managed_parameters(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| unavailable())?;
-    let layers = [configured, overrides];
-    let stdin = child.stdin.take().unwrap();
-    let sent = match snapshot {
-        Some(data) => serde_json::to_writer(stdin, &json!({"layers": layers, "snapshot":data})),
-        None => serde_json::to_writer(stdin, &layers),
-    };
-    let output = child.wait_with_output().map_err(|_| unavailable())?;
-    if sent.is_err() || !output.status.success() {
-        return Err(unavailable());
+    // Neither pipe may block the thread responsible for stopping the validator.
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Err(unavailable()),
+            Ok(None) if !disconnected() => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(unavailable());
+            }
+        }
     }
-    let result: Value = serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
+    writer
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(unavailable)?;
+    let output = reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(unavailable)?;
+    let result: Value = serde_json::from_slice(&output).map_err(|_| unavailable())?;
     if let Value::String(message) = result {
         return Err(invalid_start(&message));
     }

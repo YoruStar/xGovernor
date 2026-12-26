@@ -11,6 +11,7 @@ name = "xg-go"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 orchestration-contract = { path = "../contract" }
 orchestration-workspace-pack = { path = "../workspace-pack" }
 orchestration-run-manager = { path = "../run-manager" }

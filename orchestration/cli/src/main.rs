@@ -1,5 +1,6 @@
 mod check;
 mod follow;
+mod mcp;
 mod output;
 mod start;
 use std::io::IsTerminal;
@@ -339,21 +340,8 @@ async fn run(args: Arguments, human: bool) -> Result<()> {
         }
         Action::Mcp { agent } => {
             let agent = agent.as_deref().map(str::parse).transpose()?;
-            service.manager = service
-                .manager
-                .with_solver_override(agent)
-                .with_stdio_owner()?;
-            let manager = service.manager.clone();
-            let transport = orchestration_mcp::McpServer::new(start::McpEntry { service, config })
-                .serve(
-                    tokio::io::BufReader::new(tokio::io::stdin()),
-                    tokio::io::stdout(),
-                )
-                .await;
-            let cancellation = manager.cancel_stdio_runs();
-            transport?;
-            cancellation?;
-            return Ok(());
+            service.manager = service.manager.with_solver_override(agent);
+            return mcp::serve(start::McpEntry { service, config });
         }
         Action::Worker { run_id, supervise } => {
             if supervise {

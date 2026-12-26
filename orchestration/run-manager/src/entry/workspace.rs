@@ -639,7 +639,7 @@ mod tests {
         );
     }
 
-    fn confirmed_upload(local: bool) -> Result<(Fixture, String)> {
+    fn confirmed_upload(local: bool, stdio: bool) -> Result<(Fixture, String)> {
         let mut f = Fixture::new();
         assert!(Command::new("git")
             .current_dir(&f.repo)
@@ -661,7 +661,11 @@ mod tests {
             panic!("expected confirmation");
         };
         f.request.approval.workspace = Some(approval);
-        let id = manager(&f)
+        let mut entry = manager(&f);
+        if stdio {
+            entry = entry.with_stdio_owner(Default::default())?;
+        }
+        let id = entry
             .start_repository(f.request.clone(), &[], auto_apply)?
             .run_id;
         Ok((f, id))
@@ -671,7 +675,7 @@ mod tests {
     fn only_local_uploads_apply_once_on_completion() -> Result<()> {
         use PatchApplication::{Applied, NotAttempted};
         for local in [true, false] {
-            let (f, id) = confirmed_upload(local)?;
+            let (f, id) = confirmed_upload(local, false)?;
             let worker = manager(&f).with_run_configuration(&f.config, &id)?;
             worker.claim(&id)?;
             let path = f.repo.join("created");
@@ -713,7 +717,7 @@ mod tests {
 
     #[test]
     fn git_delivery_releases_the_sqlite_writer_and_serializes_cancellation() -> Result<()> {
-        let (f, id) = confirmed_upload(true)?;
+        let (f, id) = confirmed_upload(true, true)?;
         let worker = manager(&f);
         worker.claim(&id)?;
         fs::write(
@@ -758,6 +762,8 @@ mod tests {
         let db = rusqlite::Connection::open(f.config.runs_dir.join("runs.sqlite"))?;
         db.busy_timeout(std::time::Duration::ZERO)?;
         let write = db.execute_batch("BEGIN IMMEDIATE; COMMIT");
+        let entry = manager(&f).with_stdio_owner(Default::default())?;
+        let disconnect = std::thread::spawn(move || entry.cancel_stdio_runs());
         let client = manager(&f);
         let cancel = std::thread::spawn(move || {
             client.cancel_run(CancelRequest {
@@ -768,16 +774,46 @@ mod tests {
         drop(writer);
         finish.join().unwrap()?;
         write?;
+        disconnect.join().unwrap()?;
         assert_eq!(cancel.join().unwrap()?.status, RunStatus::Completed);
         assert!(f.repo.join("created").exists());
         Ok(())
     }
 
     #[test]
+    fn disconnect_before_completion_prevents_git_delivery() -> Result<()> {
+        let (f, id) = confirmed_upload(true, true)?;
+        let worker = manager(&f);
+        worker.claim(&id)?;
+        fs::write(
+            worker.run_directory(&id)?.join("selected.patch"),
+            "--- /dev/null\n+++ b/created\n@@ -0,0 +1 @@\n+applied\n",
+        )?;
+        let entry = manager(&f).with_stdio_owner(Default::default())?;
+        entry.cancel_stdio_runs()?;
+        assert_eq!(worker.poll_run_status(&id)?, RunStatus::Cancelling);
+        let result = serde_json::from_value(json!({
+            "summary":"done", "answer":"", "stop_reason":"completed", "limitations":[],
+            "artifacts":[{"artifact_id":"selected.patch","kind":"patch","media_type":"text/x-diff"}]
+        }))?;
+        worker.finish(
+            &id,
+            RunStatus::Completed,
+            CleanupStatus::Complete,
+            Some(result),
+        )?;
+        entry.cancel_stdio_runs()?;
+        assert_eq!(worker.poll_run_status(&id)?, RunStatus::Cancelled);
+        assert!(!f.repo.join("created").exists());
+        Ok(())
+    }
+
+    #[test]
     fn interruption_leaves_application_unknown_only_for_eligible_uploads() -> Result<()> {
         for local in [true, false] {
-            let (f, id) = confirmed_upload(local)?;
+            let (f, id) = confirmed_upload(local, false)?;
             let worker = manager(&f);
+            worker.expire_claim(&id)?;
             worker.worker_exited(&id)?;
             let run = worker.result_run(ResultRequest { run_id: id })?.run;
             assert_eq!(run.status, RunStatus::Interrupted);
