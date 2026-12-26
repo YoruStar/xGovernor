@@ -526,6 +526,7 @@ fn unsupported_state(capability: &str) -> RuntimeError {
 struct TurnUpdates {
     trace: TurnTraceCapture,
     tools: HashMap<String, String>,
+    missing_tool_start: bool,
     text: String,
 }
 
@@ -534,6 +535,7 @@ impl TurnUpdates {
         use RuntimeToolActivityPhase::{Begin, End};
         use RuntimeToolActivityStatus::{Failed, Running, Succeeded};
         let thought = matches!(update, SessionUpdate::AgentThoughtChunk(_));
+        let starts_tool = matches!(update, SessionUpdate::ToolCall(_));
         let call: ToolCallUpdate = match update {
             SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let ContentBlock::Text(content) = chunk.content {
@@ -564,10 +566,15 @@ impl TurnUpdates {
         };
         let mut args = fields.raw_input.map(|v| v.to_string());
         if !self.tools.contains_key(&id) {
+            // Activity can be announced late, but a tool update alone cannot
+            // establish when the call began, even if it includes a title.
+            self.missing_tool_start |= !starts_tool;
             let Some(name) = fields.name.or(fields.title) else {
                 return;
             };
-            self.trace.start_tool(&id, Some(&name), args.take());
+            if starts_tool {
+                self.trace.start_tool(&id, Some(&name), args.take());
+            }
             self.tools.insert(id.clone(), name.clone());
             publish(Begin, Running, name);
         }
@@ -604,6 +611,7 @@ async fn run_turn(
             |notice| updates.record(notice.update, &events),
         )
         .await;
+    updates.trace.end_text();
     let backend = &session.operations.backend;
     let cancelled = turn.cancel.is_cancelled();
     let grace = client.cancel_grace;
@@ -672,7 +680,9 @@ async fn run_turn(
     if !settled || (cancelled && outcome.is_err()) {
         outcome = Err("operation_result_unknown");
     }
-    let trace = Some(updates.trace.finish(outcome.is_ok()));
+    let trace_complete =
+        matches!(outcome, Ok(RuntimeTurnOutcome::Complete)) && !updates.missing_tool_start;
+    let trace = Some(updates.trace.finish(trace_complete));
     let event = match outcome {
         Ok(outcome) => RuntimeEvent::Completed {
             outcome,

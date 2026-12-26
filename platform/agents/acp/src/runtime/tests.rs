@@ -110,6 +110,9 @@ impl OperationExecutionControl for Backend {
 #[async_trait]
 impl OperationExec for Backend {
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
+        if let Some(cwd) = request.cwd.filter(|path| path.0 == "/outside") {
+            return Err(OperationError::PermissionDenied { path: cwd.0 });
+        }
         self.started.cancel();
         if request.command == "disconnect" {
             return Err(OperationError::Transport {
@@ -154,6 +157,21 @@ impl OperationPathResolver for Backend {
 impl OperationFileSystem for Backend {
     async fn read_bytes(&self, request: ReadBytesRequest) -> Result<Vec<u8>, OperationError> {
         let text = match request.path.0.as_str() {
+            "/outside" => {
+                return Err(OperationError::PermissionDenied {
+                    path: request.path.0,
+                })
+            }
+            "/invalid" => {
+                return Err(OperationError::InvalidPath {
+                    message: "invalid".into(),
+                })
+            }
+            "/offline" => {
+                return Err(OperationError::Transport {
+                    message: "offline".into(),
+                })
+            }
             "/started" => {
                 self.started.cancelled().await;
                 ""
@@ -168,7 +186,15 @@ impl OperationFileSystem for Backend {
     async fn stat(&self, _: &BackendPath) -> Result<PathStat, OperationError> {
         unreachable!()
     }
-    async fn write_bytes(&self, _: WriteBytesRequest) -> Result<WriteBytesOutcome, OperationError> {
+    async fn write_bytes(
+        &self,
+        request: WriteBytesRequest,
+    ) -> Result<WriteBytesOutcome, OperationError> {
+        if request.path.0 == "/outside" {
+            return Err(OperationError::PermissionDenied {
+                path: request.path.0,
+            });
+        }
         self.started.cancel();
         std::future::pending().await
     }
@@ -225,6 +251,17 @@ async fn terminal(mut events: RuntimeEventReceiver) -> RuntimeEvent {
 }
 
 #[tokio::test]
+async fn path_errors_reach_the_agent_without_masking_backend_failures() {
+    let runtime = start("path_errors", false).await;
+    let events = runtime.submit_turn(turn()).await.unwrap();
+    assert!(matches!(
+        terminal(events).await,
+        RuntimeEvent::Completed { .. }
+    ));
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
 async fn full_reads_preserve_bytes_or_fail_at_either_limit() {
     let runtime = start("full_reads", false).await;
     let events = runtime.submit_turn(turn()).await.unwrap();
@@ -232,6 +269,34 @@ async fn full_reads_preserve_bytes_or_fail_at_either_limit() {
         terminal(events).await,
         RuntimeEvent::Completed { .. }
     ));
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn streamed_reply_completes_as_one_timed_step() {
+    let runtime = start("streamed_reply", false).await;
+    let events = runtime.submit_turn(turn()).await.unwrap();
+    let trace = terminal(events).await.take_trace().unwrap();
+    assert_eq!(trace.coverage, RuntimeTraceCoverage::Complete);
+    assert_eq!(trace.steps.len(), 1);
+    assert_eq!(trace.steps[0].text_excerpt.as_deref(), Some("hello world"));
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tool_result_without_a_start_keeps_the_trace_partial() {
+    let runtime = start("orphan_result", false).await;
+    let mut events = runtime.submit_turn(turn()).await.unwrap();
+    let mut event = loop {
+        let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+        if event.is_terminal() {
+            break event;
+        }
+    };
+    let trace = event.take_trace().unwrap();
+    assert_eq!(trace.coverage, RuntimeTraceCoverage::Partial);
+    assert_eq!(trace.steps[0].kind, RuntimeStepKind::Tool);
+    assert_eq!(trace.steps[0].duration_ms, None);
     runtime.stop("r").await.unwrap();
 }
 
@@ -257,6 +322,10 @@ async fn cancelled_turn_can_clean_up_only_its_registered_terminals() {
         terminal(events).await,
         RuntimeEvent::Completed {
             outcome: RuntimeTurnOutcome::Cancelled,
+            trace: Some(RuntimeTurnTrace {
+                coverage: RuntimeTraceCoverage::Partial,
+                ..
+            }),
             ..
         }
     ));
@@ -435,7 +504,16 @@ async fn burst_preserves_activity_order_and_services_limited_reads() {
         }
     }
     let last = terminal(events).await;
-    assert!(matches!(last, RuntimeEvent::Completed { .. }));
+    assert!(matches!(
+        last,
+        RuntimeEvent::Completed {
+            trace: Some(RuntimeTurnTrace {
+                coverage: RuntimeTraceCoverage::Partial,
+                ..
+            }),
+            ..
+        }
+    ));
     runtime.stop("r").await.unwrap();
 }
 

@@ -13,7 +13,7 @@ const server = createServer(stream => {
     line += chunk;
     if (line.endsWith("\n")) {
       const { method, params } = JSON.parse(line);
-      const reply = result => stream.end(result ? JSON.stringify({ result }) : "");
+      const reply = (result, error) => stream.end(result || error ? JSON.stringify({ result, error }) : "");
       if (method === "ready") reply({});
       else events.emit("request", method, params, reply);
     }
@@ -144,6 +144,14 @@ const failed = assert.rejects(run("write", write), /probe failed/);
 await next("terminal/create", { terminalId: "prepare" });
 await finish("probe failed", false, 1);
 await failed;
+
+// An explicit cwd rejection leaves no process to kill and no pending mutation.
+const denied = assert.rejects(run("shell", { ...shell, workdir: "/outside" }), /blocked cwd/);
+await next("terminal/create", { terminalId: "denied" });
+const wait = await next("terminal/wait_for_exit");
+wait.reply(undefined, { code: -32602, message: "blocked cwd", data: { reason: "permission_denied" } });
+await next("terminal/release", {});
+await denied;
 
 // An unacknowledged write blocks all later mutations on this instance.
 const lost = assert.rejects(run("edit", edit));
