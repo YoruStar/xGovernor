@@ -24,6 +24,7 @@ class Host:
         self.releases = []
         self.errors = {}
         self.scores = {}
+        self.scoring_timeouts = []
         self.pending = threading.Event()
         self.published = threading.Event()
         self.release_gate = threading.Event()
@@ -76,8 +77,14 @@ class Host:
 
     def exec(self, branch, argv, *, idempotency_key, **kwargs):
         scoring = branch.endswith(":score-fork")
-        if scoring and not self.published.is_set():
-            raise RuntimeError("premature scoring")
+        if scoring:
+            if not self.published.is_set():
+                raise RuntimeError("premature scoring")
+            self.scoring_timeouts.append(kwargs["timeout_ms"])
+            if failure := self.errors.get(branch + ":job"):
+                self.results[idempotency_key] = JobState("r", idempotency_key, status="failed",
+                                                        failure=failure, partial_output="PASS x")
+                return {"job_id": idempotency_key}
         passed = not scoring or self.scores.get(branch.split(":")[1], False)
         return self.job(idempotency_key, exit_code=int(not passed), output="PASS x" if passed else "FAIL x")
 
@@ -172,6 +179,18 @@ class Sampling(unittest.TestCase):
         self.assertEqual(self.terminal()["result"]["selected_candidate_id"], "root/c3")
         self.assertEqual(self.host.releases.count("r:root/c2:fork"), 2)
         self.assertNotIn("r:root/c4:fork", self.host.forks)
+
+    def test_scoring_deadline_excludes_only_the_timed_out_candidate(self):
+        self.host.errors["r:root/c0:score-fork:job"] = {"code": "deadline_exceeded", "message": "timeout"}
+        with patch.dict(os.environ, XGOVERNOR_EVALUATION_TIMEOUT_SECS="7"):
+            self.executor(2).run()
+        self.assertEqual(self.host.scoring_timeouts, [7000, 7000])
+        result = self.terminal()["result"]
+        self.assertEqual([(c["candidate_id"], c["score"]) for c in result["candidates"]], [("root/c1", 0)])
+        failed, = [payload["data"] for _, data in self.events
+                   if (payload := data.get("event", {}).get("payload", {})).get("name") == "evaluation_failed"]
+        self.assertEqual((failed["node_id"], failed["error_code"]), ("root/c0", "deadline_exceeded"))
+        self.assertEqual(failed["partial_output"], "PASS x")
 
     def test_no_evaluation(self):
         self.host.errors["r:root/c0:fork:job"] = True

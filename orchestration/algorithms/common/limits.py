@@ -1,29 +1,17 @@
 """Host-operation and material limits used by algorithm runtimes."""
 
-import os
-
-from xgovernor_sdk.limits import transient_retries as transient_retries
+from xgovernor_sdk.limits import optional_positive, transient_retries as transient_retries
 
 RETRY_BACKOFF_SECS = 1.0
 
 
-def _optional_positive(name: str) -> int | None:
-    raw = os.getenv(name)
-    if raw is None:
-        return None
-    value = int(raw)
-    if value <= 0:
-        raise ValueError(f"{name} must be positive")
-    return value
-
-
 def host_operation_ms() -> int | None:
-    return _optional_positive("XGOVERNOR_HOST_OPERATION_TIMEOUT_MS")
+    return optional_positive("XGOVERNOR_HOST_OPERATION_TIMEOUT_MS")
 
 
 def selection_model_ms() -> int | None:
-    return _optional_positive("XGOVERNOR_SELECTION_MODEL_TIMEOUT_MS")
+    return optional_positive("XGOVERNOR_SELECTION_MODEL_TIMEOUT_MS")
 
 
 def selection_material_chars() -> int | None:
-    return _optional_positive("XGOVERNOR_SELECTION_MAX_CHARS")
+    return optional_positive("XGOVERNOR_SELECTION_MAX_CHARS")

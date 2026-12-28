@@ -49,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
             cwd=directory,
             timeout=3,
         )
-        receipt = b"\x01" + prefix[1:] + json.dumps([0, False, len(result), 0]).encode() + b"\0"
+        receipt = b"\x01" + prefix[1:] + json.dumps([0, False, len(result), 0, False]).encode() + b"\0"
         data = {"event": {"data": {"stdout": base64.b64encode(prefix + result + receipt).decode("ascii")}}}
         end = {"event": {"end": {"exitCode": 0}}}
         self.reply(frame(data) + frame(end), "application/connect+json")

@@ -309,15 +309,29 @@ async fn supervise_flight(
 ) {
     use tokio::time::{sleep_until, Instant};
 
+    let budget = request
+        .execution_timeout_ms
+        .filter(|ms| *ms != 0)
+        .map(std::time::Duration::from_millis);
     let mut result = Some(result);
     let mut decoder = ConnectStartStreamDecoder::default();
     let prefix = guard_prefix(flight);
     let mut start = Some(guarded_start(request, flight));
+    // Ready precedes command launch. Until it arrives Start may have reached
+    // the guard even when the observation stream has already been lost.
+    let mut deadline = budget.map(|duration| Instant::now() + duration);
+    let mut deadline_elapsed = false;
     let mut cancelled_at = None;
     let mut signal_sent = false;
     let mut wait_expired = false;
     let mut stop_error = None;
-    let mut next_signal = Instant::now();
+    // Reattaching a stream must not cancel an in-flight signal request.
+    let signal = |at| async move {
+        sleep_until(at).await;
+        stop_tag(state, &flight.tag).await
+    };
+    let signal_request = signal(Instant::now());
+    tokio::pin!(signal_request);
     let mut next_connect = Instant::now();
     let _lease = state.lease_use();
     let lease_failed = state.lease_failed();
@@ -349,6 +363,7 @@ async fn supervise_flight(
                                 let mut output = std::mem::take(&mut decoder.collector).into_output();
                                 output.stdout.truncate(pos);
                                 output.exit_code = exit_code;
+                                let timed_out = timed_out || (deadline_elapsed && stopped);
                                 output.timed_out = timed_out;
                                 if complete && pos == 0 && exit_code.is_none() && !timed_out {
                                     let mut error = E2bExecFailure::transport(E2bFailure::protocol(
@@ -358,10 +373,12 @@ async fn supervise_flight(
                                     error.stderr = output.stderr;
                                     break 'flight (Err(error), true);
                                 }
-                                if complete && !signal_sent && !stopped && exit_code.is_some() {
+                                // An accepted signal may have reached the guard during
+                                // descendant cleanup. Only the receipt establishes interruption.
+                                if complete && !stopped && exit_code.is_some() {
                                     break 'flight (Ok(output), true);
                                 }
-                                let message = if signal_sent || stopped {
+                                let message = if stopped {
                                     "E2B command stopped by its supervisor"
                                 } else {
                                     "E2B command exited; output interrupted during process observation"
@@ -379,7 +396,15 @@ async fn supervise_flight(
                                 "E2B guard exited; command cleanup unconfirmed".into());
                             break 'flight (Err(error), false);
                         }
-                        Ok(()) if wait_for_ready && decoder.ready => continue,
+                        Ok(()) if wait_for_ready && decoder.ready => {
+                            // A slow Start does not consume the command budget.
+                            if deadline_elapsed {
+                                cancelled_at = None;
+                                deadline_elapsed = false;
+                            }
+                            deadline = budget.map(|duration| Instant::now() + duration);
+                            continue;
+                        }
                         Err(error) if initial && error.definitely_not_started() => {
                             break 'flight (Err(error), true);
                         }
@@ -399,13 +424,19 @@ async fn supervise_flight(
                     cancelled_at = Some(Instant::now());
                     result = None;
                 }
+                _ = async { sleep_until(deadline.expect("configured deadline")).await },
+                    if cancelled_at.is_none() && deadline.is_some() => {
+                    deadline_elapsed = true;
+                    cancelled_at = deadline;
+                }
                 _ = async { sleep_until(cancelled_at.expect("stop requested") + crate::exec_control::CLEANUP_WAIT).await },
                     if cancelled_at.is_some() && !wait_expired => {
                     wait_expired = true;
                     state.execution.complete(flight, false);
                     if let Some(result) = result.take() {
                         let reason = stop_error.as_deref().or(failure.as_deref()).unwrap_or("exit receipt wait timed out");
-                        let error = decoder.interruption(&prefix, format!("{reason}; E2B command cleanup unconfirmed ({})", flight.tag));
+                        let timeout = if deadline_elapsed { "execution deadline exceeded; " } else { "" };
+                        let error = decoder.interruption(&prefix, format!("{timeout}{reason}; E2B command cleanup unconfirmed ({})", flight.tag));
                         let _ = result.send(Err(error));
                     }
                     if wait_for_ready {
@@ -413,15 +444,12 @@ async fn supervise_flight(
                         break;
                     }
                 }
-                stopped = async {
-                    sleep_until(next_signal).await;
-                    stop_tag(state, &flight.tag).await
-                }, if cancelled_at.is_some() && !wait_for_ready && !signal_sent => {
+                stopped = &mut signal_request, if cancelled_at.is_some() && !wait_for_ready && !signal_sent => {
                     match stopped {
                         Ok(()) => signal_sent = true,
                         Err(error) => {
                             stop_error = Some(error.to_string());
-                            next_signal = Instant::now() + crate::process_group::TERMINATION_GRACE;
+                            signal_request.set(signal(Instant::now() + crate::process_group::TERMINATION_GRACE));
                         }
                     }
                 }
@@ -820,12 +848,7 @@ impl ConnectStartStreamDecoder {
             .rposition(|window| window == prefix)?;
         let payload = &data[pos + prefix.len()..];
         let (raw_code, timed_out, out, err, stopped) =
-            serde_json::from_slice::<(Option<i32>, bool, usize, usize, bool)>(payload)
-                .or_else(|_| {
-                    serde_json::from_slice::<(Option<i32>, bool, usize, usize)>(payload)
-                        .map(|(code, timed_out, out, err)| (code, timed_out, out, err, false))
-                })
-                .ok()?;
+            serde_json::from_slice::<(Option<i32>, bool, usize, usize, bool)>(payload).ok()?;
         let code = raw_code.map(crate::process_group::shell_exit_code);
         Some((
             code,

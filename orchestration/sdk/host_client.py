@@ -18,7 +18,7 @@ class RenderedPrompt(str):
 
 
 class RpcHostCapabilities:
-    def __init__(self, transport: MessageTransport, *, plugin_id: str, run_id: str, granted: set[str], jobs: JobRegistry | None = None, external_dispatch: bool = False, default_timeout_ms: Callable[[], int | None] | None = None, profile_prompt: Callable[[str], str] | None = None) -> None:
+    def __init__(self, transport: MessageTransport, *, plugin_id: str, run_id: str, granted: set[str], jobs: JobRegistry | None = None, external_dispatch: bool = False, profile_prompt: Callable[[str], str] | None = None) -> None:
         self.profile_prompt = profile_prompt
         self.plugin_id = plugin_id
         self.run_id = run_id
@@ -26,7 +26,6 @@ class RpcHostCapabilities:
         self.jobs = jobs or JobRegistry()
         self.jobs.register_run(self.run_id)
         self.peer = RpcPeer(transport, external_dispatch=external_dispatch, on_notification=self._on_notification)
-        self.default_timeout_ms = default_timeout_ms
         self.profile_policies: dict[str, dict[str, str]] = {}
 
     def _on_notification(self, message: dict[str, Any]) -> None:
@@ -35,16 +34,14 @@ class RpcHostCapabilities:
 
     def _call(self, capability: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
         require_capability(self.granted, capability)
-        common = {"plugin_id": self.plugin_id, "run_id": self.run_id}
-        timeout_ms = params.get("timeout_ms") or None
-        if timeout_ms is None and self.default_timeout_ms is not None:
-            timeout_ms = self.default_timeout_ms()
-        params = dict(params)
+        params = {"plugin_id": self.plugin_id, "run_id": self.run_id, **params}
+        timeout_ms = params["timeout_ms"]
         if timeout_ms is None:
-            params.pop("timeout_ms", None)
-        else:
-            params["timeout_ms"] = timeout_ms
-        response = self.peer.call(method, {**common, **params}, timeout=None if timeout_ms is None else timeout_ms / 1000)
+            del params["timeout_ms"]
+        # host.exec returns a job receipt. Its timeout belongs to the command,
+        # which may still be queued when this RPC is waiting for admission.
+        wait = None if method == "host.exec" or timeout_ms is None else timeout_ms / 1000
+        response = self.peer.call(method, params, timeout=wait)
         if "error" in response:
             error = response["error"]
             raise ProtocolError(error["message"], method=method, code=error["code"], data=error.get("data"))

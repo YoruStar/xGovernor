@@ -1071,6 +1071,7 @@
       "additionalProperties": false
     },
     "HostExecParams": {
+      "$comment": "timeout_ms limits command execution only. Waiting for the job receipt does not consume it.",
       "type": "object",
       "properties": {
         "plugin_id": {

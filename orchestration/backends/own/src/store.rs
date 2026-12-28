@@ -226,8 +226,11 @@ impl Store {
             .optional()
             .map_err(internal)?;
         let mut args = args;
-        // The wait budget may change on retry; the dispatched payload may not.
-        args.as_object_mut().unwrap().remove("timeout_ms");
+        // Only the admission wait may change on retry. The execution
+        // deadline is part of the command that was actually dispatched.
+        if method != "host.exec" {
+            args.as_object_mut().unwrap().remove("timeout_ms");
+        }
         let (args, previous) = if let Some((original, result)) = existing {
             if serde_json::from_str::<Value>(&original).map_err(internal)? != args {
                 return Err(error(

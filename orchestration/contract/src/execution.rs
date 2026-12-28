@@ -96,6 +96,17 @@ pub struct MutationContext {
     pub idempotency_key: String,
 }
 
+impl MutationContext {
+    /// An exec deadline belongs to the command, including on a queued submission.
+    /// The caller must retain the pending mutation until it gets the job receipt.
+    pub fn admission_timeout(&self, method: &str) -> Option<std::time::Duration> {
+        match method {
+            "host.exec" => None,
+            _ => self.call.timeout_ms.map(std::time::Duration::from_millis),
+        }
+    }
+}
+
 /// Backend-neutral environment identity; references are resolved by the backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "reference", rename_all = "snake_case")]

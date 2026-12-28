@@ -37,6 +37,12 @@ impl Limits {
     pub fn validate(&self) -> Result<(), &'static str> {
         self.agent().validate()?;
         self.workspace.validate()?;
+        if self
+            .evaluation_timeout_s
+            .is_some_and(|seconds| seconds.checked_mul(1000).is_none())
+        {
+            return Err("evaluation_timeout_s must fit in milliseconds");
+        }
         if [
             self.permission_timeout_ms,
             self.host_operation_timeout_ms,

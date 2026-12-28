@@ -10,7 +10,7 @@ use platform_contracts_operation::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -91,6 +91,7 @@ pub(super) enum StreamTail {
         allow_delete: Arc<std::sync::atomic::AtomicBool>,
     },
     Close,
+    ObserveStop(Arc<AtomicBool>),
     Download(Arc<Notify>),
     Lease(Arc<AtomicUsize>),
     Broken(tokio::sync::mpsc::UnboundedSender<String>),
@@ -210,8 +211,10 @@ pub(super) async fn endpoint(
                             return;
                         };
                         assert_eq!(body["signal"], "SIGNAL_SIGTERM");
-                        unsafe {
-                            libc::kill(pid as i32, libc::SIGTERM);
+                        let sent = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                        if let StreamTail::ObserveStop(signal) = &tail {
+                            assert_eq!(sent, 0);
+                            signal.store(true, Ordering::SeqCst);
                         }
                         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
                         return;
@@ -466,6 +469,97 @@ async fn broken_remote_stream_keeps_the_original_tag_fenced_after_cancellation()
         tokio::time::resume();
         endpoint.abort();
     }
+}
+
+#[tokio::test]
+async fn command_deadline_bounds_lost_exit_observation_and_keeps_the_tag_fenced() {
+    let (signals, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let (state, _, mut exits, endpoint) = endpoint(StreamTail::EndStream(signals)).await;
+    state.execution.begin_turn("turn").unwrap();
+    let exec = E2bExec::new(state.clone());
+    let caller = tokio::spawn(OPERATION_CONTEXT.scope(operation(), async move {
+        exec.exec(ExecRequest {
+            command: "sh".into(),
+            args: vec!["-c".into(), "sleep 30 & echo $$ $!; wait".into()],
+            timeout_ms: Some(1000),
+            ..Default::default()
+        })
+        .await
+    }));
+    let tag = tokio::time::timeout(Duration::from_secs(4), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exits.recv().await, Some(0));
+    tokio::time::pause();
+    tokio::time::advance(crate::exec_control::CLEANUP_WAIT).await;
+    let result = tokio::time::timeout(Duration::from_secs(1), caller)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(OperationError::ExecutionInterrupted {
+        state: ExecutionState::RunningOrCompleted, stdout, stderr, ..
+    }) if stdout == b"partial" && stderr == b"error"));
+    assert!(state.execution.drain("turn", true).await.is_err());
+    assert_eq!(state.execution.unconfirmed_tags(), vec![tag]);
+    state.confirm_deleted().unwrap();
+    endpoint.abort();
+}
+
+#[tokio::test]
+async fn foreground_success_survives_deadline_during_descendant_cleanup() {
+    let signal = Arc::new(AtomicBool::new(false));
+    let (state, _, _, endpoint) = endpoint(StreamTail::ObserveStop(signal.clone())).await;
+    let exec = E2bExec::new(state);
+    // The descendant inherits SIG_IGN and keeps the guard busy for its
+    // termination grace after the foreground shell has exited successfully.
+    let result = exec
+        .exec(ExecRequest {
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"trap "" TERM; sleep 30 & printf PASS"#.into(),
+            ],
+            timeout_ms: Some(crate::process_group::TERMINATION_GRACE.as_millis() as u64 / 2),
+            ..Default::default()
+        })
+        .await;
+    assert!(signal.load(Ordering::SeqCst));
+    let output = result.unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert!(!output.timed_out);
+    assert_eq!(output.stdout, b"PASS");
+    endpoint.abort();
+}
+
+#[tokio::test]
+async fn confirmed_remote_deadline_keeps_the_command_timeout_and_partial_output() {
+    let (state, _, _, endpoint) = endpoint(StreamTail::Close).await;
+    let exec = E2bExec::new(state.clone());
+    let result = exec
+        .exec(ExecRequest {
+            command: "sh".into(),
+            args: vec!["-c".into(), "printf partial; sleep 30".into()],
+            timeout_ms: Some(300),
+            ..Default::default()
+        })
+        .await;
+    match result {
+        Ok(output) => {
+            assert!(output.timed_out);
+            assert_eq!(output.stdout, b"partial");
+        }
+        Err(OperationError::ExecutionInterrupted {
+            timed_out: Some(true),
+            stdout,
+            ..
+        }) => {
+            assert_eq!(stdout, b"partial");
+        }
+        other => panic!("expected timeout receipt, got {other:?}"),
+    }
+    assert!(state.execution.unconfirmed_tags().is_empty());
+    endpoint.abort();
 }
 
 #[tokio::test]

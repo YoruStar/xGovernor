@@ -403,7 +403,7 @@ MCTS 和 BoN 只接受 `generic` 任务，默认允许联网。
 | `git_clone_timeout_ms` | Git 克隆的时限。 |
 | `permission_timeout_ms` | 等待工具权限决定的时限。 |
 | `host_operation_timeout_ms` | 单次宿主操作的时限，Agent 回合和执行命令除外。 |
-| `evaluation_timeout_s` | 评测时限。`generic` 默认 180 秒。 |
+| `evaluation_timeout_s` | BoN 和 MCTS 每次执行 `generic` 评分脚本的时限，默认不限。超时会记录 `evaluation_failed` 和错误码 `deadline_exceeded`，本次不计分。 |
 | `task_operation_timeout_ms` | 任务读写文件和执行命令的时限。 |
 | `transient_retries` | 设为 `0` 只尝试一次。省略时使用 `XGOVERNOR_TRANSIENT_RETRIES`，默认重试 3 次。 |
 | `recording_max_bytes` | 单次任务的私有执行记录大小。 |

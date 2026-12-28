@@ -233,8 +233,12 @@ fn extension(name: &str, data: &Value) -> Option<String> {
             format!("{node} evaluated {score}{version}{purpose}")
         }
         "evaluation_failed" => format!(
-            "{node} reevaluation failed (v{}): {}",
+            "{node} evaluation failed (v{}){}: {}",
             data["revision"],
+            data["error_code"]
+                .as_str()
+                .map(|code| format!(" [{}]", first_line(code)))
+                .unwrap_or_default(),
             first_line(data["reason"].as_str().unwrap_or(""))
         ),
         "search_stopped" => {

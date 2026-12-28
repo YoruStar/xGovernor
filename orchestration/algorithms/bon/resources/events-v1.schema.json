@@ -43,6 +43,13 @@
           "then": {"properties":{"data":{"required":["winner","method","shortlisted","repair"]}}}
         },
         {
+          "if": {"properties":{"name":{"const":"evaluation_failed"}}},
+          "then": {"properties":{"data":{
+            "required":["node_id","revision","purpose","reason"],
+            "properties":{"error_code":{"type":"string"},"partial_output":{"type":"string"},"reason":{"type":"string"}}
+          }}}
+        },
+        {
           "if": {"properties":{"name":{"const":"scoring_exec"}}},
           "then": {"properties":{"data":{"required":["job_id","state_ref","elapsed_ms"]}}}
         }

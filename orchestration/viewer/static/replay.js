@@ -228,7 +228,7 @@
     dispatch: "调度", solver_input: "求解输入", selection_decision: "终选依据",
     candidate_artifact: "候选补丁", candidate_retention: "补丁留存", selected_artifact: "交付核对",
     author_round: "出题轮次", branch_message: "分支对话", parent_choice: "选父",
-    node_stage: "阶段", retry: "重试", evaluation: "评分反馈", evaluation_failed: "复评失败", official_evaluation: "官方评测",
+    node_stage: "阶段", retry: "重试", evaluation: "评分反馈", evaluation_failed: "评分失败", official_evaluation: "官方评测",
   };
 
   function uctText(value) {
@@ -264,7 +264,7 @@
       case "parent_choice": return `第 ${d.round} 轮选父 · 访问 ${d.visits ?? 0} · UCT ${uctText(d.uct)}${d.candidates?.length > 1 ? ` · 候选 ${d.candidates.length} 个` : ""}`;
       case "node_stage": return [label(STAGE_TEXT, d.stage), d.failed_stage && label(STAGE_TEXT, d.failed_stage),
         d.fork_source ? "由 " + d.fork_source + " 触发补出" : null, d.reason || d.error_class].filter(Boolean).join(" · ");
-      case "evaluation_failed": return [label(PURPOSE_TEXT, d.purpose), `v${d.revision}`, d.reason].filter(Boolean).join(" · ");
+      case "evaluation_failed": return [label(PURPOSE_TEXT, d.purpose), `v${d.revision}`, d.error_code, d.reason].filter(Boolean).join(" · ");
       case "retry": return `第 ${d.attempt} 次补救 · ${d.reason}`;
       case "evaluation": return `${label(PURPOSE_TEXT, d.purpose)} · v${d.revision ?? "?"} · ${formatNumber(d.score)}${d.checks?.length ? ` · ${d.checks.filter((c) => c.result === "pass").length}/${d.checks.length} 项通过` : ""}`;
       case "official_evaluation": return [d.status, d.reason].filter(Boolean).join(" · ");
