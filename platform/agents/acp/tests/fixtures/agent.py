@@ -42,6 +42,47 @@ for line in sys.stdin:
         result = {}
     elif method == "session/prompt":
         assert request["params"]["sessionId"] == session
+        if scenario == "idle_model_terminal":
+            terminal = callback("terminal/create", command="compile")["result"]
+            send(method="session/update", params={"sessionId": session, "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "waiting for build"},
+            }})
+            assert callback("terminal/wait_for_exit", **terminal)["result"]["exitCode"] == 0
+            assert callback("terminal/output", **terminal)["result"]["output"] == "built"
+            assert "result" in callback("terminal/release", **terminal)
+        if scenario == "idle_race":
+            terminal = callback("terminal/create", command="completed_before_stop")["result"]
+            status = callback("terminal/wait_for_exit", **terminal)["result"]
+            assert status["exitCode"] == 0
+            assert status["_meta"]["org.openeuler.xgovernor/terminal"]["timedOut"] is False
+            assert "result" in callback("terminal/release", **terminal)
+        if scenario in ("idle_model", "idle_tool"):
+            if scenario == "idle_model":
+                update(session, "partial")
+            else:
+                send(method="session/update", params={"sessionId": session, "update": {
+                    "sessionUpdate": "tool_call_update", "toolCallId": "build", "status": "in_progress",
+                }})
+            pending = request["id"]
+            continue
+        if scenario in ("idle_terminal", "idle_missing"):
+            if scenario == "idle_terminal":
+                tool("build", "in_progress", kind="execute")
+                sibling = callback("terminal/create", command="compile",
+                                   _meta={"org.openeuler.xgovernor/toolCallId": "build"})["result"]
+            terminal = callback("terminal/create", command="run" if scenario == "idle_terminal" else "lost_exit")["result"]
+            status = callback("terminal/wait_for_exit", **terminal)["result"]
+            meta = status["_meta"]["org.openeuler.xgovernor/terminal"]
+            assert meta == dict(timedOut=True, stopConfirmed=True, timeoutMs=1000, timeoutSource="tool_idle")
+            assert status["exitCode"] == 137
+            assert "result" in callback("terminal/release", **terminal)
+            assert scenario == "idle_terminal"
+            assert callback("terminal/wait_for_exit", **sibling)["result"]["exitCode"] == 0
+            assert "result" in callback("terminal/release", **sibling)
+            tool("build", "completed", sessionUpdate="tool_call_update")
+            assert "result" in callback("fs/read_text_file", path="/exact")
+            scenario = "resume"
         if scenario == "model_failure":
             send(id=request["id"], error=dict(code=-32000, message="private-diagnostic",
                  data=dict(status=503, requestId="sk-private-diagnostic")))

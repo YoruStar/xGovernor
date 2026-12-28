@@ -42,6 +42,21 @@ for line in sys.stdin:
         reply["result"] = {"sessionId": "solver"}
     elif method == "session/prompt":
         first_turn = Path(__file__).with_name("first-turn")
+        if Path(__file__).name == "idle" and not first_turn.exists():
+            first_turn.touch()
+            terminal = callback("terminal/create", command="sleep", args=["60"])["result"]
+            status = callback("terminal/wait_for_exit", **terminal)["result"]
+            meta = status["_meta"]["org.openeuler.xgovernor/terminal"]
+            assert meta["timeoutSource"] == "tool_idle" and meta["stopConfirmed"]
+            assert "result" in callback("terminal/release", **terminal)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "solver", "update": {"sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "next attempt"}},
+            }}), flush=True)
+            assert json.loads(input())["method"] == "session/cancel"
+            reply["result"] = {"stopReason": "cancelled"}
+            print(json.dumps(reply), flush=True)
+            continue
         if Path(__file__).name == "lost-receipt" and not first_turn.exists():
             # Losing the receipt can terminate this session before the callback returns.
             first_turn.write_text(str(product.parent))

@@ -737,6 +737,52 @@ impl Configuration {
     }
 }
 
+#[test]
+fn idle_limits_are_independent_positive_seconds() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let load = |limits| {
+        std::fs::write(
+            temp.path(),
+            serde_json::json!({
+                "runs_dir":"runs", "algorithms_dir":"algorithms", "limits":limits,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Configuration::load(temp.path()).map(|c| c.limits.agent())
+    };
+    for (limits, expected) in [
+        (serde_json::json!({}), (None, None)),
+        (
+            serde_json::json!({"tool_idle_timeout_s":7,"model_idle_timeout_s":3}),
+            (Some(7), Some(3)),
+        ),
+        (
+            serde_json::json!({"tool_idle_timeout_s":7}),
+            (Some(7), None),
+        ),
+        (
+            serde_json::json!({"model_idle_timeout_s":3}),
+            (None, Some(3)),
+        ),
+    ] {
+        let agent = load(limits).unwrap();
+        assert_eq!(
+            (agent.tool_idle_timeout_s, agent.model_idle_timeout_s),
+            expected
+        );
+    }
+    for name in ["tool_idle_timeout_s", "model_idle_timeout_s"] {
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            assert!(load(serde_json::json!({(name):invalid})).is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod docker_settings_tests {
     use super::DockerDescriptor;

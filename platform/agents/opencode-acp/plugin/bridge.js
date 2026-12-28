@@ -233,7 +233,8 @@ async function terminal(rpc, signal, command, args, cwd, block) {
 
 function report({ exitCode, output, truncated, timeout }, pageText) {
   const limit = timeout?.timeoutMs ? ` after ${timeout.timeoutMs} ms` : "";
-  const prefix = timeout ? `Command timed out${limit}, stopped. ` : "";
+  const idle = timeout?.timeoutSource === "tool_idle" ? " without progress" : "";
+  const prefix = timeout ? `Command timed out${limit}${idle}, stopped. ` : "";
   const body = pageText ?? output + (truncated ? "\n[truncated]" : "");
   return `${prefix}exit=${exitCode ?? "unknown"}\n${body}`;
 }
@@ -418,8 +419,12 @@ export default {
               }
             }
             const run = (owner, block) => {
-              const rpc = (method, params, signal) =>
-                call(socket, method, { sessionId: context.sessionID, ...params }, owner, signal, effects);
+              const rpc = (method, params, signal) => {
+                if (method === "terminal/create" && context.id) {
+                  params._meta = { ...params._meta, "org.openeuler.xgovernor/toolCallId": context.id };
+                }
+                return call(socket, method, { sessionId: context.sessionID, ...params }, owner, signal, effects);
+              };
               return execute(tool.id, input, cwd, rpc, context.signal, entries, block);
             };
             const mutates = ["edit", "write", "shell"].includes(tool.id);

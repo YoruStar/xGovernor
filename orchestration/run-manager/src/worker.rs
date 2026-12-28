@@ -517,9 +517,16 @@ impl<'a> Worker<'a> {
         &self,
         operation: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let guard = self.writes.clone().lock_owned().await;
+        Self::write_locked(guard, operation).await
+    }
+
+    async fn write_locked<T: Send + 'static>(
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        operation: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         // A lease failure can cancel the waiting future. Keep the guard until
         // the write finishes so cleanup cannot overtake it.
-        let guard = self.writes.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             operation()
@@ -551,16 +558,17 @@ impl<'a> Worker<'a> {
             .await
     }
 
-    async fn event(&mut self, payload: EventPayload) -> Result<()> {
+    fn next_event_source(&mut self) -> EventSource {
         self.sequence += 1;
-        self.record_event(
-            EventSource {
-                source: "executor".into(),
-                source_sequence: self.sequence,
-            },
-            payload,
-        )
-        .await
+        EventSource {
+            source: "executor".into(),
+            source_sequence: self.sequence,
+        }
+    }
+
+    async fn event(&mut self, payload: EventPayload) -> Result<()> {
+        let source = self.next_event_source();
+        self.record_event(source, payload).await
     }
 
     async fn record_event(&self, source: EventSource, payload: EventPayload) -> Result<()> {
@@ -1462,7 +1470,7 @@ mod jobs {
                 let state = if turns_only {
                     self.poll_job(&id).await
                 } else {
-                    self.poll_job_with_trace(&id).await
+                    self.poll_owned_job(&id).await
                 };
                 let (status, usage, diagnostic) = match state {
                     Ok(Some(JobState::Completed(value))) => ("completed", value.usage, None),
@@ -1556,18 +1564,38 @@ mod jobs {
             }
         }
 
-        async fn poll_job_with_trace(&self, job: &str) -> Result<Option<JobState>> {
+        async fn poll_owned_job(&mut self, job: &str) -> Result<Option<JobState>> {
+            // Reserve the writer before wait_job consumes the only copy of the
+            // trace. There must be no suspension before handing it to the writer.
+            let guard = self.writes.clone().lock_owned().await;
             let mut state = self.poll_job(job).await?;
-            if self.resources.turn_jobs.contains(job) {
-                let trace = match &mut state {
-                    Some(JobState::Completed(result)) => result.trace.take(),
-                    Some(JobState::Failed(result)) => result.trace.take(),
-                    _ => return Ok(state),
-                };
-                let job = job.to_owned();
-                self.ledger(move |manager, id| manager.record_turn_trace(id, &job, trace))
-                    .await?;
+            let turn = self.resources.turn_jobs.contains(job);
+            let trace = match &mut state {
+                Some(JobState::Completed(result)) if turn => Some(result.trace.take()),
+                Some(JobState::Failed(result)) if turn => Some(result.trace.take()),
+                _ => None,
+            };
+            let progress = self.backend.take_turn_progress(job);
+            if trace.is_none() && progress.is_empty() {
+                return Ok(state);
             }
+
+            let events: Vec<_> = progress
+                .into_iter()
+                .map(|sample| (self.next_event_source(), sample))
+                .collect();
+            let job = job.to_owned();
+            let (manager, id) = (self.manager.clone(), self.run_id.clone());
+            Self::write_locked(guard, move || {
+                if let Some(trace) = trace {
+                    manager.record_turn_trace(&id, &job, trace)?;
+                }
+                for (source, sample) in events {
+                    manager.record_event(&id, source, EventPayload::turn_progress(&job, sample))?;
+                }
+                Ok(())
+            })
+            .await?;
             Ok(state)
         }
 
@@ -1590,7 +1618,8 @@ mod jobs {
                     })
                     .await?;
                 }
-                let (method, call) = match self.poll_job_with_trace(&job).await? {
+                let state = self.poll_owned_job(&job).await?;
+                let (method, call) = match state {
                     Some(JobState::Completed(value)) => {
                         let incomplete = self
                             .account_job(&job, &value.usage, "completed", None)
@@ -1880,6 +1909,8 @@ mod tests {
         pending_write: Option<tokio::sync::Notify>,
         reconciled: Mutex<Vec<OperationIdentity>>,
         turn_recovery: Option<TurnRecovery>,
+        idle_trace: Mutex<Option<platform_contracts_agent::RuntimeTurnTrace>>,
+        idle_progress: Mutex<Vec<RuntimeProgress>>,
         expected_role_options: Option<Value>,
         lease: Option<LeaseRenewals>,
         large_payloads: bool,
@@ -2107,6 +2138,12 @@ mod tests {
                 tools: vec!["read".into()],
             })
         }
+        fn take_turn_progress(&self, job: &str) -> Vec<RuntimeProgress> {
+            if job != "idle" {
+                return vec![];
+            }
+            std::mem::take(&mut *self.idle_progress.lock().unwrap())
+        }
         async fn wait_job(&self, _: CallContext, job: &str) -> BackendResult<JobState> {
             if matches!(job, "first-job" | "other-job") {
                 return Ok(JobState::Failed(JobFailed {
@@ -2122,6 +2159,18 @@ mod tests {
                     model_diagnostic: None,
                     partial_output: None,
                     trace: None,
+                }));
+            }
+            if job == "idle" {
+                return Ok(JobState::Failed(JobFailed {
+                    failure: Failure {
+                        code: "model_idle_timeout".into(),
+                        message: "model idle".into(),
+                    },
+                    usage: [("total_tokens".into(), 3)].into(),
+                    trace: self.idle_trace.lock().unwrap().take(),
+                    partial_output: None,
+                    model_diagnostic: None,
                 }));
             }
             if self.large_payloads {
@@ -2245,6 +2294,100 @@ mod tests {
                 "algorithm":{"namespace":namespace,"version":"1","schema":"v1","parameters":{}}},
             "approval":{}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cleanup_records_idle_receipt_without_a_plugin_poll() -> Result<()> {
+        check_idle_cleanup(false).await
+    }
+
+    #[tokio::test]
+    async fn interrupted_poll_preserves_turn_trace_and_stop_receipt() -> Result<()> {
+        check_idle_cleanup(true).await
+    }
+
+    async fn check_idle_cleanup(interrupt: bool) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let backend = Arc::new(TestBackend {
+            idle_trace: Mutex::new(Some(platform_contracts_agent::RuntimeTurnTrace::new(
+                vec![],
+                false,
+            ))),
+            idle_progress: Mutex::new(vec![RuntimeProgress {
+                phase: platform_contracts_agent::RuntimePhase::Model,
+                elapsed_ms: 1000,
+                sequence: 2,
+                bytes: 7,
+                idle_timeout_s: Some(1),
+                stop_confirmed: Some(true),
+            }]),
+            ..Default::default()
+        });
+        let manager = RunManager::open(
+            root.path(),
+            vec![BackendRegistration {
+                kind: BackendKind::E2b,
+                capabilities: backend.capabilities(),
+            }],
+        )?;
+        let config = serde_json::from_value(json!({
+            "runs_dir":root.path(), "algorithms_dir":"unused"
+        }))?;
+        let id = manager.start_run(test_request("fixture"))?.run_id;
+        let dir = manager.run_directory(&id)?;
+        let mut worker = Worker::new(
+            &manager,
+            &config,
+            manager.claim(&id)?,
+            backend,
+            &id,
+            dir.clone(),
+        );
+        worker.resources.jobs.insert("idle".into(), false);
+        worker.resources.turn_jobs.insert("idle".into());
+        if interrupt {
+            // Hold the first write open and drop the poll as a failed lease would.
+            let db = rusqlite::Connection::open(root.path().join("runs.sqlite"))?;
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            tokio::select! {
+                biased;
+                result = worker.collect_job_usage(false) => panic!("unexpected poll result: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            db.execute_batch("ROLLBACK")?;
+        }
+        assert_eq!(worker.cleanup().await, CleanupStatus::Complete);
+        let events = std::fs::read_to_string(dir.join("events.jsonl"))?;
+        let observations: Vec<_> = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["payload"].clone())
+            .filter(|event| {
+                event["data"]["job_id"] == "idle"
+                    && matches!(event["name"].as_str(), Some("turn_trace" | "turn_progress"))
+            })
+            .collect();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0]["name"], "turn_trace");
+        assert_eq!(observations[0]["data"]["availability"], "partial");
+        assert_eq!(observations[1]["name"], "turn_progress");
+        let receipt = &observations[1]["data"]["progress"];
+        assert_eq!(receipt["phase"], "model");
+        assert_eq!(receipt["idle_timeout_s"], 1);
+        assert_eq!(receipt["stop_confirmed"], true);
+        let usage: Usage = serde_json::from_slice(&std::fs::read(dir.join("usage.json"))?)?;
+        assert_eq!(usage.tokens, 3);
+        Ok(())
+    }
+
+    fn confirmed_idle_receipts(run: &Path, job: &str) -> Result<Vec<Value>> {
+        let events = std::fs::read_to_string(run.join("events.jsonl"))?;
+        Ok(events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["payload"].clone())
+            .filter(|e| e["name"] == "turn_progress" && e["data"]["job_id"] == job)
+            .map(|e| e["data"]["progress"].clone())
+            .filter(|p| p["idle_timeout_s"] == 1 && p["stop_confirmed"] == true)
+            .collect())
     }
 
     #[tokio::test]
@@ -2896,12 +3039,46 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
             include_str!("../tests/fixtures/failed_solver.py"),
         )?;
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-        let runtime = AcpRuntime::new(XiaooRuntime::with_executable(executable));
+        let agent = XiaooRuntime::with_executable(executable);
+        let runtime = if scenario == "idle" {
+            AcpRuntime::for_solver(
+                agent,
+                Ok(platform_agent_acp::ToolLimits {
+                    tool_idle_timeout_s: Some(1),
+                    model_idle_timeout_s: Some(1),
+                    ..Default::default()
+                }),
+                |s| s,
+            )
+        } else {
+            AcpRuntime::new(agent)
+        };
         run_worktree_plugin(
             include_str!("../tests/fixtures/stopped_turn_search.py"),
             Arc::new(runtime),
         )
         .await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn idle_terminal_allows_the_turn_to_continue_until_model_timeout() -> Result<()> {
+        let (root, run) =
+            tokio::time::timeout(Duration::from_secs(30), run_failed_solver("idle")).await??;
+        let db = rusqlite::Connection::open(root.path().join("state/backend.sqlite"))?;
+        let job: String = db.query_row(
+            "SELECT id FROM own_objects WHERE kind='job'
+             AND json_extract(body, '$.state.failure.code') = 'model_idle_timeout'
+             AND json_extract(body, '$.pending') IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let receipts = confirmed_idle_receipts(&run, &job)?;
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0]["phase"], "terminal");
+        assert_eq!(receipts[1]["phase"], "model");
+        assert!(!json!(receipts).to_string().contains("next attempt"));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

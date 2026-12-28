@@ -14,6 +14,8 @@ use tokio::{sync::watch, task::JoinHandle};
 #[derive(Clone, Copy, Default)]
 pub struct ToolLimits {
     pub terminal: TerminalLimits,
+    pub tool_idle_timeout_s: Option<u32>,
+    pub model_idle_timeout_s: Option<u32>,
     pub read_lines: Option<usize>,
     pub tool_output_bytes: Option<usize>,
 }
@@ -175,6 +177,58 @@ impl ActiveTurn {
 }
 
 impl TerminalLimits {
+    async fn run(
+        self,
+        command: Option<Arc<progress::Command>>,
+        environment: &Environment,
+        grace: std::time::Duration,
+        backend: &dyn OperationBackend,
+        exec: ExecRequest,
+        output_limit: Option<u64>,
+    ) -> TerminalOutcome {
+        let cancel = exec.cancel.clone();
+        let execute = self.execute(backend, exec, output_limit);
+        let Some(command) = command else {
+            return self.terminal_result(output_limit, execute.await);
+        };
+        let reporter = command.clone();
+        let execute = platform_execution::COMMAND_PROGRESS
+            .scope(Arc::new(move |event| reporter.advance(event)), execute);
+        tokio::pin!(execute);
+        let idle = tokio::select! {
+            biased;
+            result = &mut execute => return self.terminal_result(output_limit, result),
+            _ = cancel.cancelled() => None,
+            seconds = command.expired() => {
+                cancel.cancel();
+                Some(seconds)
+            }
+        };
+        let mut outcome = match tokio::time::timeout(grace, execute).await {
+            Ok(result) => self.terminal_result(output_limit, result),
+            Err(_) => TerminalOutcome::Unconfirmed { stopped: false },
+        };
+        if let Some(seconds) = idle {
+            match &mut outcome {
+                TerminalOutcome::Exited(output) if !command.finished_first() => {
+                    let meta =
+                        &mut output["exitStatus"]["_meta"]["org.openeuler.xgovernor/terminal"];
+                    if meta["timedOut"] != true {
+                        meta["timedOut"] = true.into();
+                        meta["timeoutSource"] = "tool_idle".into();
+                        meta["timeoutMs"] = (u64::from(seconds) * 1000).into();
+                        command.stopped_idle(seconds);
+                    }
+                }
+                TerminalOutcome::Unconfirmed { .. } => {
+                    environment.fail(Cause::idle(RuntimePhase::Terminal, seconds, false))
+                }
+                _ => {}
+            }
+        }
+        outcome
+    }
+
     fn terminal_result(
         self,
         requested_bytes: Option<u64>,
@@ -308,6 +362,9 @@ impl Operations for AcpOperations {
         };
         match operation {
             Operation::ReadFile(request) => {
+                let _activity = turn
+                    .progress
+                    .enter(Activity::File(context.operation_id.clone()));
                 let bytes = with_operation_context(
                     context,
                     self.backend.files().read_bytes(ReadBytesRequest {
@@ -342,6 +399,9 @@ impl Operations for AcpOperations {
                 Ok(json!({"content":content}))
             }
             Operation::WriteFile(request) => {
+                let _activity = turn
+                    .progress
+                    .enter(Activity::File(context.operation_id.clone()));
                 with_operation_context(
                     context,
                     self.backend.files().write_bytes(WriteBytesRequest {
@@ -394,11 +454,27 @@ impl Operations for AcpOperations {
                 if turn.cancel.is_cancelled() || environment.blocked.is_cancelled() {
                     return Err(Error::invalid_params());
                 }
+                let owner = request
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(progress::TERMINAL_OWNER))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let activity = turn.progress.enter(Activity::Terminal(id.clone(), owner));
+                let command = turn.progress.command(id.clone());
+                let grace = turn.grace;
                 let task = tokio::spawn(with_operation_context(context, async move {
-                    let result = limits
-                        .execute(backend.as_ref(), exec, request.output_byte_limit)
+                    let _activity = activity;
+                    let outcome = limits
+                        .run(
+                            command,
+                            &environment,
+                            grace,
+                            backend.as_ref(),
+                            exec,
+                            request.output_byte_limit,
+                        )
                         .await;
-                    let outcome = limits.terminal_result(request.output_byte_limit, result);
                     if let TerminalOutcome::Unconfirmed { stopped } = outcome {
                         let mut cause = Cause::unknown("terminal", "execution");
                         cause.stopped = stopped;

@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 mod environment;
 mod operations;
+mod progress;
+use progress::{Activity, Progress};
 mod state;
 use environment::{Cause, Environment};
 use operations::AcpOperations;
@@ -58,6 +60,8 @@ pub trait AcpAgent: Send + Sync {
 }
 
 struct ActiveTurn {
+    progress: Arc<Progress>,
+    grace: std::time::Duration,
     session: SessionId,
     id: String,
     cancel: CancellationToken,
@@ -88,6 +92,9 @@ impl Permissions for AcpPermissions {
         self.environment
             .check()
             .map_err(|_| Error::invalid_params())?;
+        let _waiting = turn.progress.enter(Activity::Permission(
+            request.tool_call.tool_call_id.to_string(),
+        ));
         let fields = request.tool_call.fields;
         let decide = |category| {
             turn.policy.decide(ToolPermission {
@@ -503,7 +510,10 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         let permissions = &session.operations.permissions;
         permissions.environment.check()?;
         let policy = ToolPolicyContext::from_turn(&request)?;
+        let (events, mut pending) = mpsc::unbounded_channel();
         let turn = Arc::new(ActiveTurn {
+            progress: Arc::new(Progress::new(session.operations.limits, events.clone())),
+            grace: client.cancel_grace,
             policy,
             session: session.id.clone(),
             id: request.turn_id,
@@ -526,7 +536,6 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         permissions.rejected.store(false, Ordering::Release);
         *permissions.turn.lock().unwrap() = Some(turn.clone());
         // A slow event consumer must never stall ACP callbacks or cancellation.
-        let (events, mut pending) = mpsc::unbounded_channel();
         let (output, receiver) = mpsc::channel(64);
         tokio::spawn(async move {
             while let Some(event) = pending.recv().await {
@@ -580,7 +589,12 @@ struct TurnUpdates {
 }
 
 impl TurnUpdates {
-    fn record(&mut self, update: SessionUpdate, events: &mpsc::UnboundedSender<RuntimeEvent>) {
+    fn record(
+        &mut self,
+        update: SessionUpdate,
+        progress: &Progress,
+        events: &mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
         use RuntimeToolActivityPhase::{Begin, End};
         use RuntimeToolActivityStatus::{Failed, Running, Succeeded};
         let thought = matches!(update, SessionUpdate::AgentThoughtChunk(_));
@@ -588,6 +602,7 @@ impl TurnUpdates {
         let call: ToolCallUpdate = match update {
             SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let ContentBlock::Text(content) = chunk.content {
+                    progress.model(content.text.len());
                     if thought {
                         self.trace.text(RuntimeStepKind::Thought, &content.text);
                     } else {
@@ -603,6 +618,12 @@ impl TurnUpdates {
         };
         let id = call.tool_call_id.to_string();
         let fields = call.fields;
+        progress.tool(
+            &id,
+            fields.status,
+            fields.content.as_deref(),
+            fields.raw_output.as_ref(),
+        );
         let publish = |phase, status, name| {
             let _ = events.send(RuntimeEvent::ToolActivity {
                 activity_id: id.clone(),
@@ -663,6 +684,19 @@ fn blocked_prompt_error(data: &Value) -> Option<Value> {
     )
 }
 
+async fn prompt_or_idle<T>(
+    prompt: impl std::future::Future<Output = T>,
+    progress: &Progress,
+) -> Result<T, (RuntimePhase, u32)> {
+    tokio::select! {
+        biased;
+        reply = prompt => Ok(reply),
+        // A stream of immediately readable updates can exhaust the task's
+        // cooperative budget. Only the short idle check bypasses that budget.
+        idle = tokio::task::unconstrained(progress.expired()) => Err(idle),
+    }
+}
+
 async fn run_turn(
     session: Arc<Session>,
     mut client: OwnedMutexGuard<Client>,
@@ -673,15 +707,29 @@ async fn run_turn(
     let mut updates = TurnUpdates::default();
     let permissions = &session.operations.permissions;
     let environment = &permissions.environment;
-    let reply = tokio::select! {
-        biased;
-        _ = environment.blocked.cancelled() => Err(crate::Error::Protocol("ACP environment blocked")),
-        reply = client.prompt(
+    let reply = {
+        let prompt = client.prompt(
             PromptRequest::new(session.id.clone(), vec![input.into()]),
             &turn.cancel,
-            |notice| updates.record(notice.update, &events),
-        ) => reply,
+            |notice| updates.record(notice.update, &turn.progress, &events),
+        );
+        tokio::pin!(prompt);
+        tokio::select! {
+            biased;
+            _ = environment.blocked.cancelled() => Err(crate::Error::Protocol("ACP environment blocked")),
+            result = prompt_or_idle(&mut prompt, &turn.progress) => match result {
+                Ok(reply) => reply,
+                Err((phase, seconds)) => {
+                    if !turn.cancel.is_cancelled() {
+                        let fenced = turn.block(session.operations.backend.as_ref()).is_ok();
+                        environment.fail(Cause::idle(phase, seconds, fenced));
+                    }
+                    prompt.await
+                }
+            }
+        }
     };
+    turn.progress.cleanup();
     updates.trace.end_text();
     let backend = &session.operations.backend;
     let cancelled = turn.cancel.is_cancelled();
@@ -781,6 +829,10 @@ async fn run_turn(
         });
     }
     let mut failure = environment.finish(settled, complete);
+    if let Some((phase, limit)) = environment.idle_timeout() {
+        turn.progress
+            .idle(phase, limit, settled && !environment.unknown());
+    }
     // An uncertain cleanup prevents replay. Keep the already sanitized prompt
     // diagnosis independently of the environment's stop and cleanup receipts.
     if let (true, Some(error), Err(code)) = (prompt_replied, &mut failure, &outcome) {

@@ -420,6 +420,8 @@ MCTS 和 BoN 只接受 `generic` 任务，默认允许联网。
 | `goal_max_bytes`、`context_max_bytes` | 任务目标、补充说明的大小。 |
 | `model_request_timeout_s` | xiaoO 处理任务时，每次非流式模型请求的时限。 |
 | `command_timeout_s` | 沙箱命令的时限，包括通过终端运行的搜索。直接读写文件沿用各自的设置。 |
+| `tool_idle_timeout_s` | ACP 工具执行中允许连续无进展的秒数。可观察的终端各自计时。 |
+| `model_idle_timeout_s` | 已观察到模型生成后，允许连续没有有效增量的秒数。 |
 | `git_clone_timeout_ms` | Git 克隆的时限。 |
 | `permission_timeout_ms` | 等待工具权限决定的时限。 |
 | `host_operation_timeout_ms` | 单次宿主操作的时限，Agent 回合和执行命令除外。 |
@@ -430,6 +432,14 @@ MCTS 和 BoN 只接受 `generic` 任务，默认允许联网。
 | `candidate_file_max_bytes`、`candidate_file_max_chars` | 每个候选文件的大小和字数。跳过二进制和无法解码的文件。 |
 | `candidate_max_chars`、`selection_max_chars`、`selection_model_timeout_ms` | 单个方案的材料长度、最终选择时的材料总长度、模型调用时限。 |
 | `e2b_bootstrap` | 初始化文件的条目数 `max_entries`、单文件大小 `max_file_bytes`、总大小 `max_total_bytes`。 |
+
+两项空闲时限默认均不限。例如在配置文件中只设置 `{"limits":{"tool_idle_timeout_s":120}}`，模型生成就没有空闲时限。
+
+- 模型从首个非空回复或推理增量开始计时。等待首个增量、执行工具、等待权限和清理期间不计算模型空闲时间。
+- 工具报告 `in_progress` 后独立计时。缺少状态的更新不能启动计时。文本、文件差异或结构化输出发生变化时只刷新对应工具的计时。重复状态、相同输出和文本重新分块不续时。等待权限只暂停发起请求的工具，其他工具和已登记的文件操作继续独立计时。
+- worktree 和 E2B 终端各自计时，标准输出或错误输出新增字节会刷新计时。只有通过 ACP 终端引用或显式工具调用 ID 关联的外层工具，才会在终端启动计时后沿用该终端的计时。终端尚未报告启动或输出时，外层工具继续独立计时。Docker 不提供执行中的终端输出，无法判定单条命令是否空闲。长时间静默的编译可放宽或省略工具空闲时限。要限制持续输出的命令，请另设 `command_timeout_s`。
+
+终端超时只停止对应命令。确认停止并收到退出状态后，Agent 可在本回合继续。模型或外层工具超时，或终端停止无法确认时，宿主会取消当前回合并报告作业失败。
 
 #### 工作区限制
 

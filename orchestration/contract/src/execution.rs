@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-pub use platform_contracts_agent::{EXECUTION_ENVIRONMENT_UNUSABLE, OPERATION_RESULT_UNKNOWN};
+pub use platform_contracts_agent::{
+    RuntimeProgress, EXECUTION_ENVIRONMENT_UNUSABLE, OPERATION_RESULT_UNKNOWN,
+};
 use serde::{Deserialize, Serialize};
 
 /// Effective policy for every search, scoring and evaluation branch. A backend
@@ -609,6 +611,10 @@ pub trait ExecutionBackend: Send + Sync {
     async fn file_write(&self, request: FileWriteRequest) -> BackendResult<FileWritten>;
     async fn diff(&self, request: DiffRequest) -> BackendResult<Content>;
     async fn release(&self, request: ReleaseRequest) -> BackendResult<Released>;
+    /// Drain sampled progress and stop receipts, including the final observation.
+    fn take_turn_progress(&self, _job_id: &str) -> Vec<RuntimeProgress> {
+        Vec::new()
+    }
     /// Consume the newest changed snapshot, if the backend reports live activity.
     fn take_turn_activity(&self, _job_id: &str) -> Option<TurnActivity> {
         None

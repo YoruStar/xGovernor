@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use orchestration_backend_own::OwnBackend;
 use orchestration_compat as compat;
 use orchestration_contract::execution::*;
+use orchestration_contract::rpc::{WireCancelJobResponse, WireCancelJobStatus};
 use platform_contracts_agent::*;
 use platform_contracts_sandbox::{ProviderKind, ProviderLifecycle};
 use platform_sandbox::{
@@ -307,6 +308,57 @@ async fn worktree_agent_turn_returns_a_terminal_result() {
     let (backend, _, context, state) = worktree_fixture(&root.0).await;
     let fixture = worktree_compat(&backend, context, state);
     compat::agent_turn(&fixture).await;
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_admission_and_late_cancellation_keep_the_completed_job() {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let f = worktree_compat(&backend, context, state);
+    let branch = backend
+        .fork(f.fork_request("fork", &f.root_state_id))
+        .await
+        .unwrap();
+    let request = AgentTurnRequest {
+        context: f.mutation("turn"),
+        branch_id: branch.branch_id,
+        input: "work".into(),
+        profile: None,
+        tool_policy: None,
+    };
+    let job = backend.agent_turn(request.clone()).await.unwrap().job_id;
+    let first = backend.wait_job(f.context.clone(), &job).await.unwrap();
+    assert!(matches!(&first, JobState::Completed(result) if result.output == "ready"));
+    let (cancel, replay) = tokio::join!(
+        backend.cancel_job(CancelJobRequest {
+            context: f.mutation("cancel"),
+            job_id: job.clone(),
+            reason: "stop".into(),
+        }),
+        backend.agent_turn(request)
+    );
+    let cancel = cancel.unwrap();
+    assert_eq!(cancel.status, CancelJobStatus::Completed);
+    assert_eq!(
+        WireCancelJobResponse::from(cancel).status,
+        WireCancelJobStatus::Completed
+    );
+    assert_eq!(replay.unwrap().job_id, job);
+    assert_eq!(
+        backend.wait_job(f.context.clone(), &job).await.unwrap(),
+        first
+    );
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn active_command_cancellation_is_repeatable() {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let mut f = worktree_compat(&backend, context, state);
+    f.cancellable_argv = vec!["sleep".into(), "60".into()];
+    compat::cancel_job(&f).await;
     backend.cleanup().await.unwrap();
 }
 

@@ -217,6 +217,10 @@ macro_rules! record_calls {
                 }
             )+
 
+            fn take_turn_progress(&self, job_id: &str) -> Vec<RuntimeProgress> {
+                self.inner.take_turn_progress(job_id)
+            }
+
             fn take_turn_activity(&self, job_id: &str) -> Option<TurnActivity> {
                 self.inner.take_turn_activity(job_id)
             }

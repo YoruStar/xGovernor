@@ -28,7 +28,7 @@ use super::{io, isolation, KIND};
 use crate::exec_control::{
     classify_before_dispatch, not_started, not_started_with_stderr, CommandControl,
 };
-use crate::execution::OPERATION_CONTEXT;
+use crate::execution::{CommandEvent, CommandProgress, COMMAND_PROGRESS, OPERATION_CONTEXT};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -361,6 +361,7 @@ impl OperationExec for WorktreeOperations {
         let flight = control.register_operation(context)?;
         let (stopping, stopped) = tokio::sync::oneshot::channel();
         let pending = flight.clone();
+        let progress = COMMAND_PROGRESS.try_with(Clone::clone).ok();
         let supervisor = crate::execution::supervise(move |owner| async move {
             // The caller can disappear before the supervisor has reaped the child.
             let mut guard = Some(guard);
@@ -387,10 +388,11 @@ impl OperationExec for WorktreeOperations {
                 &marker,
                 flight.wait_for_stop(owner, &request.cancel),
                 stopping,
+                &progress,
             )
             .await
             .map_err(unconfirmed)
-            .and_then(|output| read_command_receipt(&receipt, output));
+            .and_then(|output| read_command_receipt(&receipt, output, &progress));
             let _ = std::fs::remove_file(marker);
             let _ = std::fs::remove_file(receipt);
             let settled = result.is_ok()
@@ -444,12 +446,29 @@ async fn guard_output(
     marker: &Path,
     stop: impl std::future::Future<Output = ()>,
     stopping: tokio::sync::oneshot::Sender<()>,
+    progress: &Option<CommandProgress>,
 ) -> std::io::Result<std::process::Output> {
     let mut stdin = child.stdin.take().expect("piped worktree input");
     let mut out = child.stdout.take().expect("piped worktree output");
     let mut err = child.stderr.take().expect("piped worktree errors");
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
+    if let Some(report) = progress {
+        report(CommandEvent::Started);
+    }
+    async fn drain(
+        stream: &mut (impl AsyncRead + Unpin),
+        progress: &Option<CommandProgress>,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        loop {
+            let count = stream.read_buf(&mut data).await?;
+            if count == 0 {
+                return Ok(data);
+            }
+            if let Some(report) = progress {
+                report(CommandEvent::Output(count));
+            }
+        }
+    }
     let feed = async move {
         stdin.write_all(&env).await?;
         stdin.shutdown().await
@@ -476,11 +495,11 @@ async fn guard_output(
     let (status, _, read_out, read_err) = tokio::join!(
         wait,
         feed,
-        out.read_to_end(&mut stdout),
-        err.read_to_end(&mut stderr)
+        drain(&mut out, progress),
+        drain(&mut err, progress)
     );
-    read_out?;
-    read_err?;
+    let stdout = read_out?;
+    let stderr = read_err?;
     Ok(std::process::Output {
         status: status?,
         stdout,
@@ -491,6 +510,7 @@ async fn guard_output(
 fn read_command_receipt(
     path: &Path,
     output: std::process::Output,
+    progress: &Option<CommandProgress>,
 ) -> Result<ExecResult, OperationError> {
     let receipt = std::fs::read(path).and_then(|bytes| {
         serde_json::from_slice::<(Option<i32>, bool, bool)>(&bytes).map_err(std::io::Error::from)
@@ -500,17 +520,24 @@ fn read_command_receipt(
             "worktree command rejected before launch",
             output.stderr,
         )),
-        Ok((Some(code), false, true)) => Err(crate::exec_control::stopped_command(
-            output.stdout,
-            output.stderr,
-            code,
-        )),
-        Ok((exit_code, timed_out, _)) => Ok(ExecResult {
-            stdout: output.stdout,
-            stderr: output.stderr,
-            exit_code: exit_code.map(crate::process_group::shell_exit_code),
-            timed_out,
-        }),
+        Ok((exit_code, timed_out, stopped)) => {
+            if let Some(report) = progress {
+                report(CommandEvent::Exited { stopped });
+            }
+            if let (Some(code), false, true) = (exit_code, timed_out, stopped) {
+                return Err(crate::exec_control::stopped_command(
+                    output.stdout,
+                    output.stderr,
+                    code,
+                ));
+            }
+            Ok(ExecResult {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exit_code: exit_code.map(crate::process_group::shell_exit_code),
+                timed_out,
+            })
+        }
         Err(error) => Err(OperationError::ExecutionInterrupted {
             message: format!("worktree cleanup unconfirmed: {error}"),
             stdout: output.stdout,

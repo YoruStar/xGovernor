@@ -4,6 +4,16 @@ use platform_contracts_operation::{OperationBackend, OperationContext, Operation
 
 tokio::task_local! { pub static OPERATION_CONTEXT: OperationContext; }
 
+/// Supervisor observations for one command. A stop request may arrive
+/// after foreground exit while descendants are still being reaped.
+pub enum CommandEvent {
+    Started,
+    Output(usize),
+    Exited { stopped: bool },
+}
+pub type CommandProgress = std::sync::Arc<dyn Fn(CommandEvent) + Send + Sync>;
+tokio::task_local! { pub static COMMAND_PROGRESS: CommandProgress; }
+
 /// Keep one command owner alive until it has settled the process, even if
 /// the awaiting HTTP, tool or startup future disappears. Closing the sender
 /// requests cancellation of this operation alone.

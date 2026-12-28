@@ -38,6 +38,10 @@ Agent 回合与命令执行先返回回执，随后按序发送 `host.job.*` 通
 
 当 `host.job.failed` 的 `failure.code` 为 `operation_result_unknown`（操作结果未确认）或 `execution_environment_unusable`（执行实例失效）时，禁止在同一实例重新派发回合。`job_id` 标识失败作业，`failure.message` 保留首个已知故障及相关环境诊断。
 
+启用空闲时限后，`agent.turn_progress` 版本 1 按 `job_id` 记录阶段 `phase`、回合内相对时间 `elapsed_ms`、累计字节数 `bytes` 和活动序号 `sequence`。超时回执还包含 `idle_timeout_s` 和 `stop_confirmed`。事件不含模型内容或命令输出。
+
+`host.job.failed` 的 `failure.code` 为 `model_idle_timeout` 或 `tool_idle_timeout` 时，当前回合已因空闲超时终止。单条终端超时且确认停止时，ACP 终端回执的 `timeoutSource` 为 `tool_idle`，作业可以继续。
+
 无需工作负载截止时间时，宿主请求可省略 `timeout_ms`；显式指定时须为正毫秒数。`host.exec` 的 `timeout_ms` 只限制命令执行，排队和等待作业受理回执不消耗该时限。超时与不确定变更处理不能替代显式的取消确认。`ExportWorkspaceRequest.max_bytes` 为可选项；配置上限后，超限归档会被拒绝且不发布残缺输出。
 
 ## 控制单回合的工作区工具

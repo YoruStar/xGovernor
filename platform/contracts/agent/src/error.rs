@@ -51,6 +51,9 @@ pub const OPERATION_RESULT_UNKNOWN: &str = "operation_result_unknown";
 /// The instance cannot be reused even though no operation remains uncertain.
 pub const EXECUTION_ENVIRONMENT_UNUSABLE: &str = "execution_environment_unusable";
 
+pub const MODEL_IDLE_TIMEOUT: &str = "model_idle_timeout";
+pub const TOOL_IDLE_TIMEOUT: &str = "tool_idle_timeout";
+
 /// A transportable failure emitted by an agent runtime or worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeFailure {

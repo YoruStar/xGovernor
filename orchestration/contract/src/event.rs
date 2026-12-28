@@ -26,6 +26,14 @@ pub struct RunEvent {
 }
 
 impl EventPayload {
+    pub fn turn_progress(job_id: &str, progress: crate::execution::RuntimeProgress) -> Self {
+        Self::observation(
+            "agent",
+            "turn_progress",
+            serde_json::json!({"job_id":job_id, "progress":progress}),
+        )
+    }
+
     pub fn observation(namespace: &str, name: &str, data: Value) -> Self {
         Self::Extension {
             namespace: namespace.into(),
