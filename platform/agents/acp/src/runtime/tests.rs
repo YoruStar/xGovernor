@@ -110,8 +110,13 @@ impl OperationExecutionControl for Backend {
 #[async_trait]
 impl OperationExec for Backend {
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
-        if let Some(cwd) = request.cwd.filter(|path| path.0 == "/outside") {
-            return Err(OperationError::PermissionDenied { path: cwd.0 });
+        if let Some(BackendPath(path)) = request.cwd {
+            match path.as_str() {
+                "/outside" => return Err(OperationError::PermissionDenied { path }),
+                "/missing" => return Err(OperationError::NotFound { path }),
+                "/file" => return Err(OperationError::NotDirectory { path }),
+                _ => {}
+            }
         }
         self.started.cancel();
         if request.command == "disconnect" {
@@ -119,7 +124,36 @@ impl OperationExec for Backend {
                 message: "lost command receipt".into(),
             });
         }
-        let timed_out = request.command == "timeout";
+        if matches!(request.command.as_str(), "exit143" | "timeout0") {
+            let timed_out = request.command == "timeout0";
+            return Ok(ExecResult {
+                stdout: b"output".to_vec(),
+                stderr: vec![],
+                exit_code: Some(if timed_out { 0 } else { 143 }),
+                timed_out,
+            });
+        }
+        if request.command == "cancel_before_start" {
+            request.cancel.cancelled().await;
+        }
+        if matches!(
+            request.command.as_str(),
+            "rejected" | "cancel_before_start" | "no_receipt"
+        ) {
+            return Err(OperationError::ExecutionInterrupted {
+                message: "private diagnostics".into(),
+                stdout: vec![],
+                stderr: vec![],
+                state: if request.command == "no_receipt" {
+                    ExecutionState::RunningOrCompleted
+                } else {
+                    ExecutionState::NotStarted
+                },
+                exit_code: None,
+                timed_out: None,
+            });
+        }
+        let timed_out = matches!(request.command.as_str(), "timeout" | "unconfirmed_exit");
         if !timed_out {
             request.cancel.cancelled().await;
             self.stopped.cancel();
@@ -137,8 +171,12 @@ impl OperationExec for Backend {
             message: "stopped".into(),
             stdout: b"partial".to_vec(),
             stderr: vec![],
-            state: ExecutionState::RunningOrCompleted,
-            exit_code: Some(137),
+            state: if request.command == "unconfirmed_exit" {
+                ExecutionState::RunningOrCompleted
+            } else {
+                ExecutionState::StopConfirmed
+            },
+            exit_code: Some(if timed_out { 143 } else { 137 }),
             timed_out: Some(timed_out),
         })
     }
@@ -214,7 +252,10 @@ async fn start(scenario: &'static str, reject_block: bool) -> Arc<AcpRuntime<Age
     let limits = ToolLimits {
         read_lines: Some(1),
         tool_output_bytes: Some(5),
-        ..Default::default()
+        terminal: TerminalLimits {
+            timeout_ms: Some(2500),
+            ..Default::default()
+        },
     };
     let runtime = Arc::new(AcpRuntime::for_solver(Agent(scenario), Ok(limits), |s| s));
     let request = serde_json::from_value(json!({
@@ -313,6 +354,31 @@ async fn losing_the_agent_with_an_outstanding_write_is_unknown() {
         if error.code == "operation_result_unknown")
     );
     runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_timeout_survives_acp_schema_decoding() {
+    let output = TerminalLimits::default()
+        .execute(
+            &Backend::new(false),
+            ExecRequest {
+                command: "timeout0".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let wait: WaitForTerminalExitResponse =
+        serde_json::from_value(output["exitStatus"].clone()).unwrap();
+    let output: TerminalOutputResponse = serde_json::from_value(output).unwrap();
+    let status = output.exit_status.unwrap();
+    assert_eq!(wait.exit_status.exit_code, Some(0));
+    assert_eq!(wait.meta, status.meta);
+    let meta = wait.meta.unwrap();
+    let terminal = &meta["org.openeuler.xgovernor/terminal"];
+    assert_eq!(terminal["timedOut"], true);
+    assert!(terminal["timeoutMs"].is_null());
 }
 
 #[tokio::test]

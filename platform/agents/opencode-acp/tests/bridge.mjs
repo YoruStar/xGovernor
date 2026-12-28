@@ -54,9 +54,17 @@ const edit = { path: "a", oldString: "x", newString: "y" };
 const write = { path: "a", content: "new" };
 const shell = { command: "echo done" };
 
-async function finish(output = "", truncated = false, exitCode = 0) {
-  await next("terminal/wait_for_exit", { exitCode });
-  await next("terminal/output", { output, truncated });
+function status(exitCode, timedOut) {
+  if (timedOut === undefined) return { exitCode };
+  return { exitCode, _meta: { "org.openeuler.xgovernor/terminal": {
+    timedOut, timeoutMs: 2500, timeoutSource: timedOut ? "sandbox" : null, stopConfirmed: true,
+  } } };
+}
+
+async function finish(output = "", truncated = false, exitCode = 0, timedOut) {
+  const exitStatus = status(exitCode, timedOut);
+  await next("terminal/wait_for_exit", exitStatus);
+  await next("terminal/output", { output, truncated, exitStatus });
   await next("terminal/release", {});
 }
 
@@ -145,14 +153,115 @@ await next("terminal/create", { terminalId: "prepare" });
 await finish("probe failed", false, 1);
 await failed;
 
-// An explicit cwd rejection leaves no process to kill and no pending mutation.
-const denied = assert.rejects(run("shell", { ...shell, workdir: "/outside" }), /blocked cwd/);
-await next("terminal/create", { terminalId: "denied" });
-const wait = await next("terminal/wait_for_exit");
-wait.reply(undefined, { code: -32602, message: "blocked cwd", data: { reason: "permission_denied" } });
-await next("terminal/release", {});
-await denied;
+const timeout = /timed out|timeout/i;
+for (const code of [143, 0]) {
+  const result = run("shell", shell);
+  await next("terminal/create", { terminalId: "timeout" });
+  await finish("partial", true, code, true);
+  const { content } = await result;
+  assert.match(content, timeout);
+  assert.ok(content.includes(`exit=${code}`));
+  assert.match(content, /partial/);
+  assert.match(content, /truncated/);
+}
 
+// A timed-out probe cannot authorize further filesystem operations.
+for (const [id, args] of [["read", { path: "." }], ["write", write],
+                          ["grep", { pattern: "x" }], ["glob", { pattern: "*" }]]) {
+  const failed = assert.rejects(run(id, args), timeout);
+  await next("terminal/create", { terminalId: id });
+  await finish("partial", false, 0, true);
+  await failed;
+}
+
+// Only the structured rejection permits skipping kill and a second wait.
+for (const reason of ["permission_denied", "invalid_path", "not_started"]) {
+  const denied = assert.rejects(run("shell", { ...shell, workdir: "/outside" }),
+    error => error.constructor.name === "TerminalRejected");
+  await next("terminal/create", { terminalId: "denied" });
+  const wait = await next("terminal/wait_for_exit");
+  wait.reply(undefined, { code: -32602, message: "rejected", data: { reason } });
+  await next("terminal/release", {});
+  await denied;
+
+  const result = run("shell", shell);
+  await next("terminal/create", { terminalId: "next" });
+  await finish("ordinary", false, 143, false);
+  const { content } = await result;
+  assert.match(content, /exit=143/);
+  assert.doesNotMatch(content, timeout);
+}
+
+const unknown = error => error.constructor.name === "UnknownOutcome";
+
+// Lose a concurrent search's release while another tool is awaiting a reply.
+for (const [id, args] of [["edit", edit], ["write", write], ["read", { path: "." }], ["shell", shell]]) {
+  await bridge.setup(ctx);
+  const controller = new AbortController();
+  const pending = assert.rejects(run(id, args, controller), id === "shell" ? { name: "AbortError" } : unknown);
+  const held = await next(id === "edit" ? "fs/read_text_file" : "terminal/create");
+  const search = assert.rejects(run("grep", { pattern: "x" }), unknown);
+  await next("terminal/create", { terminalId: "search" });
+  await next("terminal/wait_for_exit", status(0, false));
+  await next("terminal/output", { output: "", truncated: false });
+  (await next("terminal/release")).reply(null);
+  await search;
+
+  const forbid = method => assert.ok(!["fs/write_text_file", "terminal/create"].includes(method), method);
+  events.on("request", forbid);
+  if (id === "edit") {
+    held.reply({ content: "x" });
+  } else if (id === "shell") {
+    controller.abort();
+    held.reply({ terminalId: id });
+    for (const method of ["kill", "wait_for_exit", "release"]) {
+      const { params } = await next("terminal/" + method, {});
+      assert.equal(params.terminalId, id);
+    }
+  } else {
+    held.reply({ terminalId: id });
+    await finish();
+  }
+  await pending;
+  await assert.rejects(run("grep", { pattern: "x" }), unknown);
+  events.off("request", forbid);
+}
+
+for (const failure of ["wait", "release", "rejected", "stop"]) {
+  await bridge.setup(ctx);
+  const reading = failure === "stop";
+  const lost = assert.rejects(reading ? run("read", { path: "." }) : run("shell", shell), unknown);
+  await next("terminal/create", { terminalId: "lost" });
+  const blocked = reading ? undefined : assert.rejects(run("write", write), unknown);
+  if (failure === "stop") {
+    const unconfirmed = status(0, true);
+    unconfirmed._meta["org.openeuler.xgovernor/terminal"].stopConfirmed = false;
+    await next("terminal/wait_for_exit", unconfirmed);
+    await next("terminal/kill", {});
+    await next("terminal/wait_for_exit", unconfirmed);
+    await next("terminal/release", {});
+  } else if (failure === "wait") {
+    const error = { code: -32603, message: "rejected" };
+    (await next("terminal/wait_for_exit")).reply(undefined, error);
+    await next("terminal/kill", {});
+    (await next("terminal/wait_for_exit")).reply(undefined, error);
+    await next("terminal/release", {});
+  } else {
+    if (failure === "rejected") {
+      const wait = await next("terminal/wait_for_exit");
+      wait.reply(undefined, { code: -32602, message: "rejected", data: { reason: "not_started" } });
+    } else {
+      await next("terminal/wait_for_exit", status(0, true));
+      await next("terminal/output", { output: "", truncated: false });
+    }
+    (await next("terminal/release")).reply(null);
+  }
+  await Promise.all([lost, blocked]);
+  await assert.rejects(run("shell", shell), unknown);
+  await assert.rejects(run("edit", edit), unknown);
+}
+
+await bridge.setup(ctx);
 // An unacknowledged write blocks all later mutations on this instance.
 const lost = assert.rejects(run("edit", edit));
 await next("fs/read_text_file", { content: "x" });

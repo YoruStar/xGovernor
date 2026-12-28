@@ -32,9 +32,22 @@
 
 `XGOVERNOR_AGENT_SEARCH_ENTRIES` 限制每页目录项和搜索结果条数，与工具请求的条数取较小值。未设置时不额外限制条数，设置时须为正整数。结果被截断时，提示会显示在分页内容之后。如果终端输出已被裁剪，返回的首条结果可能并非实际第一条。
 
-写入、目录列表、搜索和命令依赖客户端终端中的 Bash 及标准 Linux 工具。除非调用指定了毫秒级超时，否则命令会一直运行直至结束。
+写入、目录列表、搜索和命令依赖客户端终端中的 Bash 及标准 Linux 工具。除了 `shell` 调用指定的毫秒级超时，xGovernor 还可通过 `command_timeout_s` 限制每条沙箱命令。沙箱确认超时并停止后，模型会收到超时提示、实际退出码、已有输出和截断状态，即使退出码为 0 也会标明超时。目录探测、搜索或写入准备超时会中止本次工具调用，允许后续调用继续。
 
 在 worktree 和远程会话中，OpenCode 看到的工作区路径均为 `.`，写入、编辑和搜索均以相对路径上报工作区文件；客户端仍会收到绝对文件路径和终端工作目录。在 shell 命令中请使用 `"${TMPDIR:-/tmp}"` 存放临时文件。shell 输出和文件内容中已包含的绝对路径会原样保留。
+
+## xGovernor 的 ACP 终端回执
+
+`terminal/wait_for_exit` 的结果与 `terminal/output` 的 `exitStatus` 共用退出状态。xGovernor 在 `_meta["org.openeuler.xgovernor/terminal"]` 中提供以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `timedOut` | 沙箱是否报告命令超时。仅凭退出码或输出无法判定超时。 |
+| `timeoutSource` | 超时时为 `"sandbox"`，否则为 `null`。 |
+| `timeoutMs` | ACP 交给沙箱的命令时限（毫秒）。未指定时为 `null`，不推断后端自身的默认值。 |
+| `stopConfirmed` | 返回退出状态时为 `true`，表示命令已经停止。 |
+
+命令确定未启动时，等待和读取输出都会返回 JSON-RPC 错误 `-32602`，`error.data.reason` 为 `not_started`、`invalid_path` 或 `permission_denied`。适配器只需释放终端，释放成功后可继续调用。执行结果未知或无法确认停止时，xGovernor 返回 `-32603`。若无法确认终端清理或释放，适配器会阻止所有工具发起新的文件写入和终端命令。已发出的请求仍会等待回执，已有终端仍可请求清理。
 
 ## 在另一个 worktree 中继续会话
 

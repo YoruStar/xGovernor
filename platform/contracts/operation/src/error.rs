@@ -3,8 +3,10 @@
 pub enum ExecutionState {
     /// The command request was rejected before execution started.
     NotStarted,
-    /// The command may still be running or may already have completed remotely.
+    /// Cleanup is unconfirmed, even if the foreground command reported an exit code.
     RunningOrCompleted,
+    /// The supervisor confirmed cleanup, but observation was interrupted.
+    StopConfirmed,
 }
 
 impl std::fmt::Display for ExecutionState {
@@ -12,6 +14,7 @@ impl std::fmt::Display for ExecutionState {
         match self {
             Self::NotStarted => formatter.write_str("not_started"),
             Self::RunningOrCompleted => formatter.write_str("running_or_completed"),
+            Self::StopConfirmed => formatter.write_str("stop_confirmed"),
         }
     }
 }
