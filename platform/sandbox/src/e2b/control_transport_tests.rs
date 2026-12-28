@@ -393,8 +393,42 @@ fn command() -> E2bStartProcess {
         env: HashMap::new(),
         cwd: None,
         execution_timeout_ms: None,
+        cancel: Default::default(),
     }
 }
+#[tokio::test]
+async fn cancellation_after_registration_skips_remote_start() {
+    let (state, started, _, endpoint) = endpoint(StreamTail::Close).await;
+    for whole_turn in [false, true] {
+        state.execution.begin_turn("turn").unwrap();
+        let request = command();
+        let cancel = request.cancel.clone();
+        let caller = OPERATION_CONTEXT.scope(operation(), start_process(&state, request));
+        tokio::pin!(caller);
+        // Poll through registration without yielding to the spawned supervisor.
+        assert!(futures::poll!(&mut caller).is_pending());
+        if whole_turn {
+            state.execution.block_turn("turn");
+        } else {
+            cancel.cancel();
+        }
+        let result = tokio::select! {
+            biased;
+            _ = started.notified() => panic!("cancelled command reached Start"),
+            result = &mut caller => result,
+        };
+        assert!(matches!(
+            result.unwrap_err().into_operation_error(),
+            OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            }
+        ));
+        state.execution.drain("turn", true).await.unwrap();
+    }
+    endpoint.abort();
+}
+
 #[tokio::test]
 async fn aborted_caller_and_pending_start_are_drained_before_next_turn() {
     let (state, started, _, endpoint) = endpoint(StreamTail::Close).await;

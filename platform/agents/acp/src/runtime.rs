@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     process::Command,
-    sync::{mpsc, Mutex, OnceCell, OwnedMutexGuard},
+    sync::{mpsc, Mutex, OwnedMutexGuard},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -61,7 +61,6 @@ struct ActiveTurn {
     cancel: CancellationToken,
     policy: ToolPolicyContext,
     terminals: Mutex<HashMap<TerminalId, operations::Terminal>>,
-    drained: OnceCell<bool>,
 }
 
 #[derive(Default)]
@@ -465,7 +464,6 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             id: request.turn_id,
             cancel: CancellationToken::new(),
             terminals: Mutex::default(),
-            drained: OnceCell::new(),
         });
         session
             .operations
@@ -617,10 +615,10 @@ async fn run_turn(
     let grace = client.cancel_grace;
     let mut settled = client.unsettled_effects == 0;
     if cancelled || reply.is_err() {
-        let cancel = tokio::time::timeout(grace, turn.drain(backend.as_ref())).await;
-        settled &= matches!(cancel, Ok(true));
+        let cancel = tokio::time::timeout(grace, backend.cancel_turn(&turn.id)).await;
+        settled &= matches!(cancel, Ok(Ok(())));
     }
-    turn.terminals.lock().await.clear();
+    settled &= turn.finish_terminals(backend.as_ref()).await;
     let finish = tokio::time::timeout(grace, backend.finish_turn(&turn.id)).await;
     settled &= matches!(finish, Ok(Ok(())));
     let _ = session.operations.permissions.turn.lock().unwrap().take();

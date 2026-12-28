@@ -21,7 +21,7 @@ use platform_contracts_operation::{
     OperationBackend, OperationBackendCapabilities, OperationError, OperationExecutionControl,
     PathStat, SharedExportedFileHandle,
 };
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use super::{io, isolation, KIND};
@@ -229,14 +229,16 @@ impl OperationExec for WorktreeOperations {
                 .collect(),
         };
         let isolated = self.bwrap.is_some();
-        let access = self
-            .write_lease(if isolated {
-                libc::LOCK_EX
-            } else {
-                libc::LOCK_SH
-            })
-            .await
-            .map_err(not_started)?;
+        let mode = if isolated {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        let access = tokio::select! {
+            biased;
+            _ = request.cancel.cancelled() => return Err(not_started("command cancelled before launch")),
+            access = self.write_lease(mode) => access.map_err(not_started)?,
+        };
         let cwd = self.path(&cwd).map_err(classify_before_dispatch)?;
         let mut args = vec!["-I".into()];
         if isolated {
@@ -349,10 +351,17 @@ impl OperationExec for WorktreeOperations {
         helper.stdin(std::process::Stdio::piped());
         let control = self.control.clone();
         let flight = control.register_operation(context)?;
-        crate::execution::supervise(move |stopped| async move {
+        let (stopping, stopped) = tokio::sync::oneshot::channel();
+        let pending = flight.clone();
+        let supervisor = crate::execution::supervise(move |owner| async move {
             // The caller can disappear before the supervisor has reaped the child.
             let mut guard = Some(guard);
-            let mut child = match helper.spawn() {
+            if request.cancel.is_cancelled() {
+                drop(inherited);
+                control.complete_with(&flight, true, || drop(guard.take()));
+                return Err(not_started("command cancelled before launch"));
+            }
+            let child = match helper.spawn() {
                 Ok(child) => child,
                 Err(error) => {
                     drop(inherited);
@@ -364,44 +373,16 @@ impl OperationExec for WorktreeOperations {
             if let Some(lease) = &mut inherited {
                 lease.handed_off = true;
             }
-            let mut stdin = child.stdin.take().expect("piped worktree input");
-            let result = async {
-                let feed = async move {
-                    stdin.write_all(&env).await?;
-                    stdin.shutdown().await
-                };
-                let output = async {
-                    let (output, _) = tokio::join!(child.wait_with_output(), feed);
-                    output
-                };
-                tokio::pin!(output);
-                let result = tokio::select! {
-                    biased;
-                    result = &mut output => result,
-                    _ = async {
-                        tokio::select! {
-                            _ = stopped => flight.request_stop(),
-                            _ = flight.stopped() => {},
-                        }
-                    } => {
-                        if let Err(error) = File::create(&marker) {
-                            tracing::warn!(%error, "could not mark worktree command for cancellation");
-                        }
-                        output.await
-                    }
-                };
-                match result {
-                    Ok(output) => read_command_receipt(&receipt, output),
-                    Err(error) => Err(OperationError::ExecutionInterrupted {
-                        message: format!("worktree cleanup unconfirmed: {error}"),
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                        state: platform_contracts_operation::ExecutionState::RunningOrCompleted,
-                        exit_code: None,
-                        timed_out: None,
-                    }),
-                }
-            }.await;
+            let result = guard_output(
+                child,
+                env,
+                &marker,
+                flight.wait_for_stop(owner, &request.cancel),
+                stopping,
+            )
+            .await
+            .map_err(unconfirmed)
+            .and_then(|output| read_command_receipt(&receipt, output));
             let _ = std::fs::remove_file(marker);
             let _ = std::fs::remove_file(receipt);
             let settled = result.is_ok()
@@ -418,10 +399,85 @@ impl OperationExec for WorktreeOperations {
             }
             control.complete_with(&flight, settled, || drop(guard.take()));
             result
-        })
-        .await
-        .map_err(execution_error)?
+        });
+        tokio::pin!(supervisor);
+        tokio::select! {
+            result = &mut supervisor => result,
+            Ok(()) = stopped => {
+                match tokio::time::timeout(CLEANUP_TIMEOUT, supervisor).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // Only detach the waiter. The supervisor retains the lease
+                        // and can retire the flight on a late cleanup receipt.
+                        self.control.complete(&pending, false);
+                        return Err(unconfirmed("stop confirmation timed out"));
+                    }
+                }
+            }
+        }
+        .map_err(unconfirmed)?
     }
+}
+
+fn unconfirmed(error: impl std::fmt::Display) -> OperationError {
+    OperationError::ExecutionInterrupted {
+        message: format!("worktree cleanup unconfirmed: {error}"),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        state: ExecutionState::RunningOrCompleted,
+        exit_code: None,
+        timed_out: None,
+    }
+}
+
+async fn guard_output(
+    mut child: tokio::process::Child,
+    env: Vec<u8>,
+    marker: &Path,
+    stop: impl std::future::Future<Output = ()>,
+    stopping: tokio::sync::oneshot::Sender<()>,
+) -> std::io::Result<std::process::Output> {
+    let mut stdin = child.stdin.take().expect("piped worktree input");
+    let mut out = child.stdout.take().expect("piped worktree output");
+    let mut err = child.stderr.take().expect("piped worktree errors");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let feed = async move {
+        stdin.write_all(&env).await?;
+        stdin.shutdown().await
+    };
+    let wait = async {
+        tokio::select! {
+            biased;
+            status = child.wait() => status,
+            _ = stop => {
+                let _ = stopping.send(());
+                if let Err(error) = File::create(marker) {
+                    tracing::warn!(%error, "cannot create worktree stop marker, signalling supervisor");
+                    // The guard leads its own process group and has not been reaped.
+                    if let Some(pid) = child.id() {
+                        if let Err(error) = crate::process_group::signal_owned_group(pid as libc::pid_t, libc::SIGTERM) {
+                            tracing::warn!(%error, "could not signal worktree supervisor");
+                        }
+                    }
+                }
+                child.wait().await
+            }
+        }
+    };
+    let (status, _, read_out, read_err) = tokio::join!(
+        wait,
+        feed,
+        out.read_to_end(&mut stdout),
+        err.read_to_end(&mut stderr)
+    );
+    read_out?;
+    read_err?;
+    Ok(std::process::Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
 }
 
 fn read_command_receipt(
@@ -468,6 +524,15 @@ impl OperationExecutionControl for WorktreeOperations {
         self.control
             .drain_within(turn_id, false, CLEANUP_TIMEOUT)
             .await
+    }
+
+    fn requires_reclamation(&self, turn_id: &str) -> bool {
+        // A supervisor awaiting a late receipt still holds exclusive access.
+        // Once it releases that guard an unconfirmed flight cannot recover.
+        let Ok(_idle) = self.access.try_write() else {
+            return false;
+        };
+        self.control.has_unconfirmed(turn_id)
     }
 
     async fn finish_turn(&self, turn_id: &str) -> Result<(), OperationError> {

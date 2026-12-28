@@ -102,8 +102,8 @@ impl OperationExecutionControl for Backend {
         self.stopped.cancel();
         OperationExecutionControl::block_turn(self, id)
     }
-    async fn finish_turn(&self, _: &str) -> Result<(), OperationError> {
-        Ok(())
+    async fn finish_turn(&self, id: &str) -> Result<(), OperationError> {
+        OperationExecutionControl::block_turn(self, id)
     }
 }
 
@@ -119,7 +119,11 @@ impl OperationExec for Backend {
                 message: "lost command receipt".into(),
             });
         }
-        self.stopped.cancelled().await;
+        let timed_out = request.command == "timeout";
+        if !timed_out {
+            request.cancel.cancelled().await;
+            self.stopped.cancel();
+        }
         if request.command == "held" {
             self.exit.cancelled().await;
             return Ok(ExecResult {
@@ -135,7 +139,7 @@ impl OperationExec for Backend {
             stderr: vec![],
             state: ExecutionState::RunningOrCompleted,
             exit_code: Some(137),
-            timed_out: Some(false),
+            timed_out: Some(timed_out),
         })
     }
 }
@@ -312,6 +316,20 @@ async fn losing_the_agent_with_an_outstanding_write_is_unknown() {
 }
 
 #[tokio::test]
+async fn terminal_stops_and_timeouts_leave_other_tools_available() {
+    let runtime = start("terminal_stops", false).await;
+    let events = runtime.submit_turn(turn()).await.unwrap();
+    assert!(matches!(
+        terminal(events).await,
+        RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::Complete,
+            ..
+        }
+    ));
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_turn_can_clean_up_only_its_registered_terminals() {
     let runtime = start("cleanup", false).await;
     let mut events = runtime.submit_turn(turn()).await.unwrap();
@@ -356,7 +374,6 @@ async fn creation_waits_for_registration_and_release_waits_for_exit() {
         policy: ToolPolicyContext::from_turn(&turn()).unwrap(),
         cancel: CancellationToken::new(),
         terminals: Mutex::default(),
-        drained: OnceCell::new(),
     });
     let ops = AcpOperations {
         limits: ToolLimits::default(),

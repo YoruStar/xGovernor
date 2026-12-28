@@ -53,8 +53,26 @@ impl Flight {
         self.stop.notify_one();
     }
 
+    pub(crate) async fn wait_for_stop(
+        &self,
+        owner: tokio::sync::oneshot::Receiver<()>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        // A dropped owner fences new work until cleanup. An attached caller
+        // waits for its own receipt and leaves sibling operations admissible.
+        tokio::select! {
+            _ = owner => self.request_stop(),
+            _ = cancel.cancelled() => {},
+            _ = self.stopped() => {},
+        }
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+    }
+
     pub(crate) async fn stopped(&self) {
-        if !self.stopping.load(Ordering::Relaxed) {
+        if !self.is_stopping() {
             self.stop.notified().await;
         }
     }
@@ -124,7 +142,7 @@ impl CommandControl {
         if state
             .flights
             .values()
-            .any(|(flight, _)| flight.stopping.load(Ordering::Relaxed))
+            .any(|(flight, _)| flight.is_stopping())
         {
             return Err(failure("command cleanup pending"));
         }
@@ -190,6 +208,17 @@ impl CommandControl {
         // A drain must not observe completion while the command still owns access.
         release();
         self.changed.notify_waiters();
+    }
+
+    pub(crate) fn has_unconfirmed(&self, turn: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .flights
+            .values()
+            .any(|(flight, status)| {
+                flight.context.turn_id == turn && *status == FlightState::Unconfirmed
+            })
     }
 
     pub(crate) async fn retired(&self, flight: &Flight) {

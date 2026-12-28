@@ -66,21 +66,29 @@ for line in sys.stdin:
             assert "result" in callback("terminal/release", **terminal)
             assert callback("fs/read_text_file", path="/invalid")["error"]["code"] == -32602
             assert callback("fs/read_text_file", path="/offline")["error"]["code"] == -32603
+        if scenario == "terminal_stops":
+            sibling = callback("terminal/create", command="run")["result"]
+            terminal = callback("terminal/create", command="run")["result"]
+            assert "result" in callback("terminal/kill", **terminal)
+            assert callback("terminal/wait_for_exit", **terminal)["result"]["exitCode"] == 137
+            assert "result" in callback("terminal/release", **terminal)
+            timed = callback("terminal/create", command="timeout")["result"]
+            assert callback("terminal/wait_for_exit", **timed)["result"]["timedOut"]
+            assert "exitStatus" not in callback("terminal/output", **sibling)["result"]
+            assert "result" in callback("terminal/release", **sibling)
+            assert "result" in callback("fs/read_text_file", path="/exact")
         if scenario == "cleanup":
             terminal = callback("terminal/create", command="run")["result"]
+            sibling = callback("terminal/create", command="run")["result"]
             tool(0, "in_progress")
             pending = request["id"]
             continue
         if scenario == "lost_terminal":
-            send(id="create", method="terminal/create", params={"sessionId": session, "command": "disconnect"})
-            frames = [json.loads(sys.stdin.readline()) for _ in range(2)]
-            assert any(frame.get("method") == "session/cancel" for frame in frames)
-            terminal = next(frame["result"] for frame in frames if frame.get("id") == "create")
+            terminal = callback("terminal/create", command="disconnect")["result"]
             assert "error" in callback("terminal/kill", **terminal)
             assert "error" in callback("terminal/release", **terminal)
+            assert "result" in callback("fs/read_text_file", path="/exact")
             tool(0, "completed")
-            send(id=request["id"], result={"stopReason": "cancelled"})
-            continue
         if scenario in ("withdraw_write", "lost_write"):
             send(id="write", method="fs/write_text_file",
                  params={"sessionId": session, "path": "/out", "content": "data"})
@@ -125,6 +133,7 @@ for line in sys.stdin:
         result = {"stopReason": "end_turn"}
     elif method == "session/cancel":
         if scenario == "cleanup":
+            assert callback("terminal/wait_for_exit", **sibling)["result"]["exitCode"] == 137
             assert "error" in callback("fs/read_text_file", path="/exact")
             assert "error" in callback("fs/write_text_file", path="/out", content="data")
             assert "error" in callback("terminal/create", command="new")

@@ -76,10 +76,27 @@ pub(super) struct AcpOperations {
     pub permissions: Arc<AcpPermissions>,
 }
 
-type Receipt = watch::Receiver<Option<Result<Value, Error>>>;
+enum TerminalOutcome {
+    Exited(Value),
+    Rejected(Error),
+    Unconfirmed,
+}
+
+impl TerminalOutcome {
+    fn output(&self) -> Result<&Value, Error> {
+        match self {
+            Self::Exited(output) => Ok(output),
+            Self::Rejected(error) => Err(error.clone()),
+            Self::Unconfirmed => Err(unknown()),
+        }
+    }
+}
+
+type Receipt = watch::Receiver<Option<TerminalOutcome>>;
 
 pub(super) struct Terminal {
     result: Receipt,
+    stop: CancellationToken,
     task: JoinHandle<()>,
 }
 
@@ -90,22 +107,18 @@ impl ActiveTurn {
         blocked
     }
 
-    // Concurrent cleanup requests and the final turn event share one confirmation.
-    pub(super) async fn drain(&self, backend: &dyn OperationBackend) -> bool {
-        *self
-            .drained
-            .get_or_init(|| async {
-                if backend.execution_control().is_none() {
-                    return self
-                        .terminals
-                        .lock()
-                        .await
-                        .values()
-                        .all(|t| t.result.borrow().is_some());
-                }
-                backend.cancel_turn(&self.id).await.is_ok()
-            })
-            .await
+    pub(super) async fn finish_terminals(&self, backend: &dyn OperationBackend) -> bool {
+        let mut terminals = self.terminals.lock().await;
+        // Without backend control there is no further cleanup barrier at finish_turn.
+        let settled = backend.execution_control().is_some()
+            || terminals.values().all(|t| {
+                matches!(
+                    *t.result.borrow(),
+                    Some(TerminalOutcome::Exited(_) | TerminalOutcome::Rejected(_))
+                )
+            });
+        terminals.clear();
+        settled
     }
 
     async fn receipt(&self, id: &TerminalId) -> Result<Receipt, Error> {
@@ -117,67 +130,62 @@ impl ActiveTurn {
             .ok_or_else(Error::invalid_params)
     }
 
-    async fn confirm_stop(&self, backend: &dyn OperationBackend) -> Result<(), Error> {
-        // Only the turn-wide drain can confirm cleanup without an exit receipt.
-        if !self.cancel.is_cancelled() {
-            let _ = self.block(backend);
-        }
-        if !self.drain(backend).await {
+    async fn stop_terminal(&self, id: &TerminalId) -> Result<(), Error> {
+        let mut receipt = {
+            let terminals = self.terminals.lock().await;
+            let terminal = terminals.get(id).ok_or_else(Error::invalid_params)?;
+            terminal.stop.cancel();
+            terminal.result.clone()
+        };
+        let result = receipt
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| unknown())?;
+        if matches!(*result, Some(TerminalOutcome::Unconfirmed)) {
             return Err(unknown());
         }
         Ok(())
     }
+}
 
-    async fn terminal_result(
-        &self,
-        backend: &dyn OperationBackend,
-        limits: TerminalLimits,
+impl TerminalLimits {
+    fn terminal_result(
+        self,
         requested_bytes: Option<u64>,
         result: Result<Value, OperationError>,
-    ) -> Result<Value, Error> {
+        stopped: bool,
+    ) -> TerminalOutcome {
         match result {
-            Ok(output) => Ok(output),
+            Ok(output) => TerminalOutcome::Exited(output),
             Err(OperationError::ExecutionInterrupted {
                 state: ExecutionState::RunningOrCompleted,
                 stdout,
                 stderr,
-                exit_code,
+                exit_code: Some(exit_code),
                 timed_out,
                 ..
-            }) => {
-                self.confirm_stop(backend).await?;
-                Ok(limits.output(
-                    stdout,
-                    stderr,
-                    requested_bytes,
-                    true,
-                    json!({"exitCode":exit_code,"timedOut":timed_out}),
-                ))
-            }
-            Err(OperationError::Transport { .. }) => {
-                self.confirm_stop(backend).await?;
-                Err(Error::internal_error())
-            }
+            }) => TerminalOutcome::Exited(self.output(
+                stdout,
+                stderr,
+                requested_bytes,
+                true,
+                json!({"exitCode":exit_code,"timedOut":timed_out}),
+            )),
+            Err(
+                OperationError::Transport { .. }
+                | OperationError::ExecutionInterrupted {
+                    state: ExecutionState::RunningOrCompleted,
+                    ..
+                },
+            ) => TerminalOutcome::Unconfirmed,
             Err(OperationError::ExecutionInterrupted {
                 state: ExecutionState::NotStarted,
                 ..
-            }) if self.cancel.is_cancelled() => {
-                Ok(json!({"output":"","truncated":false,"exitStatus":{"exitCode":null}}))
-            }
-            Err(error) => Err(operation_error(error)),
+            }) if stopped => TerminalOutcome::Exited(
+                json!({"output":"","truncated":false,"exitStatus":{"exitCode":null}}),
+            ),
+            Err(error) => TerminalOutcome::Rejected(operation_error(error)),
         }
-    }
-
-    async fn stop(&self, backend: &dyn OperationBackend, id: &TerminalId) -> Result<(), Error> {
-        let mut receipt = self.receipt(id).await?;
-        if receipt.borrow().is_none() || self.cancel.is_cancelled() {
-            self.confirm_stop(backend).await?;
-        }
-        receipt
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| unknown())?;
-        Ok(())
     }
 }
 
@@ -202,6 +210,7 @@ fn unknown() -> Error {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.stop.cancel();
         self.task.abort();
     }
 }
@@ -298,7 +307,9 @@ impl Operations for AcpOperations {
                 let backend = self.backend.clone();
                 let (sender, result) = watch::channel(None);
                 let limits = self.limits.terminal;
+                let stop = turn.cancel.child_token();
                 let exec = ExecRequest {
+                    cancel: stop.clone(),
                     command: request.command,
                     args: request.args,
                     cwd: request
@@ -311,28 +322,23 @@ impl Operations for AcpOperations {
                 if turn.cancel.is_cancelled() {
                     return Err(Error::invalid_params());
                 }
-                let active = Arc::downgrade(&turn);
+                let cancelled = stop.clone();
                 let task = tokio::spawn(with_operation_context(context, async move {
                     let result = limits
                         .execute(backend.as_ref(), exec, request.output_byte_limit)
                         .await;
-                    let Some(turn) = active.upgrade() else { return };
-                    let result = turn
-                        .terminal_result(
-                            backend.as_ref(),
-                            limits,
-                            request.output_byte_limit,
-                            result,
-                        )
-                        .await;
-                    sender.send_replace(Some(result));
+                    sender.send_replace(Some(limits.terminal_result(
+                        request.output_byte_limit,
+                        result,
+                        cancelled.is_cancelled(),
+                    )));
                 }));
-                terminals.insert(id.clone(), Terminal { result, task });
+                terminals.insert(id.clone(), Terminal { result, task, stop });
                 Ok(json!({"terminalId":id}))
             }
             Operation::TerminalOutput(request) => {
                 let result = turn.receipt(&request.terminal_id).await?;
-                let output = result.borrow().clone();
+                let output = result.borrow().as_ref().map(|v| v.output().cloned());
                 output.unwrap_or_else(|| Ok(json!({"output":"","truncated":false})))
             }
             Operation::WaitForExit(request) => {
@@ -341,19 +347,14 @@ impl Operations for AcpOperations {
                     .wait_for(Option::is_some)
                     .await
                     .map_err(|_| Error::internal_error())?;
-                result
-                    .clone()
-                    .unwrap()
-                    .map(|result| result["exitStatus"].clone())
+                Ok(result.as_ref().unwrap().output()?["exitStatus"].clone())
             }
             Operation::KillTerminal(request) => {
-                turn.stop(self.backend.as_ref(), &request.terminal_id)
-                    .await?;
+                turn.stop_terminal(&request.terminal_id).await?;
                 Ok(json!({}))
             }
             Operation::ReleaseTerminal(request) => {
-                turn.stop(self.backend.as_ref(), &request.terminal_id)
-                    .await?;
+                turn.stop_terminal(&request.terminal_id).await?;
                 turn.terminals.lock().await.remove(&request.terminal_id);
                 Ok(json!({}))
             }

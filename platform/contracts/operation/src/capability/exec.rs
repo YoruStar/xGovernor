@@ -8,6 +8,8 @@ pub struct ExecRequest {
     pub args: Vec<String>,
     pub shell: Option<String>,
     pub cwd: Option<BackendPath>,
+    /// Stop only this command. The executor must still return its exit or cleanup result.
+    pub cancel: tokio_util::sync::CancellationToken,
     pub timeout_ms: Option<u64>,
     /// Extra environment variables to inject into the process.
     pub env: Option<Vec<(String, String)>>,

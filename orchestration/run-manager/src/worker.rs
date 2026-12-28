@@ -2643,25 +2643,50 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
-    async fn rejected_acp_export_isolates_one_solver_and_allows_complete_cleanup() -> Result<()> {
+    async fn run_failed_solver(scenario: &str) -> Result<(tempfile::TempDir, PathBuf)> {
         use platform_agent_acp::AcpRuntime;
         use platform_agent_xiaoo::XiaooRuntime;
         use std::os::unix::fs::PermissionsExt;
 
         let agent = tempfile::tempdir()?;
-        let executable = agent.path().join("xiaoo");
+        let executable = agent.path().join(scenario);
         std::fs::write(
             &executable,
-            include_str!("../tests/fixtures/reject_export.py"),
+            include_str!("../tests/fixtures/failed_solver.py"),
         )?;
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
         let runtime = AcpRuntime::new(XiaooRuntime::with_executable(executable));
-        let (_directory, run) = run_worktree_plugin(
+        run_worktree_plugin(
             include_str!("../tests/fixtures/stopped_turn_search.py"),
             Arc::new(runtime),
         )
-        .await?;
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lost_worktree_receipt_reclaims_the_failed_solver_and_finishes_search() -> Result<()> {
+        let (root, run) =
+            tokio::time::timeout(Duration::from_secs(30), run_failed_solver("lost-receipt"))
+                .await??;
+        let selection: Value = serde_json::from_slice(&std::fs::read(run.join("selection.json"))?)?;
+        assert_eq!(selection["selected_candidate_id"], "root/c1");
+        let db = rusqlite::Connection::open(root.path().join("state/backend.sqlite"))?;
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM own_objects WHERE kind='job'
+             AND json_extract(body, '$.state.failure.code') = 'operation_result_unknown'
+             AND json_extract(body, '$.pending') IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn rejected_acp_export_isolates_one_solver_and_allows_complete_cleanup() -> Result<()> {
+        let (_directory, run) = run_failed_solver("reject-export").await?;
         let selection: Value = serde_json::from_slice(&std::fs::read(run.join("selection.json"))?)?;
         assert_eq!(selection["selected_candidate_id"], "root/c1");
         assert_eq!(selection["candidates"][0]["score"], 1.0);

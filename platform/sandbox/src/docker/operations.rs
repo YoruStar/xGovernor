@@ -49,6 +49,13 @@ impl DockerBackend {
         }
     }
     async fn call(&self, request: Value) -> Result<Value, OperationError> {
+        self.call_with_cancel(request, Default::default()).await
+    }
+    async fn call_with_cancel(
+        &self,
+        request: Value,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Value, OperationError> {
         let epoch = self.control.generation.load(Ordering::SeqCst);
         let context = OPERATION_CONTEXT.try_with(Clone::clone).ok();
         let framed = matches!(request["op"].as_str(), Some("exec" | "grep"));
@@ -57,7 +64,10 @@ impl DockerBackend {
             Some("exec" | "write" | "mkdir" | "temp")
         );
         let backend = self.clone();
-        crate::execution::supervise(move |stop| async move {
+        crate::execution::supervise(move |owner| async move {
+            let stop = async {
+                tokio::select! { _ = owner => {}, _ = cancel.cancelled() => {} }
+            };
             backend
                 .call_owned(request, epoch, context, framed, writes, stop)
                 .await
@@ -73,19 +83,19 @@ impl DockerBackend {
         context: Option<OperationContext>,
         framed: bool,
         writes: bool,
-        mut stop: tokio::sync::oneshot::Receiver<()>,
+        stop: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Value, OperationError> {
-        let _guard = self.control.gate.lock().await;
+        tokio::pin!(stop);
+        let _guard = tokio::select! {
+            biased;
+            _ = &mut stop, if framed || !writes => return Err(not_started("Docker command cancelled before dispatch")),
+            guard = self.control.gate.lock() => guard,
+        };
         if self
             .expires_at_ms
             .is_some_and(|expiry| super::now_ms() >= expiry)
         {
             return Err(not_started("Docker environment has expired"));
-        }
-        if (framed || !writes)
-            && stop.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        {
-            return Err(not_started("Docker command cancelled before dispatch"));
         }
         let changed = self.control.watch_generation(epoch).map_err(not_started)?;
         tokio::pin!(changed);
@@ -353,8 +363,8 @@ impl OperationExec for DockerBackend {
         }
         let env: std::collections::BTreeMap<_, _> =
             request.env.unwrap_or_default().into_iter().collect();
-        let value = self.call(json!({"op":"exec", "command":request.command,"args":request.args,"shell":request.shell,
-            "cwd":request.cwd.unwrap_or_else(|| self.workspace.clone()).0,"env":env,"timeout_ms":timeout})).await?;
+        let value = self.call_with_cancel(json!({"op":"exec", "command":request.command,"args":request.args,"shell":request.shell,
+            "cwd":request.cwd.unwrap_or_else(|| self.workspace.clone()).0,"env":env,"timeout_ms":timeout}), request.cancel).await?;
         let stdout = output_bytes(&value, "stdout")?;
         let stderr = output_bytes(&value, "stderr")?;
         let exit_code = value["exit_code"]

@@ -931,6 +931,107 @@ async fn closing_admission_interrupts_queued_tools_before_command_cleanup() {
 }
 
 #[tokio::test]
+async fn stopping_one_command_reaps_its_descendants_and_keeps_the_turn_open() {
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let backend = provider.attach(&instance).await.unwrap();
+    let control = backend.execution_control().unwrap();
+    control.begin_turn("parallel").await.unwrap();
+    let request = descendants("cancel");
+    let stop = request.cancel.clone();
+    let worktree = workspace(&instance);
+    let (result, ()) = tokio::join!(tool(backend.exec().exec(request)), async {
+        wait_detached(&worktree).await;
+        let queued = shell("touch unexpected");
+        let cancel = queued.cancel.clone();
+        let pending = tool(backend.exec().exec(queued));
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        cancel.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .unwrap(),
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            })
+        ));
+        stop.cancel();
+    });
+    assert_eq!(result.unwrap().exit_code, Some(128 + libc::SIGTERM));
+    assert_reaped(&worktree);
+    let next = tool(backend.exec().exec(shell("test ! -e unexpected")))
+        .await
+        .unwrap();
+    assert_eq!(next.exit_code, Some(0));
+    control.finish_turn("parallel").await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failed_stop_marker_signals_the_guard_and_fences_until_late_exit() {
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let instance = provider.create(fixture.create_request()).await.unwrap();
+    let backend = provider.attach(&instance).await.unwrap();
+    let control = backend.execution_control().unwrap();
+    control.begin_turn("parallel").await.unwrap();
+    let worktree = workspace(&instance);
+    // A symlink loop makes marker creation fail even under root. Hold the
+    // guard past the caller's grace, then let it handle the pending signal.
+    let request = ExecRequest {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"import os, signal, time
+guard = os.getppid()
+args = open(f"/proc/{guard}/cmdline", "rb").read().split(b"\0")
+marker = next(a for a in args if a.endswith(b".cancel"))
+os.symlink(marker, marker)
+os.kill(guard, signal.SIGSTOP)
+open("detached", "w").close()
+for _ in range(1000):
+    if os.path.exists("resume"):
+        break
+    time.sleep(.01)
+os.kill(guard, signal.SIGCONT)
+time.sleep(10)
+"#
+            .into(),
+        ],
+        ..Default::default()
+    };
+    let cancel = request.cancel.clone();
+    let (result, ()) = tokio::join!(tool(backend.exec().exec(request)), async {
+        wait_detached(&worktree).await;
+        tokio::time::pause();
+        cancel.cancel();
+    });
+    tokio::time::resume();
+    assert!(matches!(
+        result,
+        Err(OperationError::ExecutionInterrupted {
+            state: ExecutionState::RunningOrCompleted,
+            exit_code: None,
+            ..
+        })
+    ));
+    assert!(!control.requires_reclamation("parallel"));
+    assert_checkpoint_busy(&provider, &instance).await;
+    fs::write(worktree.join("resume"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tool(backend.exec().exec(shell("true"))).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    control.finish_turn("parallel").await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelling_exec_waits_for_detached_descendants_before_checkpoint() {
     let fixture = Fixture::new();
     check_cancellation(&fixture, fixture.provider()).await;
