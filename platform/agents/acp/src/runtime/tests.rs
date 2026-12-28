@@ -20,6 +20,13 @@ impl AcpAgent for Agent {
     fn kind(&self) -> &str {
         "fixture"
     }
+    fn model_error(data: &Value) -> ModelError<'_> {
+        ModelError {
+            status: data["status"].as_u64(),
+            request: data["requestId"].as_str(),
+            ..Default::default()
+        }
+    }
     fn state_transfer(&self) -> Option<AcpStateTransfer> {
         (self.0 != "unsupported").then_some(AcpStateTransfer::Standalone)
     }
@@ -176,7 +183,11 @@ impl OperationExec for Backend {
             } else {
                 ExecutionState::StopConfirmed
             },
-            exit_code: Some(if timed_out { 143 } else { 137 }),
+            exit_code: (request.command != "lost_exit").then_some(if timed_out {
+                143
+            } else {
+                137
+            }),
             timed_out: Some(timed_out),
         })
     }
@@ -218,6 +229,7 @@ impl OperationFileSystem for Backend {
                 self.started.cancelled().await;
                 ""
             }
+            "/large" => return Ok(vec![b'a'; 4 * 1024 * 1024]),
             "/lines" => "a\nb\n",
             "/bytes" => "你好",
             "/exact" => "你\r\n",
@@ -232,6 +244,33 @@ impl OperationFileSystem for Backend {
         &self,
         request: WriteBytesRequest,
     ) -> Result<WriteBytesOutcome, OperationError> {
+        if request.path.0 == "/invalid" {
+            return Err(OperationError::InvalidPath {
+                message: "too long".into(),
+            });
+        }
+        if matches!(
+            request.path.0.as_str(),
+            "/lost_replace" | "/not_started" | "/running" | "/exited"
+        ) {
+            return Err(OperationError::ExecutionInterrupted {
+                state: match request.path.0.as_str() {
+                    "/not_started" => ExecutionState::NotStarted,
+                    "/running" => ExecutionState::RunningOrCompleted,
+                    _ => ExecutionState::StopConfirmed,
+                },
+                exit_code: (request.path.0 == "/exited").then_some(1),
+                timed_out: None,
+                message: "private-diagnostic".into(),
+                stdout: vec![],
+                stderr: vec![],
+            });
+        }
+        if request.path.0 == "/offline" {
+            return Err(OperationError::Transport {
+                message: "private-diagnostic".into(),
+            });
+        }
         if request.path.0 == "/outside" {
             return Err(OperationError::PermissionDenied {
                 path: request.path.0,
@@ -251,7 +290,7 @@ impl OperationFileSystem for Backend {
 async fn start(scenario: &'static str, reject_block: bool) -> Arc<AcpRuntime<Agent>> {
     let limits = ToolLimits {
         read_lines: Some(1),
-        tool_output_bytes: Some(5),
+        tool_output_bytes: (scenario != "blocked_during_write").then_some(5),
         terminal: TerminalLimits {
             timeout_ms: Some(2500),
             ..Default::default()
@@ -418,17 +457,118 @@ async fn cancelled_turn_can_clean_up_only_its_registered_terminals() {
 }
 
 #[tokio::test]
-async fn unconfirmed_terminal_cleanup_fails_the_turn() {
-    let runtime = start("lost_terminal", true).await;
-    let mut events = runtime.submit_turn(turn()).await.unwrap();
-    assert_eq!(activity(&mut events).await.1, Begin);
-    assert_eq!(activity(&mut events).await.1, End);
-    assert!(
-        matches!(terminal(events).await, RuntimeEvent::Failed { error, .. }
-        if error.code == "operation_result_unknown")
-    );
-    assert!(!runtime.check_alive("r").await.unwrap());
+async fn unconfirmed_operations_interrupt_without_an_agent_reply() {
+    for scenario in [
+        "disconnect",
+        "no_receipt",
+        "unconfirmed_exit",
+        "lost_write_transport",
+        "lost_replace",
+        "running",
+    ] {
+        let runtime = start(scenario, false).await;
+        let events = runtime.submit_turn(turn()).await.unwrap();
+        assert!(
+            matches!(terminal(events).await, RuntimeEvent::Failed { error, .. }
+            if error.code == OPERATION_RESULT_UNKNOWN && !error.message.contains("private-diagnostic"))
+        );
+        assert!(!runtime.check_alive("r").await.unwrap());
+        assert!(runtime.submit_turn(turn()).await.is_err());
+        runtime.stop("r").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn disconnect_keeps_first_cause_but_cannot_confirm_a_missing_terminal_exit() {
+    let runtime = start("disconnect_with_terminal", false).await;
+    let events = runtime.submit_turn(turn()).await.unwrap();
+    let RuntimeEvent::Failed { error, .. } = terminal(events).await else {
+        panic!()
+    };
+    assert_eq!(error.details["operation"], "session/prompt");
+    assert_eq!(error.details["cleanup_confirmed"], true);
+    assert_eq!(error.details["turn_cleanup_confirmed"], true);
+    assert_eq!(error.details["has_unknown_outcome"], true);
+    assert_eq!(error.code, OPERATION_RESULT_UNKNOWN);
+    assert!(matches!(runtime.submit_turn(turn()).await,
+        Err(RuntimeError::InvalidRequest { code, .. }) if code == OPERATION_RESULT_UNKNOWN));
     runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_failure_retains_sanitized_model_or_terminal_rejection() {
+    for scenario in [
+        "model_failure",
+        "buffered_model_failure",
+        "rejected_then_lost_release",
+    ] {
+        let runtime = start(scenario, scenario == "model_failure").await;
+        let events = runtime.submit_turn(turn()).await.unwrap();
+        let RuntimeEvent::Failed { error, .. } = terminal(events).await else {
+            panic!()
+        };
+        assert_eq!(error.code, OPERATION_RESULT_UNKNOWN);
+        assert!(!error.details.to_string().contains("private-diagnostic"));
+        let primary = &error.details["primary_failure"];
+        if scenario.ends_with("model_failure") {
+            assert_eq!(primary["operation"], "session/prompt");
+            assert_eq!(primary["code"], "llm_gateway");
+            assert_eq!(primary["details"]["http_status"], 503);
+            assert!(primary["details"]["request_id"].is_null());
+            if scenario == "model_failure" {
+                assert_eq!(error.details["turn_cleanup_confirmed"], false);
+            } else {
+                assert_eq!(error.details["operation"], "terminal/release");
+                assert_eq!(error.details["cleanup_confirmed"], false);
+                assert_eq!(primary["details"]["request_retryable"], true);
+            }
+        } else {
+            assert_eq!(primary["code"], "not_started");
+            assert_eq!(error.details["operation"], "terminal/release");
+            assert_eq!(error.details["cleanup_confirmed"], false);
+        }
+        assert!(!runtime.check_alive("r").await.unwrap());
+        runtime.stop("r").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bridge_failure_ends_prompt_and_blocks_reuse_with_the_first_cause() {
+    for (scenario, settled, reject_cleanup) in [
+        ("blocked_write", false, false),
+        ("blocked_during_write", false, false),
+        ("blocked_late_reply", false, false),
+        ("blocked_settled", true, false),
+        ("blocked_settled", true, true),
+    ] {
+        let runtime = start(scenario, reject_cleanup).await;
+        let events = runtime.submit_turn(turn()).await.unwrap();
+        let RuntimeEvent::Failed { error, .. } = terminal(events).await else {
+            panic!()
+        };
+        let operation = if settled {
+            "terminal/kill"
+        } else {
+            "fs/write_text_file"
+        };
+        assert_eq!(
+            error.code,
+            if settled && !reject_cleanup {
+                EXECUTION_ENVIRONMENT_UNUSABLE
+            } else {
+                OPERATION_RESULT_UNKNOWN
+            }
+        );
+        assert_eq!(error.details["operation"], operation);
+        assert_eq!(error.details["stop_confirmed"], settled);
+        assert_eq!(error.details["cleanup_confirmed"], settled);
+        assert!(error.message.contains(operation));
+        assert!(!error.message.contains("private-diagnostic"));
+        assert!(runtime.export_state("r").await.is_err());
+        assert!(matches!(runtime.submit_turn(turn()).await,
+            Err(RuntimeError::InvalidRequest { code, message }) if code == error.code && message == error.message));
+        runtime.stop("r").await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -467,6 +607,25 @@ async fn creation_waits_for_registration_and_release_waits_for_exit() {
     let created = create().await.unwrap();
     timeout(WAIT, backend.started.cancelled()).await.unwrap();
     let params = json!({"sessionId":"s","terminalId":created["terminalId"]});
+    ops.permissions
+        .environment
+        .fail(Cause::unknown("fs/write_text_file", "receipt"));
+    assert!(create().await.is_err());
+    assert!(crate::operate(
+        &ops,
+        "fs/write_text_file",
+        json!({"sessionId":"s","path":"/out","content":"data"})
+    )
+    .await
+    .is_err());
+    let read = crate::operate(
+        &ops,
+        "fs/read_text_file",
+        json!({"sessionId":"s","path":"/exact"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["content"], "你\r\n");
     let release = crate::operate(&ops, "terminal/release", params.clone());
     tokio::pin!(release);
     tokio::select! {
@@ -485,7 +644,7 @@ async fn creation_waits_for_registration_and_release_waits_for_exit() {
 async fn ignored_cancellation_kills_group_and_terminates_turn() {
     let runtime = start("ignore_cancel", false).await;
     let session = runtime.session("r").await.unwrap();
-    session.idle().unwrap().cancel_grace = GRACE;
+    session.idle().await.unwrap().cancel_grace = GRACE;
     let group = session.process.pgid;
     let mut events = runtime.submit_turn(turn()).await.unwrap();
     assert_eq!(activity(&mut events).await.1, Begin);
@@ -556,7 +715,7 @@ async fn lost_prompt_reply_fails_once_after_partial_output() {
     assert!(matches!(timeout(WAIT, events.recv()).await.unwrap(),
         Some(RuntimeEvent::OutputDelta { delta, .. }) if delta == "partial"));
     assert!(matches!(terminal(events).await,
-        RuntimeEvent::Failed { error, .. } if error.code == "acp_prompt_failed"
+        RuntimeEvent::Failed { error, .. } if error.code == EXECUTION_ENVIRONMENT_UNUSABLE
             && error.details["usage_complete"] == false));
     runtime.stop("r").await.unwrap();
 }

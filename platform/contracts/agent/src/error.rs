@@ -29,6 +29,11 @@ pub enum RuntimeError {
     },
 }
 
+/// An operation or its cleanup has no conclusive receipt.
+pub const OPERATION_RESULT_UNKNOWN: &str = "operation_result_unknown";
+/// The instance cannot be reused even though no operation remains uncertain.
+pub const EXECUTION_ENVIRONMENT_UNUSABLE: &str = "execution_environment_unusable";
+
 /// A transportable failure emitted by an agent runtime or worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeFailure {

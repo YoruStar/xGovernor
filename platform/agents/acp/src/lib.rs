@@ -23,6 +23,9 @@ mod receipt;
 mod wire;
 pub use receipt::{decode_prompt, prompt_outcome, TurnUsage};
 
+/// Session-scoped notification from a permanently blocked workspace bridge.
+pub const ENVIRONMENT_BLOCKED: &str = "_org.openeuler.xgovernor/environment_blocked";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("could not start ACP process: {0}")]
@@ -88,11 +91,10 @@ type NotificationHandler = Box<dyn FnMut(&str, &str, &Value) + Send>;
 pub struct Client {
     wire: Wire,
     cancel_grace: Duration,
-    unsettled_effects: usize,
+    unsettled_effects: Vec<(tokio::task::Id, String)>,
     operations: Arc<dyn Operations>,
     permissions: Arc<dyn Permissions>,
     capabilities: ClientCapabilities,
-    notification: Option<NotificationHandler>,
 }
 
 impl Client {
@@ -108,11 +110,10 @@ impl Client {
         Ok(Self {
             wire,
             cancel_grace: Duration::from_secs(25),
-            unsettled_effects: 0,
+            unsettled_effects: Vec::new(),
             operations,
             permissions,
             capabilities: ClientCapabilities::default(),
-            notification: None,
         })
     }
 
@@ -130,7 +131,7 @@ impl Client {
 
     /// Receive session notifications with their originating session ID and method.
     pub fn on_notification(&mut self, handler: impl FnMut(&str, &str, &Value) + Send + 'static) {
-        self.notification = Some(Box::new(handler));
+        self.wire.notification = Some(Box::new(handler));
     }
 
     pub async fn initialize(
@@ -292,10 +293,7 @@ impl Client {
                         }
                         return result.map_err(|error| self.wire.rpc_error(error));
                     }
-                    Message::Update(params) => {
-                        update(&params)?;
-                        self.notify(CLIENT_METHOD_NAMES.session_update, &params);
-                    }
+                    Message::Update(params) => update(&params)?,
                     Message::Notification { method, params } if method == PROTOCOL_LEVEL_METHOD_NAMES.cancel_request => {
                         let request_id = &params["requestId"];
                         if let Some((&key, callback)) = pending.iter().find(|(_, p)| &p.id == request_id) {
@@ -308,7 +306,7 @@ impl Client {
                             }
                         }
                     }
-                    Message::Notification { method, params } => self.notify(&method, &params),
+                    Message::Notification { .. } => {}
                     Message::Request { id, method, params } => {
                         if !allows(&self.capabilities, &method) {
                             self.wire.respond(id, Err(json!(schema::Error::method_not_found()))).await?;
@@ -326,6 +324,7 @@ impl Client {
                         };
                         let effect = matches!(method.as_str(),
                             "fs/write_text_file" | "terminal/create" | "terminal/kill" | "terminal/release");
+                        let effect_method = effect.then(|| method.clone());
                         let before_dispatch = effect.then(CancellationToken::new);
                         let token = before_dispatch.clone();
                         let task = replies.spawn(async move {
@@ -339,7 +338,9 @@ impl Client {
                                 Reply::Operation(operate(operations.as_ref(), &method, params).await)
                             }
                         });
-                        self.unsettled_effects += usize::from(effect);
+                        if let Some(method) = effect_method {
+                            self.unsettled_effects.push((task.id(), method));
+                        }
                         pending.insert(task.id(), Pending { id, task, before_dispatch });
                     }
                 },
@@ -358,17 +359,11 @@ impl Client {
                             }
                         }
                     }
-                    self.unsettled_effects -= usize::from(before_dispatch.is_some());
+                    if before_dispatch.is_some() {
+                        self.unsettled_effects.retain(|(id, _)| *id != task);
+                    }
                 }
             }
-        }
-    }
-
-    fn notify(&mut self, method: &str, params: &Value) {
-        if let (Some(session), Some(handler)) =
-            (params["sessionId"].as_str(), &mut self.notification)
-        {
-            handler(session, method, params);
         }
     }
 }

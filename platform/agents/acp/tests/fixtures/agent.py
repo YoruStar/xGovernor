@@ -42,6 +42,23 @@ for line in sys.stdin:
         result = {}
     elif method == "session/prompt":
         assert request["params"]["sessionId"] == session
+        if scenario == "model_failure":
+            send(id=request["id"], error=dict(code=-32000, message="private-diagnostic",
+                 data=dict(status=503, requestId="sk-private-diagnostic")))
+            continue
+        if scenario == "buffered_model_failure":
+            send(method="_org.openeuler.xgovernor/environment_blocked",
+                 params=dict(sessionId=session, operation="terminal/release", stopConfirmed=True,
+                             cleanupConfirmed=False, promptError=dict(rpcCode=-32000, httpStatus=503,
+                             timedOut=False, retryable=True, message="private-diagnostic",
+                             requestId="sk-private-diagnostic")))
+            continue
+        if scenario == "rejected_then_lost_release":
+            send(method="_org.openeuler.xgovernor/environment_blocked",
+                 params=dict(sessionId=session, operation="terminal/release", stopConfirmed=True,
+                             cleanupConfirmed=False, primaryFailure=dict(operation="terminal/wait_for_exit",
+                             code="not_started", message="private-diagnostic")))
+            continue
         if scenario == "exit_during_prompt":
             update(session, "partial")
             sys.exit(1)
@@ -54,6 +71,11 @@ for line in sys.stdin:
                 assert "error" in callback("fs/read_text_file", path=path)
             assert callback("fs/read_text_file", path="/exact")["result"]["content"] == "你\r\n"
         if scenario == "path_errors":
+            for path, reason in [("/invalid", "invalid_path"), ("/not_started", "not_started")]:
+                error = callback("fs/write_text_file", path=path, content="data")["error"]
+                assert error["data"]["reason"] == reason
+            assert "error" in callback("fs/write_text_file", path="/exited", content="data")
+            assert "result" in callback("fs/read_text_file", path="/exact")
             terminal = callback("terminal/create", command="pwd", cwd="/outside")["result"]
             for response in (
                 callback("fs/read_text_file", path="/outside"),
@@ -108,14 +130,31 @@ for line in sys.stdin:
             tool(0, "in_progress")
             pending = request["id"]
             continue
-        if scenario == "lost_terminal":
-            for command in ("disconnect", "no_receipt", "unconfirmed_exit"):
-                terminal = callback("terminal/create", command=command)["result"]
-                for method in ("wait_for_exit", "output", "kill", "release", "output"):
-                    response = callback("terminal/" + method, **terminal)
-                    assert response["error"]["code"] == -32603 and "result" not in response
-            assert "result" in callback("fs/read_text_file", path="/exact")
-            tool(0, "completed")
+        if scenario in ("disconnect", "no_receipt", "unconfirmed_exit"):
+            callback("terminal/create", command=scenario)
+            continue
+        if scenario == "disconnect_with_terminal":
+            callback("terminal/create", command="lost_exit")
+            assert "result" in callback("fs/read_text_file", path="/started")
+            sys.exit(1)
+        if scenario in ("lost_write_transport", "lost_replace", "running"):
+            path = "/offline" if scenario == "lost_write_transport" else "/" + scenario
+            callback("fs/write_text_file", path=path, content="data")
+            continue
+        if scenario == "blocked_during_write":
+            send(id="large", method="fs/read_text_file", params={"sessionId": session, "path": "/large"})
+            assert sys.stdin.read(1) == "{"
+            send(method="_org.openeuler.xgovernor/environment_blocked",
+                 params=dict(sessionId=session, operation="fs/write_text_file"))
+            sys.exit(1)
+        if scenario.startswith("blocked_"):
+            confirmed = scenario == "blocked_settled"
+            for operation in (("terminal/kill",) if confirmed else ("fs/write_text_file", "terminal/create")):
+                send(method="_org.openeuler.xgovernor/environment_blocked",
+                     params=dict(sessionId=session, operation=operation, stopConfirmed=confirmed,
+                                 cleanupConfirmed=confirmed, message="private-diagnostic"))
+            if scenario != "blocked_late_reply":
+                continue
         if scenario in ("withdraw_write", "lost_write"):
             send(id="write", method="fs/write_text_file",
                  params={"sessionId": session, "path": "/out", "content": "data"})

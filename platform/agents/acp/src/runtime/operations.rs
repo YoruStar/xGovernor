@@ -98,7 +98,7 @@ pub(super) struct AcpOperations {
 enum TerminalOutcome {
     Exited(Value),
     Rejected(Error),
-    Unconfirmed,
+    Unconfirmed { stopped: bool },
 }
 
 impl TerminalOutcome {
@@ -106,7 +106,7 @@ impl TerminalOutcome {
         match self {
             Self::Exited(output) => Ok(output),
             Self::Rejected(error) => Err(error.clone()),
-            Self::Unconfirmed => Err(unknown()),
+            Self::Unconfirmed { .. } => Err(unknown()),
         }
     }
 }
@@ -126,17 +126,24 @@ impl ActiveTurn {
         blocked
     }
 
-    pub(super) async fn finish_terminals(&self, backend: &dyn OperationBackend) -> bool {
-        let mut terminals = self.terminals.lock().await;
-        // Without backend control there is no further cleanup barrier at finish_turn.
-        let settled = backend.execution_control().is_some()
-            || terminals.values().all(|t| {
-                matches!(
-                    *t.result.borrow(),
-                    Some(TerminalOutcome::Exited(_) | TerminalOutcome::Rejected(_))
-                )
-            });
-        terminals.clear();
+    pub(super) async fn finish_terminals(&self) -> bool {
+        // Backend reclamation alone cannot supply a missing command exit code.
+        let mut terminals = std::mem::take(&mut *self.terminals.lock().await);
+        for terminal in terminals.values() {
+            terminal.stop.cancel();
+        }
+        let mut settled = true;
+        for terminal in terminals.values_mut() {
+            settled &= (&mut terminal.task).await.is_ok()
+                && matches!(
+                    *terminal.result.borrow(),
+                    Some(
+                        TerminalOutcome::Exited(_)
+                            | TerminalOutcome::Rejected(_)
+                            | TerminalOutcome::Unconfirmed { stopped: true }
+                    )
+                );
+        }
         settled
     }
 
@@ -160,7 +167,7 @@ impl ActiveTurn {
             .wait_for(Option::is_some)
             .await
             .map_err(|_| unknown())?;
-        if matches!(*result, Some(TerminalOutcome::Unconfirmed)) {
+        if matches!(*result, Some(TerminalOutcome::Unconfirmed { .. })) {
             return Err(unknown());
         }
         Ok(())
@@ -209,7 +216,15 @@ impl TerminalLimits {
                 | OperationError::SandboxPolicyDenied { .. }),
             ) => TerminalOutcome::Rejected(operation_error(error)),
             // Only an explicit pre-launch rejection permits release without an exit receipt.
-            Err(_) => TerminalOutcome::Unconfirmed,
+            Err(error) => TerminalOutcome::Unconfirmed {
+                stopped: matches!(
+                    error,
+                    OperationError::ExecutionInterrupted {
+                        state: ExecutionState::StopConfirmed,
+                        ..
+                    }
+                ),
+            },
         }
     }
 }
@@ -222,7 +237,11 @@ fn operation_error(error: OperationError) -> Error {
             Error::new(-32602, "Permission denied for the requested path")
                 .data(json!({"reason": "permission_denied"}))
         }
-        OperationError::InvalidPath { .. } => {
+        OperationError::ExecutionInterrupted {
+            state: ExecutionState::NotStarted,
+            ..
+        } => Error::new(-32602, "Operation did not start").data(json!({"reason":"not_started"})),
+        OperationError::InvalidPath { .. } | OperationError::NotDirectory { .. } => {
             Error::new(-32602, "Invalid path").data(json!({"reason": "invalid_path"}))
         }
         _ => Error::internal_error(),
@@ -231,6 +250,7 @@ fn operation_error(error: OperationError) -> Error {
 
 fn unknown() -> Error {
     Error::new(-32603, "Terminal cleanup unconfirmed")
+        .data(json!({"reason": OPERATION_RESULT_UNKNOWN}))
 }
 
 impl Drop for Terminal {
@@ -267,6 +287,13 @@ impl Operations for AcpOperations {
             .filter(|turn| &turn.session == session)
             .cloned()
             .ok_or_else(Error::invalid_params)?;
+        if matches!(
+            operation,
+            Operation::WriteFile(_) | Operation::CreateTerminal(_)
+        ) && self.permissions.environment.blocked.is_cancelled()
+        {
+            return Err(Error::invalid_params());
+        }
         if turn.cancel.is_cancelled()
             && matches!(
                 operation,
@@ -324,7 +351,26 @@ impl Operations for AcpOperations {
                     }),
                 )
                 .await
-                .map_err(operation_error)?;
+                .map_err(|error| {
+                    let stopped = match &error {
+                        OperationError::Transport { .. } => false,
+                        OperationError::ExecutionInterrupted {
+                            state: ExecutionState::RunningOrCompleted,
+                            ..
+                        } => false,
+                        OperationError::ExecutionInterrupted {
+                            state: ExecutionState::StopConfirmed,
+                            exit_code: None,
+                            ..
+                        } => true,
+                        _ => return operation_error(error),
+                    };
+                    let mut cause = Cause::unknown("fs/write_text_file", "receipt");
+                    cause.stopped = stopped;
+                    self.permissions.environment.fail(cause);
+                    Error::new(-32603, "Write outcome unknown")
+                        .data(json!({"reason": OPERATION_RESULT_UNKNOWN}))
+                })?;
                 Ok(json!({}))
             }
             Operation::CreateTerminal(request) => {
@@ -344,16 +390,21 @@ impl Operations for AcpOperations {
                     ..Default::default()
                 };
                 let mut terminals = turn.terminals.lock().await;
-                if turn.cancel.is_cancelled() {
+                let environment = self.permissions.environment.clone();
+                if turn.cancel.is_cancelled() || environment.blocked.is_cancelled() {
                     return Err(Error::invalid_params());
                 }
                 let task = tokio::spawn(with_operation_context(context, async move {
                     let result = limits
                         .execute(backend.as_ref(), exec, request.output_byte_limit)
                         .await;
-                    sender.send_replace(Some(
-                        limits.terminal_result(request.output_byte_limit, result),
-                    ));
+                    let outcome = limits.terminal_result(request.output_byte_limit, result);
+                    if let TerminalOutcome::Unconfirmed { stopped } = outcome {
+                        let mut cause = Cause::unknown("terminal", "execution");
+                        cause.stopped = stopped;
+                        environment.fail(cause);
+                    }
+                    sender.send_replace(Some(outcome));
                 }));
                 terminals.insert(id.clone(), Terminal { result, task, stop });
                 Ok(json!({"terminalId":id}))

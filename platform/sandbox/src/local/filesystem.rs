@@ -1,3 +1,4 @@
+use crate::exec_control::classify_before_dispatch;
 use crate::local::backend::{io_error_for_path, system_time_millis, LocalBackendState};
 use async_trait::async_trait;
 use platform_contracts_operation::{
@@ -81,8 +82,11 @@ impl OperationFileSystem for LocalFileSystem {
         let host_path = self._state.backend_path_to_host(&request.path)?;
         self._state
             .policy
-            .check_write(host_path.as_path(), "file_write")?;
-        let (host_path, existing) = self.file_target(host_path)?;
+            .check_write(host_path.as_path(), "file_write")
+            .map_err(classify_before_dispatch)?;
+        let (host_path, existing) = self
+            .file_target(host_path)
+            .map_err(classify_before_dispatch)?;
         let parent = host_path
             .parent()
             .ok_or_else(|| OperationError::InvalidPath {
@@ -91,8 +95,13 @@ impl OperationFileSystem for LocalFileSystem {
                     host_path.display()
                 ),
             })?;
-        self._state.policy.check_write(parent, "file_write")?;
-        self._state.ensure_directory(parent)?;
+        self._state
+            .policy
+            .check_write(parent, "file_write")
+            .map_err(classify_before_dispatch)?;
+        self._state
+            .ensure_directory(parent)
+            .map_err(classify_before_dispatch)?;
 
         match request.mode {
             WriteMode::Create => {

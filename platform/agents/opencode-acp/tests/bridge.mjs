@@ -6,16 +6,30 @@ import bridge from "../plugin/bridge.js";
 // Hold individual replies at the plugin socket, including after AbortSignal fires.
 const events = new EventEmitter();
 const requests = on(events, "request");
+let generation = 0;
+let toolNumber = 0;
+const registrations = new Map();
 const server = createServer(stream => {
   stream.setEncoding("utf8");
   let line = "";
   stream.on("data", chunk => {
     line += chunk;
     if (line.endsWith("\n")) {
-      const { method, params } = JSON.parse(line);
+      const { method, params, pluginId, toolId } = JSON.parse(line);
       const reply = (result, error) => stream.end(result || error ? JSON.stringify({ result, error }) : "");
-      if (method === "ready") reply({});
-      else events.emit("request", method, params, reply);
+      if (method === "ready") return reply({ pluginId: String(++generation) });
+      assert.equal(pluginId, String(generation));
+      if (method === "tool/start") {
+        const id = String(++toolNumber);
+        registrations.set(id, pluginId);
+        return reply({ toolId: id });
+      }
+      assert.equal(registrations.get(toolId), pluginId);
+      if (method === "tool/end") {
+        registrations.delete(toolId);
+        return reply({});
+      }
+      events.emit("request", method, params, reply);
     }
   });
 });
@@ -194,17 +208,24 @@ for (const reason of ["permission_denied", "invalid_path", "not_started"]) {
 
 const unknown = error => error.constructor.name === "UnknownOutcome";
 
+async function expectBlock(operation, stopConfirmed = false, cleanupConfirmed = false) {
+  const { params } = await next("blocked", {});
+  assert.deepEqual(params, { sessionId: "session", operation, stopConfirmed, cleanupConfirmed });
+}
+
 // Lose a concurrent search's release while another tool is awaiting a reply.
 for (const [id, args] of [["edit", edit], ["write", write], ["read", { path: "." }], ["shell", shell]]) {
   await bridge.setup(ctx);
   const controller = new AbortController();
-  const pending = assert.rejects(run(id, args, controller), id === "shell" ? { name: "AbortError" } : unknown);
+  const operation = run(id, args, controller);
+  const pending = id === "read" ? operation : assert.rejects(operation, id === "shell" ? { name: "AbortError" } : unknown);
   const held = await next(id === "edit" ? "fs/read_text_file" : "terminal/create");
   const search = assert.rejects(run("grep", { pattern: "x" }), unknown);
   await next("terminal/create", { terminalId: "search" });
   await next("terminal/wait_for_exit", status(0, false));
   await next("terminal/output", { output: "", truncated: false });
   (await next("terminal/release")).reply(null);
+  await expectBlock("terminal/release", true);
   await search;
 
   const forbid = method => assert.ok(!["fs/write_text_file", "terminal/create"].includes(method), method);
@@ -220,31 +241,52 @@ for (const [id, args] of [["edit", edit], ["write", write], ["read", { path: "."
     }
   } else {
     held.reply({ terminalId: id });
-    await finish();
+    await finish("", false, id === "read" ? 1 : 0);
+    if (id === "read") {
+      await next("fs/read_text_file", { content: "still readable" });
+      assert.equal((await pending).content, "still readable");
+    }
   }
   await pending;
   await assert.rejects(run("grep", { pattern: "x" }), unknown);
   events.off("request", forbid);
 }
 
-for (const failure of ["wait", "release", "rejected", "stop"]) {
+for (const failure of ["wait", "release", "rejected", "stop", "kill", "unknown"]) {
   await bridge.setup(ctx);
   const reading = failure === "stop";
-  const lost = assert.rejects(reading ? run("read", { path: "." }) : run("shell", shell), unknown);
+  const lost = assert.rejects(reading ? run("read", { path: "." }) : run("shell", shell), error =>
+    unknown(error) && (failure !== "rejected" || error.primaryFailure.code === "not_started"));
   await next("terminal/create", { terminalId: "lost" });
   const blocked = reading ? undefined : assert.rejects(run("write", write), unknown);
-  if (failure === "stop") {
+  if (failure === "unknown") {
+    (await next("terminal/wait_for_exit")).reply(null, {
+      code: -32603, message: "unconfirmed", data: { reason: "operation_result_unknown" },
+    });
+    await expectBlock("terminal/wait_for_exit");
+    await next("terminal/kill", {});
+    await next("terminal/wait_for_exit", status(143, false));
+    await next("terminal/release", {});
+  } else if (failure === "stop") {
     const unconfirmed = status(0, true);
     unconfirmed._meta["org.openeuler.xgovernor/terminal"].stopConfirmed = false;
     await next("terminal/wait_for_exit", unconfirmed);
+    await expectBlock("terminal/wait_for_exit");
     await next("terminal/kill", {});
     await next("terminal/wait_for_exit", unconfirmed);
+    await next("terminal/release", {});
+  } else if (failure === "kill") {
+    (await next("terminal/wait_for_exit")).reply(null);
+    (await next("terminal/kill")).reply(null);
+    await expectBlock("terminal/kill");
+    await next("terminal/wait_for_exit", status(143, false));
     await next("terminal/release", {});
   } else if (failure === "wait") {
     const error = { code: -32603, message: "rejected" };
     (await next("terminal/wait_for_exit")).reply(undefined, error);
     await next("terminal/kill", {});
     (await next("terminal/wait_for_exit")).reply(undefined, error);
+    await expectBlock("terminal/wait_for_exit");
     await next("terminal/release", {});
   } else {
     if (failure === "rejected") {
@@ -256,10 +298,56 @@ for (const failure of ["wait", "release", "rejected", "stop"]) {
     }
     (await next("terminal/release")).reply(null);
   }
+  if (failure === "release") await expectBlock("terminal/release", true);
+  if (failure === "rejected") {
+    const { params } = await next("blocked", {});
+    assert.equal(params.operation, "terminal/release");
+    assert.equal(params.stopConfirmed, true);
+    assert.equal(params.cleanupConfirmed, false);
+    assert.deepEqual(params.primaryFailure, { operation: "terminal/wait_for_exit", code: "not_started" });
+  }
   await Promise.all([lost, blocked]);
   await assert.rejects(run("shell", shell), unknown);
   await assert.rejects(run("edit", edit), unknown);
 }
+
+// A held cleanup cannot admit a new mutation or let an in-flight write
+// overwrite the first failure. Later stop and release receipts remain local.
+await bridge.setup(ctx);
+const concurrent = assert.rejects(run("edit", edit), unknown);
+await next("fs/read_text_file", { content: "x" });
+const inFlight = await next("fs/write_text_file");
+const search = assert.rejects(run("grep", { pattern: "x" }), error =>
+  unknown(error) && error.operation === "terminal/kill" && error.stopConfirmed && error.cleanupConfirmed);
+await next("terminal/create", { terminalId: "search" });
+(await next("terminal/wait_for_exit")).reply(null);
+(await next("terminal/kill")).reply(null);
+await expectBlock("terminal/kill");
+const cleanup = await next("terminal/wait_for_exit");
+inFlight.reply(null);
+await concurrent;
+for (const [id, args] of [["edit", edit], ["shell", shell]]) {
+  await assert.rejects(run(id, args), error => error.operation === "terminal/kill");
+}
+cleanup.reply(status(143, false));
+await next("terminal/release", {});
+await search;
+
+await bridge.setup(ctx);
+const denied = assert.rejects(run("edit", edit), /invalid path/);
+await next("fs/read_text_file", { content: "x" });
+(await next("fs/write_text_file")).reply(null, {
+  code: -32602, message: "invalid path", data: { reason: "invalid_path" },
+});
+await denied;
+const interrupted = assert.rejects(run("edit", edit), unknown);
+await next("fs/read_text_file", { content: "x" });
+(await next("fs/write_text_file")).reply(null, {
+  code: -32603, message: "write interrupted", data: { reason: "operation_result_unknown" },
+});
+await expectBlock("fs/write_text_file");
+await interrupted;
+await assert.rejects(run("shell", shell), unknown);
 
 await bridge.setup(ctx);
 // An unacknowledged write blocks all later mutations on this instance.
@@ -268,7 +356,17 @@ await next("fs/read_text_file", { content: "x" });
 const disconnected = await next("fs/write_text_file");
 const blocked = assert.rejects(run("shell", shell));
 disconnected.reply(null);
+await expectBlock("fs/write_text_file");
 await Promise.all([lost, blocked]);
 await assert.rejects(run("edit", edit));
+await bridge.setup(ctx);
+const creatingLost = assert.rejects(run("shell", shell), unknown);
+(await next("terminal/create")).reply(null);
+const notification = await next("blocked");
+assert.equal(notification.params.operation, "terminal/create");
+// Block new tools even before the wrapper acknowledges the notification.
+for (const id of ids) await assert.rejects(run(id, {}), unknown);
+notification.reply({});
+await creatingLost;
 server.close();
 clearTimeout(timer);

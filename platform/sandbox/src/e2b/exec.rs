@@ -24,6 +24,8 @@ pub(super) const PROCESS_GUARD: &str = concat!(
     include_str!("process_guard.py")
 );
 
+type ScriptResult = Result<E2bExecOutput, OperationError>;
+
 pub(crate) struct E2bExec {
     state: Arc<E2bBackendState>,
 }
@@ -45,6 +47,49 @@ impl E2bExec {
         start_process(&self.state, self.shell_script(script, cwd))
             .await
             .map_err(E2bExecFailure::into_operation_error)
+    }
+
+    pub(super) async fn run_replacement(
+        &self,
+        script: &str,
+        cleanup: &str,
+    ) -> (ScriptResult, Option<ScriptResult>) {
+        let (result, receipt) = tokio::sync::oneshot::channel();
+        let purpose = Purpose::Replace {
+            cleanup: self.shell_script(cleanup, None),
+            result,
+        };
+        let outcome = launch(&self.state, self.shell_script(script, None), purpose).await;
+        let cleanup = if outcome.as_ref().is_err_and(E2bExecFailure::missing_exit) {
+            Some(
+                receipt
+                    .await
+                    .map_err(|_| OperationError::Transport {
+                        message: "E2B staging cleanup unavailable".into(),
+                    })
+                    .and_then(|result| result.map_err(E2bExecFailure::into_operation_error)),
+            )
+        } else {
+            None
+        };
+        (
+            outcome.map_err(E2bExecFailure::into_operation_error),
+            cleanup,
+        )
+    }
+
+    pub(super) async fn cleanup_staging(
+        &self,
+        script: &str,
+        invalidate: bool,
+    ) -> Result<E2bExecOutput, OperationError> {
+        launch(
+            &self.state,
+            self.shell_script(script, None),
+            Purpose::StagingCleanup { invalidate },
+        )
+        .await
+        .map_err(E2bExecFailure::into_operation_error)
     }
 
     pub(crate) async fn run_shell_script_detailed(
@@ -166,6 +211,10 @@ impl E2bExecFailure {
         }
     }
 
+    fn missing_exit(&self) -> bool {
+        self.execution_state == Some(ExecutionState::StopConfirmed) && self.exit_code.is_none()
+    }
+
     fn definitely_not_started(&self) -> bool {
         self.execution_state == Some(ExecutionState::NotStarted)
             || matches!(
@@ -231,6 +280,27 @@ pub(crate) async fn start_process(
     state: &E2bBackendState,
     request: E2bStartProcess,
 ) -> Result<E2bExecOutput, E2bExecFailure> {
+    launch(state, request, Purpose::Command).await
+}
+
+type ResultSender = tokio::sync::oneshot::Sender<Result<E2bExecOutput, E2bExecFailure>>;
+
+enum Purpose {
+    Command,
+    Replace {
+        cleanup: E2bStartProcess,
+        result: ResultSender,
+    },
+    StagingCleanup {
+        invalidate: bool,
+    },
+}
+
+async fn launch(
+    state: &E2bBackendState,
+    request: E2bStartProcess,
+    purpose: Purpose,
+) -> Result<E2bExecOutput, E2bExecFailure> {
     state
         .ensure_active()
         .map_err(classify_before_dispatch)
@@ -238,21 +308,35 @@ pub(crate) async fn start_process(
             E2bExecFailure::operation(E2bFailure::protocol(error.to_string()), error)
         })?;
     let context = OPERATION_CONTEXT.try_with(Clone::clone).ok();
-    let flight = state
-        .execution
-        .register_operation(context)
-        .map_err(|error| {
-            E2bExecFailure::operation(E2bFailure::protocol(error.to_string()), error)
-        })?;
+    let flight = if matches!(purpose, Purpose::StagingCleanup { invalidate: true }) {
+        state.execution.register_final_cleanup(context)
+    } else {
+        state.execution.register_operation(context)
+    }
+    .map_err(|error| E2bExecFailure::operation(E2bFailure::protocol(error.to_string()), error))?;
     let state = state.self_weak.upgrade().expect("live E2B backend");
     let (result, receipt) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        supervise_flight(&state, request, &flight, result).await;
+        let reserved = supervise_flight(&state, request, &flight, result, &purpose).await;
+        if let (Some(next), Purpose::Replace { cleanup, result }) = (reserved, purpose) {
+            // The supervisor owns the reservation even if the writer has
+            // disappeared or has not yet polled the replacement receipt.
+            supervise_flight(
+                &state,
+                cleanup,
+                &next,
+                result,
+                &Purpose::StagingCleanup { invalidate: true },
+            )
+            .await;
+        }
     });
     receipt.await.map_err(|_| {
-        E2bExecFailure::transport(E2bFailure::protocol(
-            "E2B process supervisor task lost; cleanup unknown",
-        ))
+        E2bExecFailure::interrupted(
+            E2bFailure::protocol("E2B process supervisor task lost; cleanup unknown"),
+            Vec::new(),
+            Vec::new(),
+        )
     })?
 }
 
@@ -314,8 +398,9 @@ async fn supervise_flight(
     state: &E2bBackendState,
     request: E2bStartProcess,
     flight: &Flight,
-    result: tokio::sync::oneshot::Sender<Result<E2bExecOutput, E2bExecFailure>>,
-) {
+    result: ResultSender,
+    purpose: &Purpose,
+) -> Option<Arc<Flight>> {
     use tokio::time::{sleep_until, Instant};
 
     let budget = request
@@ -331,6 +416,10 @@ async fn supervise_flight(
     // the guard even when the observation stream has already been lost.
     let mut deadline = budget.map(|duration| Instant::now() + duration);
     let mut deadline_elapsed = false;
+    // Staging removal is already cleanup. Its receipt wait includes Start and
+    // all reattachments, even if no cancellation ever arrives.
+    let cleanup = matches!(purpose, Purpose::StagingCleanup { .. });
+    let cleanup_started = cleanup.then(Instant::now);
     let mut cancelled_at = None;
     let mut signal_sent = false;
     let mut wait_expired = false;
@@ -442,9 +531,13 @@ async fn supervise_flight(
                     deadline_elapsed = true;
                     cancelled_at = deadline;
                 }
-                _ = async { sleep_until(cancelled_at.expect("stop requested") + crate::exec_control::CLEANUP_WAIT).await },
-                    if cancelled_at.is_some() && !wait_expired => {
+                _ = async { sleep_until(cleanup_started.or(cancelled_at).expect("cleanup started") + crate::exec_control::CLEANUP_WAIT).await },
+                    if (cleanup || cancelled_at.is_some()) && !wait_expired => {
                     wait_expired = true;
+                    if cancelled_at.is_none() {
+                        flight.request_stop();
+                        cancelled_at = Some(Instant::now());
+                    }
                     state.execution.complete(flight, false);
                     if let Some(result) = result.take() {
                         let reason = stop_error.as_deref().or(failure.as_deref()).unwrap_or("exit receipt wait timed out");
@@ -474,17 +567,26 @@ async fn supervise_flight(
             }
         }
     };
-    state.execution.complete(flight, confirmed);
+    // A foreground exit receipt can precede the guard's final cleanup.
+    if let Err(error) = &mut outcome {
+        if confirmed && error.execution_state == Some(ExecutionState::RunningOrCompleted) {
+            error.execution_state = Some(ExecutionState::StopConfirmed);
+        }
+    }
+    let reserved = if confirmed
+        && matches!(purpose, Purpose::Replace { .. })
+        && (wait_expired || outcome.as_ref().is_err_and(E2bExecFailure::missing_exit))
+    {
+        state.execution.handoff_to_final_cleanup(flight)
+    } else {
+        state.execution.complete(flight, confirmed);
+        None
+    };
     drop(_lease);
     if let Some(result) = result {
-        // A foreground exit receipt can precede the guard's final cleanup.
-        if let Err(error) = &mut outcome {
-            if confirmed && error.execution_state == Some(ExecutionState::RunningOrCompleted) {
-                error.execution_state = Some(ExecutionState::StopConfirmed);
-            }
-        }
         let _ = result.send(outcome);
     }
+    reserved
 }
 
 fn interrupted_output(
