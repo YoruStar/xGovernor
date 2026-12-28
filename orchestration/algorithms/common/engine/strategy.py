@@ -525,7 +525,11 @@ class BenchmarkStrategy:
         except Exception as exc:
             if isinstance(exc, ExpansionFailed):
                 exc.evaluation_reported = True
-            executor.extension("evaluation_failed", **key, reason=_first_failure_line(exc),
+            cause = original_error(exc)
+            if isinstance(cause, HostJobFailed) and cause.failure:
+                if code := cause.failure.get("code"):
+                    key["error_code"] = code
+            executor.extension("evaluation_failed", **key, **_failure_output(cause), reason=_first_failure_line(exc),
                                elapsed_ms=(time.monotonic_ns() - start) // 1_000_000)
             raise
         checks = getattr(getattr(self.task, "spec", None), "evaluation_checks", None)

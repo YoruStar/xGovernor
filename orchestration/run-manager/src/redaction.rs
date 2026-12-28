@@ -367,8 +367,8 @@ pub(crate) fn excerpt(event: &mut EventPayload) {
         "author_round" if managed => &["reason", "revision_diff"],
         "branch_message" if managed => &["summary", "query"],
         "evaluation" if managed => &["feedback"],
-        "evaluation_failed" | "retry" if managed => &["reason"],
-        "turn_failed" if managed => &["reason", "partial_output"],
+        "retry" if managed => &["reason"],
+        "evaluation_failed" | "turn_failed" if managed => &["reason", "partial_output"],
         _ => return,
     };
     let limit = Limits::mcts_detail_max_bytes();

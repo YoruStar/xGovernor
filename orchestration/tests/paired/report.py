@@ -275,7 +275,7 @@ def main(argv=None):
     parser.add_argument("paired_dir", type=Path)
     parser.add_argument("--xg-go", default="xg-go")
     parser.add_argument("--verify", type=shlex.split)
-    parser.add_argument("--verify-timeout", type=float, default=300)
+    parser.add_argument("--verify-timeout", type=float, help="seconds per external verification (default: unlimited)")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     output = args.output or args.paired_dir / "report.json"
@@ -284,7 +284,8 @@ def main(argv=None):
         parser.error(f"missing {pair}")
     if output.exists() and output.samefile(pair):
         parser.error("cannot overwrite pair.json")
-    if not math.isfinite(args.verify_timeout) or args.verify_timeout <= 0 or args.verify == []:
+    if args.verify == [] or (args.verify_timeout is not None and
+                             (not math.isfinite(args.verify_timeout) or args.verify_timeout <= 0)):
         parser.error("expected a command and a positive timeout")
     try:
         result = report(args)

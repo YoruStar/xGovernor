@@ -402,6 +402,8 @@
               "node_id": {"type": "string"},
               "revision": {"type": "integer"},
               "purpose": {"enum": ["solver", "parent_retest", "epoch_retest", "challenge_retest"]},
+              "error_code": {"type": "string"},
+              "partial_output": {"type": "string"},
               "reason": {"type": "string"}
             }
           }}}

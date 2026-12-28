@@ -246,6 +246,7 @@ class ManagedSearchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, chdir(directory), \
              patch.object(managed, "StdioTransport", return_value=transport), \
              patch.dict(os.environ, {"TMPDIR": directory, "XGOVERNOR_TASK_RUNTIME": "runtime.json"}):
+            os.environ.pop("XGOVERNOR_EVALUATION_TIMEOUT_SECS", None)
             Path("config.json").write_text('{"goal":"[REDACTED]"}')
             Path("runtime.json").write_text(json.dumps({"request": {"config": {"algorithm": {
                 "namespace": "mcts", "version": "1", "schema": "urn:xgovernor:mcts:run-config:1",
@@ -389,6 +390,7 @@ class ManagedSearchTests(unittest.TestCase):
                             )
                         else:
                             if payload["idempotency_key"].startswith("generic-test:"):
+                                self.assertNotIn("timeout_ms", payload)
                                 self.assertIn(payload["branch_id"], checker_branches)
                                 self.assertNotEqual(payload["branch_id"], author_branch)
                             listing = payload["idempotency_key"].startswith(

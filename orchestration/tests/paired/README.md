@@ -19,7 +19,7 @@ python3 orchestration/tests/paired/report.py /tmp/paired-example --xg-go /opt/bi
 
 ## 外部验收
 
-工具从常规导出取最终交付，从 `--candidate` 取留存的已评分落选候选，从 `--pending` 取未评分候选。校验身份、字节数和摘要后按节点逐份调用，重复补丁也独立验收。命令按 shell 引号拆分，不经 shell 执行，默认每份限时 300 秒。
+工具从常规导出取最终交付，从 `--candidate` 取留存的已评分落选候选，从 `--pending` 取未评分候选。校验身份、字节数和摘要后按节点逐份调用，重复补丁也独立验收。命令按 shell 引号拆分，不经 shell 执行，默认不限时。可用 `--verify-timeout` 指定每份外部验收的秒数，超时记录为 `error`，原因为 `timeout`。
 
 回调从标准输入读取单个 JSON 对象，含 `patch_path`（仅本次调用有效的临时文件）、`run_id`、`node_id`、`patch_sha256` 和布尔值 `is_final`。回调在搜索工作区外自行准备干净基线、运行测试并持久化证据。以零退出码结束，标准输出只写一个 JSON 对象，例如 `{"status":"pass","evidence":"/results/test.log"}`。证据路径可省略，日志写入标准错误。
 

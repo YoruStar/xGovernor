@@ -537,7 +537,10 @@ impl OwnBackend {
         request: &R,
         f: F,
     ) -> BackendResult<MutationResult> {
-        self.dispatch_mutation(c, method, request, startup_deadline(&c.call), None, f)
+        let deadline = c
+            .admission_timeout(method)
+            .map(|wait| Instant::now() + wait);
+        self.dispatch_mutation(c, method, request, deadline, None, f)
             .await
     }
 
@@ -1436,14 +1439,19 @@ impl ExecutionBackend for OwnBackend {
                             }
                             result => {
                                 let failure = match &result {
-                                    Ok(result) if result.timed_out => failed(
-                                        "deadline_exceeded",
-                                        &format!(
-                                            "command timed out (exit_code={:?})",
-                                            result.exit_code
-                                        ),
-                                        BTreeMap::new(),
-                                    ),
+                                    Ok(ExecResult { timed_out: true, exit_code, .. })
+                                    | Err(OperationError::ExecutionInterrupted {
+                                        timed_out: Some(true), exit_code, ..
+                                    }) => {
+                                        let limit = request.context.call.timeout_ms
+                                            .map(|ms| format!(" after {ms} ms"))
+                                            .unwrap_or_default();
+                                        failed(
+                                            "deadline_exceeded",
+                                            &format!("command timed out{limit} (exit_code={exit_code:?})"),
+                                            BTreeMap::new(),
+                                        )
+                                    }
                                     Ok(_) => failed(
                                         "execution_failed",
                                         "command exited without a reported exit code",

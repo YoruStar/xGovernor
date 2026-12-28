@@ -186,6 +186,38 @@ async fn worktree_exec_returns_the_exit_code_and_output() {
 }
 
 #[tokio::test]
+async fn worktree_command_deadline_preserves_partial_output_as_a_failed_job() {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let fixture = worktree_compat(&backend, context, state);
+    let branch = backend
+        .fork(fixture.fork_request("fork", &fixture.root_state_id))
+        .await
+        .unwrap();
+    let mut context = fixture.mutation("exec");
+    context.call.timeout_ms = Some(1000);
+    let job = backend
+        .exec(ExecRequest {
+            context,
+            branch_id: branch.branch_id,
+            argv: vec!["sh".into(), "-c".into(), "echo PASS; sleep 30".into()],
+            cwd: fixture.cwd,
+        })
+        .await
+        .unwrap();
+    let JobState::Failed(result) = backend
+        .wait_job(fixture.context, &job.job_id)
+        .await
+        .unwrap()
+    else {
+        panic!("expected command deadline failure");
+    };
+    assert_eq!(result.failure.code, "deadline_exceeded");
+    assert!(result.partial_output.unwrap().contains("PASS"));
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn worktree_agent_turn_returns_a_terminal_result() {
     let root = TestDirectory::new();
     let (backend, _, context, state) = worktree_fixture(&root.0).await;

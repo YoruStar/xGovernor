@@ -582,11 +582,8 @@ impl<'a> Worker<'a> {
             .operations
             .insert(key.clone(), identity.clone());
         self.persist().await?;
-        let outcome = platform_execution::with_timeout(
-            context.call.timeout_ms.map(Duration::from_millis),
-            call,
-        )
-        .await;
+        let outcome =
+            platform_execution::with_timeout(context.admission_timeout(method), call).await;
         let result = match outcome {
             Ok(Ok(value)) => Ok(serde_json::to_value(value)?),
             Ok(Err(BackendError::Rejected { code, message })) => {
@@ -1886,6 +1883,7 @@ mod tests {
                     [
                         Capability::Fork,
                         Capability::FileRead,
+                        Capability::Exec,
                         Capability::Snapshot,
                         Capability::FileWrite,
                         Capability::AgentTurn,
@@ -2007,8 +2005,14 @@ mod tests {
         async fn inspect(&self, _: InspectRequest) -> BackendResult<Content> {
             unreachable!()
         }
-        async fn exec(&self, _: ExecRequest) -> BackendResult<JobReceipt> {
-            unreachable!()
+        async fn exec(&self, request: ExecRequest) -> BackendResult<JobReceipt> {
+            assert!(self.large_payloads);
+            assert_eq!(request.context.call.timeout_ms, Some(20));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok(JobReceipt {
+                job_id: request.context.idempotency_key,
+                status: Accepted::Accepted,
+            })
         }
         async fn file_read(&self, request: FileReadRequest) -> BackendResult<FileContent> {
             use base64::{engine::general_purpose::STANDARD, Engine};
@@ -2044,14 +2048,14 @@ mod tests {
         }
         async fn wait_job(&self, _: CallContext, job: &str) -> BackendResult<JobState> {
             if self.large_payloads {
-                assert_eq!(job, "selector");
+                let selector = job == "selector";
                 return Ok(JobState::Completed(JobCompleted {
                     trace: None,
                     output: "partial".into(),
                     usage: BTreeMap::new(),
-                    exit_code: None,
-                    truncated: true,
-                    outcome: Some(AgentTurnOutcome::ModelOutputLimit),
+                    exit_code: (!selector).then_some(0),
+                    truncated: selector,
+                    outcome: selector.then_some(AgentTurnOutcome::ModelOutputLimit),
                 }));
             }
             if job == "pending" {
@@ -2568,6 +2572,38 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 6, "res
         manager.export_pending(&id, "first", &out, None)?;
         let saved: Value = serde_json::from_slice(&std::fs::read(out)?)?;
         assert_eq!(saved["patch"], PRODUCT_PATCH);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_exec_receipts_survive_admission_longer_than_command_budget() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let body = r#"
+from concurrent.futures import ThreadPoolExecutor
+state = host.snapshot(branch, timeout_ms=None, idempotency_key="prepared")
+sibling = host.fork(state["state_id"], timeout_ms=None, idempotency_key="sibling")["branch_id"]
+host.peer.external_dispatch = True
+with ThreadPoolExecutor(2) as pool:
+    pending = [pool.submit(host.exec, target, ["true"], cwd=".", timeout_ms=20, idempotency_key=key)
+               for target, key in ((branch, "first"), (sibling, "second"))]
+    replies = 0
+    while replies < len(pending):
+        message = transport.recv()
+        host.peer.dispatch(message)
+        replies += "id" in message
+    assert [future.result()["job_id"] for future in pending] == ["first", "second"]
+for job_id in ("first", "second"):
+    job = host.jobs.get(params["run_id"], job_id)
+    while job.status not in {"completed", "failed"}:
+        host.peer.dispatch(transport.recv())
+    assert job.exit_code == 0
+transport.send(notification("plugin.completed", {**identity, "sequence": 1, "result": {
+    "status": "completed", "answer": "", "summary": "verified", "stop_reason": "completed",
+    "selected_candidate_id": None, "candidates": [], "evidence": [], "limitations": [],
+    "apply_plan": None,
+}}))
+"#;
+        run_sdk_plugin(root.path(), "verify".into(), body).await?;
         Ok(())
     }
 

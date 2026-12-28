@@ -4,12 +4,12 @@ import os
 import signal
 import sys
 
-stopping = False
+stop_requested = False
 
 
 def cancel(_signal, _frame):
-    global stopping
-    stopping = True
+    global stop_requested
+    stop_requested = True
 
 
 def main():
@@ -41,11 +41,23 @@ def main():
         stream.flush()
         sizes[name] += len(data)
 
+    # run_command stops polling once it observes foreground exit. A signal
+    # received while reaping descendants cannot change the foreground result.
+    stopped = False
+
+    def cancelled():
+        nonlocal stopped
+        stopped = stop_requested
+        return stopped
+
     code, timed_out = run_command(
-        sys.argv[6:], cwd or None, env, timeout_ms, grace_ms, lambda: stopping, output,
+        sys.argv[6:], cwd or None, env, timeout_ms, grace_ms, cancelled, output,
         stop_on_exit=True,
     )
-    receipt = json.dumps([code, timed_out, sizes["stdout"], sizes["stderr"], stopping]).encode()
+    # A concurrent stop can arrive while Python restores signal handlers
+    # during shutdown. Cleanup is complete, so protect the receipt and End.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    receipt = json.dumps([code, timed_out, sizes["stdout"], sizes["stderr"], stopped]).encode()
     sys.stdout.buffer.write(b"\x01" + prefix[1:] + receipt + b"\0")
     sys.stdout.buffer.flush()
 
