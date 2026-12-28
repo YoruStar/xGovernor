@@ -37,6 +37,11 @@ def main():
         stream.write(data)
         stream.flush()
 
+    pending = None
+    if not lease.isdecimal():
+        pending = os.path.join(os.path.dirname(lease), "execution.pending")
+        open(pending, "x").close()
+
     code, timed_out, stopped = run_command(
         command, None, env, int(timeout_ms), int(grace_ms),
         lambda: stopping or os.path.exists(stop), output,
@@ -52,6 +57,8 @@ def main():
     else:
         raise ChildProcessError("worktree command cleanup unconfirmed")
 
+    if pending is not None:
+        os.unlink(pending)
     with open(receipt, "x", encoding="ascii") as result:
         json.dump([code, timed_out, stopped], result)
 

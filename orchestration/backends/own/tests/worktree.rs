@@ -310,6 +310,133 @@ async fn worktree_agent_turn_returns_a_terminal_result() {
     backend.cleanup().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bare_supervisor_death_cannot_confirm_run_reclamation() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let f = worktree_compat(&backend, context, state);
+    let branch = backend
+        .fork(f.fork_request("fork", &f.root_state_id))
+        .await
+        .unwrap();
+    let live = root.0.join("child.lock");
+    // The child holds a separate witness lock, then outlives its supervisor.
+    let script = r#"import fcntl, os, signal, sys, time
+with open(sys.argv[1], 'w') as witness:
+    fcntl.flock(witness, fcntl.LOCK_EX)
+    print(os.getpid(), file=witness, flush=True)
+    supervisor = os.getppid()
+    args = open(f"/proc/{supervisor}/cmdline", "rb").read().split(b"\0")
+    assert os.fsencode(sys.argv[1]) in args and any(arg.endswith(b".receipt") for arg in args)
+    os.kill(supervisor, signal.SIGKILL)
+    for _ in range(1000):
+        if not os.path.exists(sys.argv[1]):
+            break
+        time.sleep(.01)
+"#;
+    let job = backend
+        .exec(ExecRequest {
+            context: f.mutation("exec"),
+            branch_id: branch.branch_id.clone(),
+            argv: vec![
+                "python3".into(),
+                "-c".into(),
+                script.into(),
+                live.display().to_string(),
+            ],
+            cwd: ".".into(),
+        })
+        .await
+        .unwrap()
+        .job_id;
+    assert!(
+        matches!(backend.wait_job(f.context.clone(), &job).await.unwrap(),
+        JobState::Failed(result) if result.failure.code == OPERATION_RESULT_UNKNOWN)
+    );
+    let witness = fs::File::open(&live).unwrap();
+    let pid: libc::pid_t = fs::read_to_string(&live).unwrap().trim().parse().unwrap();
+    // SAFETY: pidfd_open takes only scalar arguments and returns a fresh fd on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: the successful syscall transferred sole ownership to this test.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as _) };
+    assert!(witness.try_lock().is_err());
+    assert!(matches!(
+        backend
+            .release(ReleaseRequest {
+                context: f.mutation("release"),
+                branch_id: branch.branch_id.clone(),
+            })
+            .await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::BranchBusy,
+            ..
+        })
+    ));
+    assert!(matches!(
+        backend
+            .exec(ExecRequest {
+                context: f.mutation("retry"),
+                branch_id: branch.branch_id,
+                argv: vec!["true".into()],
+                cwd: ".".into(),
+            })
+            .await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::BranchBusy,
+            ..
+        })
+    ));
+    let mut context = f.mutation("reclaim");
+    context.call.timeout_ms = Some(750);
+    let result = backend
+        .reclaim_run(ReclaimRunRequest { context })
+        .await
+        .unwrap();
+    assert!(witness.try_lock().is_err());
+    assert_eq!(result.status, ReclaimStatus::Unknown);
+    assert!(result
+        .remaining
+        .iter()
+        .any(|resource| resource.kind == "job" && resource.id == job));
+    let state = root.0.join("state");
+    let scratch = fs::read_dir(state.join("worktree/scratch"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("execution.pending").is_file())
+        .unwrap();
+    let workspace = state
+        .join("worktree/worktrees")
+        .join(scratch.file_name().unwrap());
+    let assert_unconfirmed = async || {
+        let lock = fs::File::open(scratch.join("execution.lock")).unwrap();
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+        assert!(matches!(
+            WorktreeProvider::cleanup_run(&state, "fixture").await,
+            Err(platform_contracts_sandbox::ProviderControlError::Conflict { .. })
+        ));
+        assert!(scratch.join("execution.pending").is_file());
+        assert!(workspace.is_dir());
+    };
+    assert_unconfirmed().await;
+    assert!(witness.try_lock().is_err());
+    fs::remove_file(live).unwrap();
+    // Python closes the witness before the interpreter exits.
+    let mut exit = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: exit is one writable pollfd and pidfd remains open throughout the call.
+    assert_eq!(unsafe { libc::poll(&mut exit, 1, 2_000) }, 1);
+    assert_ne!(exit.revents & libc::POLLIN, 0);
+    assert_unconfirmed().await;
+}
+
 async fn worktree_fixture(root: &Path) -> (OwnBackend, PathBuf, CallContext, Snapshot) {
     worktree_fixture_with_isolation(root, false).await
 }

@@ -167,10 +167,18 @@ fn lock_branch(scratch: &Path, mode: libc::c_int) -> super::Result<HostLease> {
         .open(scratch.join("execution.lock"))
         .map_err(io)?;
     if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
-        Ok(HostLease {
+        let lease = HostLease {
             file,
             handed_off: false,
-        })
+        };
+        // A bare supervisor creates this under LOCK_EX before spawning and
+        // removes it only after independently confirming the tree has exited.
+        // The flock alone becomes available on supervisor death, including
+        // when recovery opens a fresh provider without the in-memory flight.
+        if scratch.join("execution.pending").try_exists().map_err(io)? {
+            return Err(super::conflict("worktree command tree stop unconfirmed"));
+        }
+        Ok(lease)
     } else {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::WouldBlock {

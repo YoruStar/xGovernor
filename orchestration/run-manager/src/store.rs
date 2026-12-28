@@ -871,6 +871,7 @@ impl RunManager {
                 CodeSource::LocalRepository { path }
                     if selected.is_some()
                         && record.auto_apply
+                        && cleanup == CleanupStatus::Complete
                         && status == RunStatus::Completed
                         && record.summary.status == RunStatus::Running
                         && !exited =>
