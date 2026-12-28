@@ -22,7 +22,8 @@
   const CLEANUP_TEXT = { pending: "进行中", complete: "已完成", unknown: "未确认", failed: "失败" };
   const STOP_TEXT = {
     early_stop_satisfied: "达到满分早停阈值且 Author 已空闲",
-    node_budget: "节点数上限", no_candidates: "无候选", challenge_satisfied: "挑战达成",
+    node_budget: "扩展额度耗尽", no_expandable_nodes: "无可扩展节点", no_candidates: "无合格候选",
+    challenge_satisfied: "挑战达成", user_cancelled: "用户取消", execution_error: "执行故障",
   };
   const STAGE_TEXT = { preparing: "准备", materializing: "写入", snapshotting: "保存快照", retrying: "重试",
     author_revision: "修订", stopped: "停止", discarded: "丢弃", fork_failed: "分叉失败", forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };

@@ -17,7 +17,7 @@ from xgovernor_mcts.bridge import managed
 from xgovernor_mcts.bridge.event_validator import load_validator
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_algorithm_common.engine.strategy import HostJobFailed
-from xgovernor_mcts.engine.mcts_coordinator import Expansion, ExpansionStopped
+from xgovernor_mcts.engine.mcts_coordinator import Expansion, ExpansionFailed, ExpansionStopped
 from test_memory_integration import _dedup_complete, _query
 from test_plugin_safety_gates import _params
 from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
@@ -82,6 +82,7 @@ class ManagedSearchTests(unittest.TestCase):
         completion, turns, stopped = self._run_managed_search()
         self.assertEqual((completion["stop_reason"], turns), ("node_budget", 6))
         self.assertEqual(stopped["reason"], "node_budget")
+        self.assertEqual((stopped["submitted_count"], stopped["remaining_expansions"]), (6, 0))
 
     def test_selection_limit_only_restricts_review_material(self):
         for options, excluded in (({}, 0), ({"selection_max_candidates": 3}, 9)):
@@ -458,6 +459,64 @@ class ManagedSearchTests(unittest.TestCase):
         self.assertEqual(failed, rejected)
         self.assertCountEqual(released, {"root/c0", "root/c1", "root/c2"} - rejected)
         return events
+
+    def _stop_event(self, expand, **options):
+        events = []
+
+        def emit(name, payload):
+            if event := payload.get("event"):
+                load_validator().validate(event)
+                if event["payload"].get("name") == "search_stopped":
+                    events.append(event["payload"]["data"])
+            elif name in ("plugin.completed", "plugin.failed", "plugin.cancelled"):
+                events.append((name, payload))
+
+        strategy = SimpleNamespace(prepare=lambda _: None, _author_init=lambda _: None,
+                                   oracle_ready=threading.Event(), expand=expand)
+        strategy.run_challenge = lambda executor, batch: executor.coordinator.finish_challenge(True)
+        run = RunExecutor(_params(), None, emit, strategy=strategy, managed_parameters={
+            "max_iters": 2, "branching": 2, "max_concurrent": 3, **options,
+        })
+        run.host = ScriptedHost()
+        run.run()
+        stopped, (name, payload) = events
+        if name == "plugin.completed":
+            self.assertEqual(payload["result"]["stop_reason"], stopped["reason"])
+        return stopped, name
+
+    def test_no_expandable_nodes_preserves_a_valid_internal_candidate(self):
+        def expand(executor, parent, child, host):
+            if child.node_id == "root/c0":
+                return Expansion(0.5, "checked", oracle_version=0)
+            raise ExpansionFailed("scoring unavailable")
+
+        stopped, terminal = self._stop_event(expand)
+        self.assertEqual((stopped["reason"], terminal), ("no_expandable_nodes", "plugin.completed"))
+        self.assertEqual((stopped["submitted_count"], stopped["remaining_expansions"]), (4, 1))
+
+    def test_terminal_reasons_distinguish_empty_pool_cancellation_failure_and_challenge(self):
+        def rejected(*args):
+            raise ExpansionFailed("scoring unavailable")
+
+        def aborted(executor, *args):
+            executor.cancel("stop")
+            executor.check()
+
+        def broken(*args):
+            raise RuntimeError("transport failure")
+
+        def passing(*args):
+            return Expansion(1, "checked", oracle_version=0)
+
+        for step, reason, terminal in (
+            (rejected, "no_candidates", "plugin.failed"),
+            (aborted, "user_cancelled", "plugin.cancelled"),
+            (broken, "execution_error", "plugin.failed"),
+            (passing, "challenge_satisfied", "plugin.completed"),
+        ):
+            with self.subTest(reason=reason):
+                stopped, name = self._stop_event(step, challenge=step is passing)
+                self.assertEqual((stopped["reason"], name), (reason, terminal))
 
     def test_all_failed_solver_turns_report_first_observed_reason_only(self):
         first_failure = threading.Event()

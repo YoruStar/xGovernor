@@ -243,10 +243,13 @@ fn extension(name: &str, data: &Value) -> Option<String> {
         ),
         "search_stopped" => {
             let reason = match data["reason"].as_str().unwrap_or("unknown reason") {
-                "node_budget" => "node limit".into(),
+                "node_budget" => "expansion budget exhausted".into(),
+                "no_expandable_nodes" => "no expandable nodes".into(),
+                "user_cancelled" => "cancelled by user".into(),
+                "execution_error" => "execution error".into(),
                 "early_stop_satisfied" => "full-score threshold met and author idle".into(),
                 "challenge_satisfied" => "challenge passed".into(),
-                "no_candidates" => "no candidates".into(),
+                "no_candidates" => "no eligible candidates".into(),
                 reason => reason.replace('_', " "),
             };
             format!("Search stopped: {reason}")
@@ -1104,6 +1107,23 @@ fn finish(page: &StatusResponse, selected: &[String]) -> String {
         },
         page.run.cleanup
     )
+}
+
+#[test]
+fn search_stop_reasons_distinguish_budget_frontier_and_failures() {
+    for (reason, label) in [
+        ("node_budget", "expansion budget exhausted"),
+        ("no_expandable_nodes", "no expandable nodes"),
+        ("no_candidates", "no eligible candidates"),
+        ("user_cancelled", "cancelled by user"),
+        ("execution_error", "execution error"),
+    ] {
+        let data = serde_json::json!({"reason": reason});
+        assert_eq!(
+            extension("search_stopped", &data),
+            Some(format!("Search stopped: {label}"))
+        );
+    }
 }
 
 #[test]
