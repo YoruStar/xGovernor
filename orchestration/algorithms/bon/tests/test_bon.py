@@ -1,4 +1,5 @@
 """Run the generic task and real sampling, scoring and selection against controlled host jobs."""
+import base64
 import os
 import tempfile
 import threading
@@ -67,8 +68,8 @@ class Host:
     def file_read(self, *args, **kwargs):
         return b"" if self.invalid_script else b"echo PASS answer\n"
 
-    def file_write(self, *args, **kwargs):
-        pass
+    def file_write(self, branch, path, data, **kwargs):
+        return len(data)
 
     def snapshot(self, branch, *, idempotency_key, **kwargs):
         if branch == "r:author:init:fork":
@@ -85,8 +86,12 @@ class Host:
                 self.results[idempotency_key] = JobState("r", idempotency_key, status="failed",
                                                         failure=failure, partial_output="PASS x")
                 return {"job_id": idempotency_key}
-        passed = not scoring or self.scores.get(branch.split(":")[1], False)
-        return self.job(idempotency_key, exit_code=int(not passed), output="PASS x" if passed else "FAIL x")
+        passed = (not branch.startswith("baseline:") and
+                  (not scoring or self.scores.get(branch.split(":")[1], False)))
+        output = "PASS x" if passed else "FAIL x mismatch"
+        if idempotency_key.startswith("generic-test:"):
+            output = "[stdout]" + base64.b64encode(output.encode()).decode() + "![stderr]"
+        return self.job(idempotency_key, exit_code=int(not passed), output=output)
 
     def diff(self, branch, base, **kwargs):
         value = "same" if self.duplicate else branch
@@ -190,6 +195,7 @@ class Sampling(unittest.TestCase):
         failed, = [payload["data"] for _, data in self.events
                    if (payload := data.get("event", {}).get("payload", {})).get("name") == "evaluation_failed"]
         self.assertEqual((failed["node_id"], failed["error_code"]), ("root/c0", "deadline_exceeded"))
+        self.assertEqual(failed["error_kind"], "execution_error")
         self.assertEqual(failed["partial_output"], "PASS x")
 
     def test_no_evaluation(self):

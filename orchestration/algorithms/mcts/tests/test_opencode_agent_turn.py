@@ -47,14 +47,19 @@ class SolverWorkspaceTests(unittest.TestCase):
             _git(repo, "config", "user.email", "tester@example.org")
             root_check = b"echo 'FAIL unrelated check'\n"
             (repo / "verify.sh").write_bytes(root_check)
+            (repo / "format").write_text("v1")
+            (repo / "expected").write_text("v1")
             stale = repo / ORACLE_PATH
             stale.parent.mkdir()
             stale.write_text("echo 'FAIL previous goal'\n")
             _git(repo, "add", ".")
             _git(repo, "commit", "-qm", "initial")
-            task = GenericTask(MODES.get("generic"), task_id="repair", goal="Fix app.py", paths=WORKTREE_PATHS)
+            task = GenericTask(MODES.get("generic"), task_id="repair", goal="Fix app.py and preserve format v1", paths=WORKTREE_PATHS)
             strategy = BenchmarkStrategy(task, inherit_scoring_history=False)
-            checker = b"echo 'PASS build'\necho 'FAIL example expected 42, got 0'\nexit 1\n"
+            checker = (
+                b'if [ "$(cat format)" = v1 ]; then echo PASS format; else echo FAIL format expected v1; fi\n'
+                b"echo 'FAIL example expected 42, got 0'\nexit 1\n"
+            )
             prompts = []
 
             def fork(state, **kwargs):
@@ -78,6 +83,8 @@ class SolverWorkspaceTests(unittest.TestCase):
                     prompts.append((profile, text))
                     if profile == "solver-step":
                         write(branch, "app.py", b"print('fixed')\n")
+                        write(branch, "format", b"v2")
+                        write(branch, "expected", b"v2")
                         write(branch, f"{ORACLE_DIRECTORY}/helper.txt", b"internal\n")
                 return {"job_id": branch, "output": "done"}
 
@@ -87,10 +94,10 @@ class SolverWorkspaceTests(unittest.TestCase):
                 return dest.write_bytes(data)
 
             def execute(branch, argv, **kwargs):
-                if ORACLE_PATH in argv:
+                if ORACLE_PATH in argv and strategy.oracle_ready.is_set():
                     self.assertEqual((Path(branch) / ORACLE_PATH).read_bytes(), strategy.oracle_bytes)
                 result = subprocess.run(argv, cwd=branch, capture_output=True, text=True)
-                return {"job_id": branch, "output": result.stdout, "exit_code": result.returncode}
+                return {"job_id": branch, "output": result.stdout + result.stderr, "exit_code": result.returncode}
 
             host = Mock(snapshot=snapshot, agent_turn=turn, file_write=write, exec=execute)
             host.fork.side_effect = fork
@@ -119,7 +126,10 @@ class SolverWorkspaceTests(unittest.TestCase):
                 self.assertEqual([c["idempotency_key"].rsplit(":", 1)[-1] for c in calls], expected)
                 for call in calls:
                     self.assertIs(call["inherit_history"], False)
-                self.assertEqual(result.score, 0.5)
+                self.assertEqual(result.score, 0.0 if revision else 0.5)
+                if revision:
+                    self.assertIn("FAIL format", result.feedback)
+                    self.assertEqual((Path(branch) / "expected").read_text(), "v2")
                 self.assertFalse((Path(branch) / ORACLE_PATH).exists())
                 self.assertFalse(_git(repo, "ls-tree", "--name-only", result.state_id, "--", ORACLE_PATH))
                 child.state_id, child.oracle_version = result.state_id, result.oracle_version
@@ -128,7 +138,7 @@ class SolverWorkspaceTests(unittest.TestCase):
             self.assertEqual([role for role, _ in prompts], ["solver-init", "solver-step"])
             self.assertIn(task.issue_text(), prompts[0][1])
             followup = prompts[1][1]
-            self.assertIn("score=0.5\n\nPASS build\nFAIL example expected 42, got 0", followup)
+            self.assertIn("score=0.5\n\nPASS format\nFAIL example expected 42, got 0", followup)
             self.assertNotIn(task.issue_text(), followup)
 
             diff = _git(repo, "diff", "--binary", "HEAD", parent.state_id)

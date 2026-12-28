@@ -25,15 +25,9 @@ from xgovernor_sdk.protocol import ProtocolError, error, notification, request, 
 from xgovernor_sdk.rpc_transport import MockTransport
 
 
-class _RunJobs(dict):
-    def get(self, run_id, job_id=None):
-        return SimpleNamespace(**self[job_id]) if job_id else super().get(run_id)
-
-
 class _RunMockHost(ScriptedHost):
     def __init__(self):
         super().__init__()
-        self.jobs = _RunJobs()
         self.stub = ExecutorStub(self)
 
     def exec(self, *args, **kwargs):
@@ -389,14 +383,17 @@ class ManagedSearchTests(unittest.TestCase):
                                 else {"total_tokens": 3}
                             )
                         else:
-                            if payload["idempotency_key"].startswith("generic-test:"):
+                            scoring = payload["idempotency_key"].startswith("generic-test:")
+                            if scoring:
                                 self.assertNotIn("timeout_ms", payload)
                                 self.assertIn(payload["branch_id"], checker_branches)
                                 self.assertNotEqual(payload["branch_id"], author_branch)
                             listing = payload["idempotency_key"].startswith(
                                 ("artifact:list:", "artifact-files:list:")
                             )
-                            output = base64.b64encode(b"answer.py\0").decode() if listing else "PASS checked"
+                            output = base64.b64encode(b"answer.py\0").decode() if listing else ""
+                            if scoring:
+                                output = "[stdout]" + base64.b64encode(b"PASS checked").decode() + "![stderr]"
                             outcome["exit_code"] = 0
                         response = {"job_id": f"job-{serial}", "status": "accepted"}
                     else:

@@ -17,17 +17,24 @@ from typing import Any, Callable, TYPE_CHECKING
 
 from xgovernor_sdk.protocol import ProtocolError, file_not_found, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
-from xgovernor_tasks.common.benchmark_util import harvest_triplet, operation_key, stamp_testcases_version
+from xgovernor_tasks.common.benchmark_util import (
+    VerificationError, harvest_triplet, operation_key, stamp_testcases_version, versioned_testcases,
+)
 from xgovernor_tasks.common.patch_export import excluded_oracle, filter_workspace_patch
 from xgovernor_tasks.common.paths import paths_for
 
 from ..roles.task_prompts import prompts_for
-from .branch_release import original_error, release_branch
+from .branch_release import BranchReleaseFailed, original_error, release_branch
 from .candidate import Candidate, Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc
 from .turn import job_field, turn_stop
 
 if TYPE_CHECKING:
     from .executor import RunExecutor
+
+
+# Only local checker diagnostics in events are excerpted. Host failures keep
+# their original partial output, and scoring always sees the complete checks.
+_CHECKER_DIAGNOSTIC_BYTES = 4096
 
 
 class HostJobFailed(ExpansionFailed):
@@ -36,6 +43,10 @@ class HostJobFailed(ExpansionFailed):
         self.partial_output = job_field(job, "partial_output")
         self.failure = job_field(job, "failure")
         super().__init__(f"host job failed: {self.failure}")
+
+
+class InvalidChecker(ExpansionFailed):
+    """A checker contract violation, never a product verdict."""
 
 
 class InitialAuthorFailed(ExpansionStopped):
@@ -57,6 +68,29 @@ class NoCandidates(RuntimeError):
 def _failure_output(error):
     output = getattr(error, "partial_output", None)
     return {"partial_output": output} if output is not None else {}
+
+
+def _scoring_failure(error):
+    cause = original_error(error)
+    if isinstance(cause, VerificationError):
+        kind = cause.kind
+    elif isinstance(cause, (RunCancelled, ExpansionStopped)):
+        kind = "interrupted"
+    else:
+        kind = "execution_error"
+    fields = _failure_output(cause)
+    if kind == "invalid_checker" and "partial_output" in fields:
+        data = fields["partial_output"].encode("utf-8")
+        if len(data) > _CHECKER_DIAGNOSTIC_BYTES:
+            # Keep the end as well, where the checker reports stderr.
+            half = (_CHECKER_DIAGNOSTIC_BYTES - len(b"\n...\n")) // 2
+            excerpt = data[:half] + b"\n...\n" + data[-half:]
+            fields["partial_output"] = excerpt.decode("utf-8", errors="ignore")
+            fields["truncated"] = True
+    if isinstance(cause, HostJobFailed) and cause.failure:
+        if code := cause.failure.get("code"):
+            fields["error_code"] = code
+    return kind, dict(fields, reason=_first_failure_line(cause))
 
 
 def _first_failure_line(error: BaseException) -> str:
@@ -177,6 +211,7 @@ class BenchmarkStrategy:
     author_error: BaseException | None = field(default=None, init=False, repr=False)
     _initial_author: tuple[str, dict | None] | None = field(default=None, init=False, repr=False)
     _initial_author_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _initial_stopped: bool = field(default=False, init=False, repr=False)
 
     initial_policy: Any = field(default=None, repr=False, kw_only=True)
     renderer: Any = field(default=None, repr=False, kw_only=True)
@@ -239,12 +274,39 @@ class BenchmarkStrategy:
             # Transfer ownership only after v0 is published. A concurrent stop
             # may already have claimed the initial job for cancellation.
             with self._initial_author_lock:
-                if self._initial_author is None:
+                if self._initial_stopped:
                     return
                 self._initial_author = None
                 self.author_branch_id = branch_id
                 if self.initial_policy is None:
                     self.start_author_worker(executor)
+
+    def _check_baseline(self, executor, data, revision, number, attempt):
+        if not getattr(self.task.spec, "verify_on_root", False) or self.scorer is not None:
+            return
+        state = self.search_root_state_id
+        script = versioned_testcases(data, revision)
+        checksum = digest(script)
+        scope = operation_key(state, "baseline", number, attempt, checksum)
+        fields = dict(node_id="author", round=number, attempt=attempt, revision=revision,
+                      state_ref=state, oracle_sha256=checksum)
+        try:
+            result = self._score_candidate(executor, executor.host, state, scope, script, initial=revision == 0)
+        except (ConnectionError, TimeoutError):
+            raise
+        except (ExpansionFailed, OSError, VerificationError, BranchReleaseFailed) as exc:
+            kind, diagnostics = _scoring_failure(exc)
+            executor.extension("node_stage", stage=kind, **diagnostics, **fields)
+            if isinstance(exc, BranchReleaseFailed):
+                raise
+            failure = InvalidChecker if kind == "invalid_checker" else ExpansionFailed
+            raise failure(diagnostics["reason"]) from exc
+        checks = self.task.spec.evaluation_checks(result.evidence)
+        passed = sum(check["result"] == "pass" for check in checks)
+        executor.extension("node_stage", stage="baseline_checked", **fields,
+                           passed_checks=passed, failed_checks=len(checks) - passed,
+                           baseline_passed=result.passed)
+        return result.passed
 
     def _prepare_initial_oracle(self, executor, host, branch_id, number):
         script = _oracle_kind(self.task) == "script"
@@ -263,22 +325,24 @@ class BenchmarkStrategy:
             prompt = self._prompts.init_author()
             author_output = ""
             attempts = self.rescue_attempts
-            for attempt in range(attempts + 1):
+            reviewed = False
+            invalid_scripts = set()
+            attempt = 0
+            while attempt <= attempts:
+                if attempt:
+                    executor.extension("retry", node_id="author", round=number, attempt=attempt, reason=problem)
                 key = f"{executor.context.run_id}:author:init"
                 if attempt:
                     key += f":rescue:{attempt}"
-                # Cancellation must claim the current job, including a repair turn.
                 with self._initial_author_lock:
-                    if self._initial_author is None:
+                    if self._initial_stopped:
                         raise SearchAborted("Initial Author branch released")
-                    executor.check()
-                    receipt = host.agent_turn(
-                        branch_id, prompt, timeout_ms=executor.operation_timeout_ms(),
-                        idempotency_key=key, profile="author-init",
-                    )
-                    self._initial_author = (branch_id, receipt)
-                _turn_binding(executor, receipt, "author", attempt=attempt, author_round=number)
-                job = executor.wait_job(receipt)
+                executor.check()
+                receipt = host.agent_turn(
+                    branch_id, prompt, timeout_ms=executor.operation_timeout_ms(),
+                    idempotency_key=key, profile="author-init",
+                )
+                job = self._wait_initial_job(executor, receipt, author_round=number, attempt=attempt)
                 reason = turn_stop(job)
                 _branch_message(executor, job, "author", reason=reason, attempt=attempt, author_round=number)
                 if reason:
@@ -297,15 +361,38 @@ class BenchmarkStrategy:
                     problem = "could not be read"
                     action = "Check the path and inspect any existing content before writing"
                 else:
+                    checksum = digest(versioned_testcases(data, 0)) if script and data is not None else None
+                    if checksum in invalid_scripts:
+                        raise InvalidChecker("Author repeated an invalid verification script")
                     if data is None:
                         observe("oracle_missing", exists=False)
                         problem = "does not exist"
                         action = "Create the file"
                     elif _oracle_is_valid(self.task, data):
-                        observe("oracle_valid", exists=True, bytes=len(data))
-                        break
+                        try:
+                            already_passes = self._check_baseline(executor, data, 0, number, attempt)
+                        except InvalidChecker as exc:
+                            invalid_scripts.add(checksum)
+                            problem = str(exc)
+                            action = "Repair the output and exit status"
+                        else:
+                            if already_passes and not reviewed:
+                                reviewed = True
+                                attempts += 1
+                                problem = "baseline_passed"
+                                prompt = (
+                                    "All checks passed on the clean original repository. Review coverage of "
+                                    "the acceptance requirements. Add independent checks for any gaps. "
+                                    "Keep the checker if it already covers the requirements."
+                                )
+                                attempt += 1
+                                continue
+                            observe("oracle_valid", exists=True, bytes=len(data))
+                            break
                     else:
                         observe("oracle_incomplete", exists=True, bytes=len(data))
+                        if script:
+                            invalid_scripts.add(checksum)
                         if data.strip():
                             language = "Bash" if script else "Python"
                             problem = f"is not valid {language}"
@@ -314,6 +401,7 @@ class BenchmarkStrategy:
                             problem = "is empty"
                             action = "Fill the empty file"
                 if attempt == attempts:
+                    attempt += 1
                     continue
                 check = "bash -n" if script else "python3 -m py_compile"
                 if reason == "model_output_limit":
@@ -333,7 +421,7 @@ class BenchmarkStrategy:
                 )
                 if script:
                     prompt += " Do not fix the product. Finish once the checker reports meaningful PASS/FAIL results."
-                executor.extension("retry", node_id="author", round=number, attempt=attempt + 1, reason=problem)
+                attempt += 1
             else:
                 generated = None if script else _extract_python_source(author_output)
                 if generated and _oracle_is_valid(self.task, generated.encode("utf-8")):
@@ -350,6 +438,9 @@ class BenchmarkStrategy:
                     executor.emit("plugin.progress", {"summary": "Author produced no valid oracle."})
                     stop = f" ({reason})" if reason else ""
                     raise RuntimeError(f"author did not create valid oracle: {repo_path} {problem}{stop}")
+            with self._initial_author_lock:
+                if self._initial_stopped:
+                    raise SearchAborted("Initial Author stopped before publication")
             executor.check()
             try:
                 self.publish_initial(executor, host, branch_id, data)
@@ -373,17 +464,76 @@ class BenchmarkStrategy:
             staged.write_bytes(data)
             stamp_testcases_version(staged, 0)
             oracle_bytes = staged.read_bytes()
-            host.file_write(branch_id, repo_path, oracle_bytes, timeout_ms=executor.operation_timeout_ms(),
-                            idempotency_key=f"{executor.context.run_id}:oracle:v0")
+            written = host.file_write(branch_id, repo_path, oracle_bytes, timeout_ms=executor.operation_timeout_ms(),
+                                      idempotency_key=f"{executor.context.run_id}:oracle:v0")
+            if written != len(oracle_bytes):
+                raise ExpansionFailed("Incomplete initial oracle publication")
             state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(),
                                   idempotency_key=f"{executor.context.run_id}:author:v0:snapshot")["state_id"]
             staged.replace(oracle_path)
         self._published_oracle = (0, oracle_bytes, state)
 
-    def _take_initial_author(self, *, require_job=False):
+    def _cancel_initial_job(self, executor, receipt, *, send_cancel=True):
+        job_id = receipt["job_id"]
+        host = executor.host
+
+        def terminal():
+            job = host.jobs.get(executor.context.run_id, job_id)
+            return job_field(job, "status") in {"completed", "failed"}
+
+        if send_cancel and "cancel_job" in executor.context.granted_capabilities and not terminal():
+            try:
+                host.cancel_job(
+                    job_id, reason="run stopped before initial scoring",
+                    timeout_ms=executor.operation_timeout_ms(),
+                    idempotency_key=f"{executor.context.run_id}:author:init:cancel",
+                )
+            except ProtocolError as exc:
+                if not host_rpc_rejected(exc, "host.cancel_job"):
+                    raise
+        # Even after a cancellation receipt or rejection, the job may still
+        # own the branch. Wait for its terminal notification before release.
+        while not terminal():
+            time.sleep(.01)
+
+    def _wait_initial_job(self, executor, receipt, *, author_round=None, attempt=0):
+        # The initial Author owns its branch throughout. Baseline forks have
+        # their own release scope and lend only their job receipt to the stop path.
         with self._initial_author_lock:
+            stopped = self._initial_stopped
+            if not stopped:
+                branch_id, _ = self._initial_author
+                self._initial_author = (branch_id, receipt)
+        if stopped:
+            self._cancel_initial_job(executor, receipt)
+            raise SearchAborted("Initial Author stopped during job submission")
+        try:
+            if author_round is not None:
+                _turn_binding(executor, receipt, "author", attempt=attempt, author_round=author_round)
+            job = executor.wait_job(receipt)
+        except RunCancelled:
+            with self._initial_author_lock:
+                # The stop thread may already own the receipt and Author branch.
+                send_cancel = self._initial_author is not None
+                if send_cancel:
+                    self._initial_author = (branch_id, None)
+            self._cancel_initial_job(executor, receipt, send_cancel=send_cancel)
+            raise
+        finally:
+            with self._initial_author_lock:
+                stopped = self._initial_stopped
+                if not stopped:
+                    self._initial_author = (branch_id, None)
+        if stopped:
+            raise SearchAborted("Initial Author stopped during job execution")
+        return job
+
+    def _take_initial_author(self, *, stopping=False):
+        with self._initial_author_lock:
+            if stopping:
+                self._initial_stopped = True
             initial = self._initial_author
-            if initial is None or (require_job and initial[1] is None):
+            if initial is None or (stopping and initial[1] is None):
                 return None
             self._initial_author = None
             return initial
@@ -448,7 +598,7 @@ class BenchmarkStrategy:
     def stop_author_worker(self, executor: "RunExecutor", *, keep_session: bool = False) -> None:
         # Take ownership before release so a concurrent Author exit cannot
         # dispatch a second release on the same branch.
-        initial_author = self._take_initial_author(require_job=True)
+        initial_author = self._take_initial_author(stopping=True)
         self.stop_feedback()
         if initial_author is not None:
             branch_id, receipt = initial_author
@@ -457,11 +607,7 @@ class BenchmarkStrategy:
                 idempotency_key=f"{executor.context.run_id}:author:init:release",
                 emit=executor.emit, check=executor.check,
             ):
-                executor.host.cancel_job(
-                    receipt["job_id"], reason="run stopped before initial scoring",
-                    timeout_ms=executor.operation_timeout_ms(),
-                    idempotency_key=f"{executor.context.run_id}:author:init:cancel",
-                )
+                self._cancel_initial_job(executor, receipt)
 
         if not keep_session:
             with self._oracle_lock:
@@ -488,7 +634,7 @@ class BenchmarkStrategy:
             **options,
         )
 
-    def _score_candidate(self, executor, host, state_id, scope, oracle, *, solver=None):
+    def _score_candidate(self, executor, host, state_id, scope, oracle, *, solver=None, initial=False):
         if solver is not None:
             executor.check_solver_stop()
         with candidate_rpc("host.fork"):
@@ -498,7 +644,7 @@ class BenchmarkStrategy:
             idempotency_key=f"{scope}-release", emit=executor.emit, check=executor.check,
             discard_on_busy=True,
         ):
-            wait_job = executor.wait_job
+            wait_job = partial(self._wait_initial_job, executor) if initial else executor.wait_job
             if solver is not None:
                 executor.check_solver_stop()
                 wait_job = partial(wait_job, solver=solver)
@@ -523,14 +669,16 @@ class BenchmarkStrategy:
             if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
                 raise ValueError("benchmark scorer must return score in [0, 1]")
         except Exception as exc:
+            kind, diagnostics = _scoring_failure(exc)
+            executor.extension("evaluation_failed", **key, **diagnostics, error_kind=kind,
+                               elapsed_ms=(time.monotonic_ns() - start) // 1_000_000)
+            if isinstance(exc, VerificationError):
+                failure = InvalidChecker if kind == "invalid_checker" else ExpansionFailed
+                error = failure(str(exc))
+                error.evaluation_reported = True
+                raise error from exc
             if isinstance(exc, ExpansionFailed):
                 exc.evaluation_reported = True
-            cause = original_error(exc)
-            if isinstance(cause, HostJobFailed) and cause.failure:
-                if code := cause.failure.get("code"):
-                    key["error_code"] = code
-            executor.extension("evaluation_failed", **key, **_failure_output(cause), reason=_first_failure_line(exc),
-                               elapsed_ms=(time.monotonic_ns() - start) // 1_000_000)
             raise
         checks = getattr(getattr(self.task, "spec", None), "evaluation_checks", None)
         node.measurements[revision] = key

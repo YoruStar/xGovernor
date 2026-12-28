@@ -1,14 +1,17 @@
 """Initial verification scripts produced by incomplete Author turns."""
 
+import base64
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 from test_benchmark_strategy import ExecutorStub, ScriptedHost
 from xgovernor_mcts.bridge.event_validator import load_validator
-from xgovernor_mcts.engine.executor import BenchmarkStrategy, ExpansionStopped
+from xgovernor_mcts.engine.executor import BenchmarkStrategy, ExpansionStopped, RunExecutor
+from xgovernor_algorithm_common.engine.strategy import HostJobFailed, InvalidChecker, RunCancelled, SearchAborted
 from xgovernor_algorithm_common.roles.task_prompts import prompts_for
 from xgovernor_sdk.protocol import ProtocolError
 from xgovernor_tasks.common.mode import MODES
@@ -18,6 +21,10 @@ from xgovernor_tasks.generic.task import GenericTask, ORACLE_PATH
 
 VALID = b"echo 'FAIL private-check expected 42'\nexit 1\n"
 LIMIT = "model_output_limit"
+
+
+def checker_output(stdout, stderr=""):
+    return "[stdout]" + base64.b64encode(stdout.encode()).decode() + "![stderr]" + stderr
 
 
 class InitialOracleTests(unittest.TestCase):
@@ -44,12 +51,15 @@ class InitialOracleTests(unittest.TestCase):
         self.assertNotIn(self.task.issue_text(), request)
         self.assertIn(self.task.issue_text(), prompts.init_solver())
 
-    def author(self, *scripts, outcome=LIMIT, read_error="not found"):
+    def author(self, *scripts, outcome=LIMIT, read_error="not found", baseline=None):
         self.strategy.prepare(self.executor)
         turns = iter(scripts)
 
         def complete(receipt):
-            _, branch, _, _ = self.host.job_data[receipt["job_id"]]
+            kind, branch, _, _ = self.host.job_data[receipt["job_id"]]
+            if kind == "exec":
+                result = next(baseline) if baseline else {"exit_code": 1, "output": "FAIL baseline mismatch"}
+                return {**result, "output": checker_output(result["output"], result.get("stderr", ""))}
             script = next(turns)
             if script is not None:
                 self.host.files[branch, f"./{ORACLE_PATH}"] = script
@@ -81,8 +91,266 @@ class InitialOracleTests(unittest.TestCase):
                 "name": name, "data": data,
             }})
             self.assertNotIn("private-", json.dumps(data))
-            stages.append((data["attempt"], data["stage"]))
+            if data["stage"] != "baseline_checked":
+                stages.append((data["attempt"], data["stage"]))
         return stages
+
+    def test_checker_contract_failure_reaches_author_before_publication(self):
+        self.author(b"echo PASS wrong; exit 1", VALID, baseline=iter([
+            {"exit_code": 1, "output": "PASS wrong"},
+            {"exit_code": 1, "output": "FAIL example mismatch"},
+        ]))
+        self.assertIsNone(self.strategy.author_error)
+        self.assertIn(VALID, self.strategy.oracle_bytes)
+        self.assertEqual(len(self.repair_prompts()), 1)
+        self.assertIn((0, "invalid_checker"), self.stages())
+        evidence, = [d for _, d in self.executor.events if d.get("stage") == "baseline_checked"]
+        self.assertFalse(evidence["baseline_passed"])
+        self.assertEqual(evidence["state_ref"], self.strategy.search_root_state_id)
+
+    def test_all_green_original_gets_a_coverage_review_without_forcing_a_failure(self):
+        script = b"echo PASS existing"
+        self.author(script, script, outcome=None, baseline=iter([
+            {"exit_code": 0, "output": "PASS existing"},
+            {"exit_code": 0, "output": "PASS existing"},
+        ]))
+        self.assertEqual(len(self.repair_prompts()), 1)
+        self.assertIn(script, self.strategy.oracle_bytes)
+
+    def test_green_after_missing_script_still_gets_coverage_review(self):
+        self.author(None, b"echo PASS first", VALID, outcome=None, baseline=iter([
+            {"exit_code": 0, "output": "PASS first"}, {"exit_code": 1, "output": "FAIL baseline mismatch"},
+        ]))
+        self.assertIn(VALID, self.strategy.oracle_bytes)
+        self.assertEqual(len(self.repair_prompts()), 2)
+
+    def test_repeated_invalid_script_stops_before_reexecution(self):
+        first = b"echo PASS a; echo PASS a"
+        second = b"echo PASS a extra"
+        versions = tuple(f"# xiaoo-testcases-version: {v}\n".encode() + first for v in (1, 2))
+        for scripts in ((first, first), (first, second, first), versions):
+            with self.subTest(scripts=scripts):
+                self.host = ScriptedHost()
+                self.executor = ExecutorStub(self.host)
+                self.strategy = BenchmarkStrategy(self.task)
+                self.author(*scripts, outcome=None, baseline=iter([
+                    {"exit_code": 0, "output": "PASS a\nPASS a"},
+                    {"exit_code": 0, "output": "PASS a extra"},
+                ]))
+                self.assertIsInstance(self.strategy.author_error, InvalidChecker)
+                self.assertEqual(len(self.repair_prompts()), len(scripts) - 1)
+                runs = [args for op, args in self.host.calls if op == "exec" and ORACLE_PATH in args["argv"]]
+                self.assertEqual(len(runs), len(scripts) - 1)
+                self.assertIsNone(self.strategy.author_state_id)
+
+    def test_baseline_records_counts_without_failure_text(self):
+        output = "PASS a\nFAIL b private-" + "测" * 24000
+        self.author(VALID, outcome=None, baseline=iter([{"exit_code": 1, "output": output}]))
+        self.assertIsNone(self.strategy.author_error)
+        self.stages()
+        event, = [d for _, d in self.executor.events if d.get("stage") == "baseline_checked"]
+        self.assertEqual((event["passed_checks"], event["failed_checks"]), (1, 1))
+        self.assertNotIn("测", json.dumps(event, ensure_ascii=False))
+
+    def test_invalid_checker_event_bounds_diagnostics_in_utf8_bytes(self):
+        output = "PASS a\nPASS a\nFAIL b " + "测" * 24000
+        self.author(b"echo PASS a", VALID, outcome=None, baseline=iter([
+            {"exit_code": 1, "output": output, "stderr": "tool diagnostic"},
+            {"exit_code": 1, "output": "FAIL b mismatch"},
+        ]))
+        self.assertIsNone(self.strategy.author_error)
+        failure, = [d for _, d in self.executor.events if d.get("stage") == "invalid_checker"]
+        self.assertTrue(failure["truncated"])
+        self.assertIn("测", failure["partial_output"])
+        self.assertIn("tool diagnostic", failure["partial_output"])
+        self.assertLessEqual(len(failure["partial_output"].encode()), 4096)
+
+    def revise(self, output, *, failure=None):
+        def complete(receipt):
+            kind, branch, _, _ = self.host.job_data[receipt["job_id"]]
+            if kind == "exec":
+                self.assertNotEqual(branch, self.strategy.author_branch_id)
+                if failure:
+                    raise failure
+                return {"exit_code": 0, "output": checker_output(output)}
+            self.host.files[branch, f"./{ORACLE_PATH}"] = f"echo {output}".encode()
+            return {"output": "done"}
+
+        with patch.object(self.executor, "wait_job", side_effect=complete):
+            result = self.strategy._sync_author(self.executor, "revise")
+        self.assertEqual(sum(op == "agent_turn" and args["profile"] == "author-step"
+                             for op, args in self.host.calls), 1)
+        return result
+
+    def test_green_revision_is_checked_once_and_published(self):
+        self.author(VALID, outcome=None)
+        self.assertTrue(self.revise("PASS existing"))
+        self.assertEqual(self.strategy.oracle_version, 1)
+        checks = [d for _, d in self.executor.events if d.get("stage") == "baseline_checked"]
+        self.assertEqual([(d["revision"], d["baseline_passed"]) for d in checks], [(0, False), (1, True)])
+
+    def test_invalid_revision_keeps_previous_publication(self):
+        self.author(VALID, outcome=None)
+        self.assertFalse(self.revise("PASS a extra"))
+        self.assertIn((0, "invalid_checker"), self.stages())
+        self.assertEqual(self.strategy.oracle_version, 0)
+        self.assertIn(VALID, self.task.oracle_host_path.read_bytes())
+
+    def test_short_publication_keeps_the_last_complete_version(self):
+        write = self.host.file_write
+
+        def short_write(branch, path, data, **kwargs):
+            if branch == self.strategy.author_branch_id:
+                return len(data) - 1
+            return write(branch, path, data, **kwargs)
+
+        self.author(VALID, outcome=None)
+        original = self.strategy.author_state_id
+        with patch.object(self.host, "file_write", side_effect=short_write):
+            self.assertFalse(self.revise("PASS existing"))
+        self.assertEqual(self.strategy.author_state_id, original)
+        self.assertEqual(self.strategy.oracle_version, 0)
+        self.assertIn(VALID, self.task.oracle_host_path.read_bytes())
+
+    def test_revision_baseline_propagates_transport_errors(self):
+        self.author(VALID, outcome=None)
+        for method in ("fork", "file_write", "exec"):
+            for error in (ConnectionError(), TimeoutError()):
+                with self.subTest(method=method, error=type(error)):
+                    original = getattr(self.host, method)
+
+                    def fail_baseline(*args, **kwargs):
+                        if kwargs["idempotency_key"].startswith(("baseline:", "oracle:", "generic-test:")):
+                            raise error
+                        return original(*args, **kwargs)
+
+                    with patch.object(self.host, method, side_effect=fail_baseline), \
+                         self.assertRaises(type(error)) as caught:
+                        self.revise("PASS changed")
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(self.strategy.oracle_version, 0)
+
+    def test_baseline_host_failure_is_not_an_author_turn_failure(self):
+        def fail(_):
+            raise HostJobFailed({"failure": {"code": "deadline_exceeded", "message": "runner timeout"},
+                                 "partial_output": "stderr:\nrunner starting"})
+
+        self.author(VALID, outcome=None, baseline=map(fail, [None]))
+        self.assertNotIsInstance(self.strategy.author_error, HostJobFailed)
+        self.assertIn((0, "execution_error"), self.stages())
+        failure, = [d for _, d in self.executor.events if d.get("stage") == "execution_error"]
+        self.assertEqual(failure["error_code"], "deadline_exceeded")
+        self.assertEqual(failure["partial_output"], "stderr:\nrunner starting")
+        self.assertIsNone(self.strategy.author_state_id)
+
+    def test_revision_preserves_baseline_job_diagnostics(self):
+        self.author(VALID, outcome=None)
+        error = HostJobFailed({"failure": {"code": "deadline_exceeded", "message": "timeout"},
+                               "partial_output": "stdout:\nPASS a\nstderr:\ntool stalled" + "测" * 24000})
+        self.assertFalse(self.revise("PASS changed", failure=error))
+        failure, = [d for _, d in self.executor.events if d.get("stage") == "execution_error"]
+        self.assertEqual(failure["error_code"], "deadline_exceeded")
+        self.assertEqual(failure["partial_output"], error.partial_output)
+        self.assertNotIn("truncated", failure)
+        self.assertEqual(self.strategy.oracle_version, 0)
+
+    def test_run_cancel_and_stop_share_one_request_and_wait_for_terminal(self):
+        for phase in ("author", "baseline"):
+            for stop_first in (False, True):
+                with self.subTest(phase=phase, stop_first=stop_first):
+                    self.check_cancel_order(phase, stop_first)
+
+    def check_cancel_order(self, phase, stop_first):
+        host = ScriptedHost()
+        strategy = BenchmarkStrategy(self.task)
+        strategy.prepare(ExecutorStub(host))
+        params = dict(plugin_id="mcts", run_id="run", root_state_id="state-root",
+                      granted_capabilities=list(host.granted))
+        run = RunExecutor(params, None, lambda *_: None, strategy=strategy)
+        run.host = host
+        waiting, interrupted, requested = threading.Event(), threading.Event(), threading.Event()
+        active = []
+        wait_job = run.wait_job
+
+        def wait(receipt):
+            job_id = receipt["job_id"]
+            kind, branch, _, _ = host.job_data[job_id]
+            job = host.jobs[job_id]
+            if phase == "baseline" and kind == "agent":
+                host.files[branch, f"./{ORACLE_PATH}"] = VALID
+                job.update(status="completed", usage={}, output="done")
+            else:
+                job.update(status="running", usage={})
+                active.append(job_id)
+                waiting.set()
+            try:
+                return wait_job(receipt)
+            except RunCancelled:
+                interrupted.set()
+                raise
+
+        def cancel(job_id, **kwargs):
+            requested.set()
+            return {"job_id": job_id, "status": "cancelling"}
+
+        run.wait_job = wait
+        host.calls.clear()
+        worker = threading.Thread(target=strategy._author_init, args=(run,), daemon=True)
+        stopper = threading.Thread(target=strategy.stop_author_worker, args=(run,), daemon=True)
+        with patch.object(host, "cancel_job", side_effect=cancel) as send:
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(3))
+                if stop_first:
+                    stopper.start()
+                    self.assertTrue(requested.wait(3))
+                run.cancel("stop")
+                self.assertTrue(interrupted.wait(3))
+                self.assertTrue(requested.wait(3))
+                if not stop_first:
+                    stopper.start()
+                self.assertFalse(any(op == "release" for op, _ in host.calls))
+            finally:
+                for job_id in active:
+                    host.jobs[job_id].update(status="failed", failure={"code": "cancelled"})
+                worker.join(3)
+                if stopper.ident is not None:
+                    stopper.join(3)
+            self.assertFalse(worker.is_alive() or stopper.is_alive())
+            self.assertIsInstance(strategy.author_error, RunCancelled)
+            self.assertEqual([call.args[0] for call in send.call_args_list], active)
+            releases = [p["branch_id"] for op, p in host.calls if op == "release"]
+            self.assertEqual(len(set(releases)), 2 if phase == "baseline" else 1)
+            self.assertEqual(len(releases), len(set(releases)))
+            self.assertEqual(host.branches, {"branch-root"})
+
+    def test_stop_cancels_baseline_and_releases_each_branch_once(self):
+        started = threading.Event()
+        finish = threading.Event()
+
+        def wait(_):
+            started.set()
+            if not finish.wait(5):
+                raise TimeoutError()
+            return {"exit_code": 1, "output": "FAIL a mismatch"}
+
+        thread = threading.Thread(target=self.author, args=(VALID,), kwargs={"baseline": map(wait, [None])})
+        thread.start()
+        try:
+            self.assertTrue(started.wait(3))
+            job, = [key for key, (kind, _, argv, _) in self.host.job_data.items()
+                    if kind == "exec" and ORACLE_PATH in argv]
+            self.strategy.stop_author_worker(self.executor)
+            self.strategy.stop_author_worker(self.executor)
+            self.assertEqual([p["job_id"] for op, p in self.host.calls if op == "cancel_job"], [job])
+        finally:
+            finish.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(self.strategy.author_error, SearchAborted)
+        self.assertIsNone(self.strategy.author_state_id)
+        branches = {branch for _, branch, _, _ in self.host.job_data.values()}
+        self.assertCountEqual([p["branch_id"] for op, p in self.host.calls if op == "release"], branches)
 
     def test_limit_publishes_valid_script_once_without_repair(self):
         self.author(VALID)
@@ -141,8 +409,37 @@ class InitialOracleTests(unittest.TestCase):
         self.assertFalse(self.task.oracle_host_path.exists())
         self.assertEqual(self.stages(), [(0, LIMIT), (0, "oracle_incomplete"), (1, LIMIT), (1, "oracle_incomplete")])
 
+    def test_short_baseline_write_prevents_execution_and_publication(self):
+        with patch.object(self.host, "file_write", return_value=1):
+            self.author(VALID, outcome=None)
+        self.assertFalse(any(op == "exec" and ORACLE_PATH in args["argv"] for op, args in self.host.calls))
+        self.assertIn((0, "execution_error"), self.stages())
+        self.assertIsNone(self.strategy.author_state_id)
+
+    def test_short_initial_publication_does_not_create_a_snapshot(self):
+        write = self.host.file_write
+
+        def short_write(branch, path, data, **kwargs):
+            if kwargs["idempotency_key"].endswith(":oracle:v0"):
+                return len(data) - 1
+            return write(branch, path, data, **kwargs)
+
+        with patch.object(self.host, "file_write", side_effect=short_write):
+            self.author(VALID, outcome=None)
+        self.assertIn((0, "oracle_publish_failed"), self.stages())
+        self.assertIsNone(self.strategy.author_state_id)
+        self.assertFalse(self.task.oracle_host_path.exists())
+        self.assertEqual(list(self.host.snapshots), [self.strategy.search_root_state_id])
+
     def test_write_failure_is_distinct_from_validation_failure(self):
-        with patch.object(self.host, "file_write", side_effect=OSError("private-credential")):
+        write = self.host.file_write
+
+        def fail_publish(*args, **kwargs):
+            if kwargs["idempotency_key"].endswith(":oracle:v0"):
+                raise OSError("private-credential")
+            return write(*args, **kwargs)
+
+        with patch.object(self.host, "file_write", side_effect=fail_publish):
             self.author(VALID)
         self.assertIsInstance(self.strategy.author_error, OSError)
         self.assertIsNone(self.strategy.author_state_id)

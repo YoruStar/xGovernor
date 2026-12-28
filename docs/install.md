@@ -77,7 +77,7 @@
 
    ```bash
    xg-go run '只改 greeting.py，让 greet(name) 在问候语末尾加一个感叹号，例如 "Hello, Ada!"。
-   在验证脚本里运行 python3 -B check_greeting.py。成功输出 PASS，失败输出 FAIL 并以状态码 1 退出。' \
+   在验证脚本里运行 python3 -B check_greeting.py。成功时输出 PASS greeting 并以状态码 0 退出，失败时输出 FAIL greeting <诊断> 并以状态码 1 退出。' \
      --param max_iters=1 --param branching=1 --param max_concurrent=1
    ```
 
