@@ -933,15 +933,20 @@ impl OwnBackend {
             return Ok(());
         }
         let attached = self.0.manager.backend_for(branch);
+        let control = attached
+            .as_ref()
+            .ok()
+            .and_then(|backend| backend.execution_control());
         let needs_reclaim = !only_unresolved
             || attached.is_err()
             || jobs.iter().any(|(_, record)| match &record.pending {
                 None => true,
                 Some(pending) => {
-                    !record.agent
-                        && pending.cleanup_pending
+                    pending.cleanup_pending
                         && matches!(&pending.state, JobState::Failed(failure)
-                        if failure.failure.code == "operation_result_unknown")
+                            if failure.failure.code == "operation_result_unknown")
+                        && (!record.agent
+                            || control.is_some_and(|c| c.requires_reclamation(&record.turn_id)))
                 }
             });
         if needs_reclaim {

@@ -17,4 +17,9 @@ pub trait OperationExecutionControl: Send + Sync {
     fn block_turn(&self, turn_id: &str) -> Result<(), OperationError>;
     async fn cancel_turn(&self, turn_id: &str) -> Result<(), OperationError>;
     async fn finish_turn(&self, turn_id: &str) -> Result<(), OperationError>;
+    /// Cleanup can no longer be confirmed by waiting for this turn. The
+    /// owner must destroy the instance before settling the failed job.
+    fn requires_reclamation(&self, _turn_id: &str) -> bool {
+        false
+    }
 }

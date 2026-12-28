@@ -92,10 +92,14 @@ impl OperationExec for LocalExec {
                 .try_with(Clone::clone)
                 .ok(),
         )?;
-        crate::execution::supervise(move |mut stopped| async move {
-            let cancel = async {
-                tokio::select! { _ = &mut stopped => flight.request_stop(), _ = flight.stopped() => {} }
-            };
+        crate::execution::supervise(move |owner| async move {
+            let cancel = flight.wait_for_stop(owner, &request.cancel);
+            if request.cancel.is_cancelled() {
+                control.complete(&flight, true);
+                return Err(crate::exec_control::not_started(
+                    "command cancelled before launch",
+                ));
+            }
             let result = match command.spawn() {
                 Ok(child) => run_command(child, request.timeout_ms, cancel).await,
                 Err(error) => {
@@ -504,7 +508,7 @@ mod linux_bubblewrap_tests {
                 cwd: Some(BackendPath(cwd.to_string_lossy().into_owned())),
                 timeout_ms: Some(5_000),
                 env: None,
-                extra: None,
+                ..Default::default()
             })
             .await
             .unwrap()
@@ -606,7 +610,7 @@ mod pipe_drain_tests {
                         cwd: Some(BackendPath(workspace.to_string_lossy().into_owned())),
                         timeout_ms: Some(5_000),
                         env: None,
-                        extra: None,
+                        ..Default::default()
                     })
                     .await
                     .unwrap()
@@ -655,7 +659,7 @@ mod pipe_drain_tests {
                 cwd: None,
                 timeout_ms: Some(5_000),
                 env: None,
-                extra: None,
+                ..Default::default()
             }))
             .expect("workspace-scoped exec");
 

@@ -61,7 +61,7 @@ fn exec_sh(
         cwd: Some(BackendPath(cwd.to_string_lossy().into_owned())),
         timeout_ms: Some(10_000),
         env: None,
-        extra: None,
+        ..Default::default()
     }))
 }
 

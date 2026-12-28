@@ -68,6 +68,7 @@ impl E2bExec {
             env: HashMap::new(),
             cwd: cwd.map(str::to_string),
             execution_timeout_ms: None,
+            cancel: Default::default(),
         }
     }
 
@@ -101,6 +102,7 @@ impl E2bExec {
             env,
             cwd: request.cwd.map(|path| path.0),
             execution_timeout_ms: request.timeout_ms,
+            cancel: request.cancel,
         })
     }
 }
@@ -111,6 +113,7 @@ pub(crate) struct E2bStartProcess {
     pub(crate) env: HashMap<String, String>,
     pub(crate) cwd: Option<String>,
     pub(crate) execution_timeout_ms: Option<u64>,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
 }
 
 pub(crate) type E2bExecOutput = ExecResult;
@@ -211,6 +214,11 @@ impl OperationExec for E2bExec {
     }
 
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
+        if request.cancel.is_cancelled() {
+            return Err(crate::exec_control::not_started(
+                "command cancelled before launch",
+            ));
+        }
         let process = self.build_start_process(request)?;
 
         start_process(&self.state, process)
@@ -298,6 +306,7 @@ fn guarded_start(request: E2bStartProcess, flight: &Flight) -> E2bStartProcess {
         env,
         cwd: None,
         execution_timeout_ms: None,
+        cancel: request.cancel,
     }
 }
 
@@ -312,6 +321,7 @@ async fn supervise_flight(
     let mut result = Some(result);
     let mut decoder = ConnectStartStreamDecoder::default();
     let prefix = guard_prefix(flight);
+    let cancel = request.cancel.clone();
     let mut start = Some(guarded_start(request, flight));
     let mut cancelled_at = None;
     let mut signal_sent = false;
@@ -389,6 +399,9 @@ async fn supervise_flight(
                     decoder.reset_transport();
                     next_connect = Instant::now() + crate::process_group::TERMINATION_GRACE;
                     break;
+                }
+                _ = cancel.cancelled(), if cancelled_at.is_none() => {
+                    cancelled_at = Some(Instant::now());
                 }
                 _ = flight.stopped(), if cancelled_at.is_none() => {
                     cancelled_at = Some(Instant::now());
@@ -519,6 +532,7 @@ async fn open_process_response(
     request: Option<E2bStartProcess>,
     flight: &Flight,
 ) -> Result<reqwest::Response, E2bExecFailure> {
+    let cancel = request.as_ref().map(|request| request.cancel.clone());
     let start = request.is_some();
     let (path, body) = match request {
         Some(request) => (
@@ -547,7 +561,16 @@ async fn open_process_response(
         .header(ACCEPT, "application/connect+json")
         .body(connect_envelope(body.to_string().as_bytes()));
     let started_at = Instant::now();
-    let response = if start {
+    let response = if let Some(cancel) = cancel {
+        // Registration and dispatch run in different tasks. No remote identity
+        // needs draining if the first Start never left this process.
+        if cancel.is_cancelled() || flight.is_stopping() {
+            let mut error = E2bExecFailure::transport(E2bFailure::protocol(
+                "E2B command cancelled before dispatch",
+            ));
+            error.execution_state = Some(ExecutionState::NotStarted);
+            return Err(error);
+        }
         builder.send().await
     } else {
         tokio::time::timeout(crate::exec_control::CLEANUP_WAIT, builder.send())
@@ -1002,7 +1025,7 @@ mod tests {
             cwd: Some(BackendPath("/home/user/workspace".to_string())),
             timeout_ms: None,
             env: None,
-            extra: None,
+            ..Default::default()
         }
     }
 
