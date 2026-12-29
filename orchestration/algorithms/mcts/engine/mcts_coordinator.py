@@ -152,11 +152,12 @@ class Coordinator:
         self._pending_epoch_revision: int | None = None
         self.epoch_in_progress = False
         self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None, int] | None] | None = None
-        self.on_challenge: Callable[[int], None] | None = None
+        self.on_challenge: Callable[[int], tuple[bool, list[str]] | None] | None = None
         self._next_batch_counter = 0
-        self.batch_scores: dict[int, list[tuple[str, float]]] = {}
-        self.challenged_batches: set[tuple[int, int | None]] = set()
-        self.challenge_satisfied = False
+        self._checked_batches: dict[int, int] = {}
+        self._reviewed_batches: set[int] = set()
+        self._review_revision: int | None = None
+        self.challenge_stop_at: int | None = None
         self.early_stop_revision = early_stop_revision
         self.early_stop_patience = early_stop_patience
         self.early_stop_nodes: list[str] = []
@@ -192,10 +193,12 @@ class Coordinator:
                 return [parent.node_id, *children[:needed]]
         return []
 
-    def _early_stop_ready(self) -> bool:
+    def _early_stop_ready(self, checked_revision=None) -> bool:
         if self.early_stop_revision and self.expansion_count:
             revision = self.early_stop_revision()
             self._poll_author = revision is None and self.root.visits >= self.early_stop_patience
+            if self.challenge and revision != checked_revision:
+                return False
             if revision is not None and self._pending_epoch_revision is None:
                 group = self._full_score_group(revision)
                 if group:
@@ -209,15 +212,18 @@ class Coordinator:
                         return True
         return False
 
+    @property
+    def challenge_satisfied(self) -> bool:
+        return self.challenge_stop_at is not None and self.challenge_stop_at == self.latest_revision
+
     def resume_after_alignment(self, revision: int) -> bool:
-        """Keep an early stop only when the final basis supports it."""
-        if self.early_stop_at is None or self.early_stop_at == revision:
+        """Revalidate a provisional stop after all publications and reviews settle."""
+        if self.challenge_satisfied or (self.early_stop_at is None and self.challenge_stop_at is None):
             return False
-        self.early_stop_nodes = self._full_score_group(revision)
-        if self.early_stop_nodes:
-            self.early_stop_at = revision
+        self.challenge_stop_at = self.early_stop_at = None
+        self.early_stop_nodes = []
+        if self._early_stop_ready(revision):
             return False
-        self.early_stop_at = None
         self.solver_stop.clear()
         # Cancelled reservations consumed budget but produced no descendants.
         self._expanded.intersection_update(n.node_id for n in iter_tree(self.root) if n.children)
@@ -250,9 +256,12 @@ class Coordinator:
     def _choose_parent(self):
         while True:
             self._drain_epoch_if_ready((), ())
-            if self._early_stop_ready():
+            checked = self.check_challenges()
+            if self.challenge_satisfied or self._early_stop_ready(checked):
                 return None
             revision, candidates = self._rank_parents()
+            if self.challenge and revision != checked:
+                continue
             with self._epoch_lock:
                 if not self._ranking_current(revision):
                     continue
@@ -490,6 +499,7 @@ class Coordinator:
         if self._stop_requested():
             return False
         if self.expansion_count >= self.max_expansions:
+            self.check_challenges()
             return False
         if parent is None:
             parent = self._choose_parent()
@@ -554,7 +564,7 @@ class Coordinator:
             if self._pending_epoch_revision is not None and self._pending_epoch_revision <= revision:
                 self._pending_epoch_revision = None
             if challenge_satisfied:
-                self.challenge_satisfied = True
+                self.challenge_stop_at = revision
             return True
 
     def _drain_epoch_if_ready(self, queue, futures) -> None:
@@ -723,36 +733,47 @@ class Coordinator:
         backprop(child, reward)
         if self.on_completed:
             self.on_completed(parent, child, exp)
-        self._record_batch_score(child)
-        if self._batch_saturated(child.batch_id):
-            self._maybe_challenge(child.batch_id)
 
     def _next_batch_id(self) -> int:
         self._next_batch_counter += 1
         return self._next_batch_counter
 
-    def _record_batch_score(self, child: Node) -> None:
-        if child.batch_id is None:
-            return
-        self.batch_scores.setdefault(child.batch_id, []).append((child.node_id, child.score))
+    def batch_needs_review(self, batch_id: int, revision: int, full_score: bool) -> bool:
+        """Cache only the revision actually measured under the publication lock."""
+        self._checked_batches[batch_id] = revision
+        if self._review_revision != revision:
+            self._reviewed_batches.clear()
+        return full_score and batch_id not in self._reviewed_batches
 
-    def _batch_saturated(self, batch_id: int | None) -> bool:
-        if not self.challenge or batch_id is None:
-            return False
-        items = self.batch_scores.get(batch_id, [])
-        return len(items) == self.branching and all(score >= 1.0 for _, score in items)
+    def record_review(self, batch_id: int, revision: int) -> None:
+        # Only direct Author revisions continue this chain. A repair or
+        # independent publication must allow a new review of the same batch.
+        self._reviewed_batches.add(batch_id)
+        self._review_revision = revision
 
-    def _maybe_challenge(self, batch_id: int) -> None:
-        if batch_id is None:
-            return
-        key = (batch_id, self.latest_revision)
-        if key in self.challenged_batches:
-            return
-        self.challenged_batches.add(key)
-        if self.on_challenge is not None:
-            self.on_challenge(batch_id)
+    def check_challenges(self) -> int | None:
+        """Check completed batches at a quiet boundary before choosing or stopping."""
+        if not self.challenge or self.on_challenge is None:
+            return self.latest_revision
+        batches: dict[int, int] = {}
+        for node in iter_tree(self.root):
+            if node.batch_id is not None and node.state_id and not node.failed:
+                batches[node.batch_id] = batches.get(node.batch_id, 0) + 1
+        self._reviewed_batches.clear()
+        while True:
+            revision = self.latest_revision
+            for batch_id, count in sorted(batches.items()):
+                if self._stop_requested():
+                    return revision
+                if count != self.branching or self._checked_batches.get(batch_id, -1) == revision:
+                    continue
+                self.on_challenge(batch_id)
+                if self.latest_revision != revision:
+                    break
+            if self.latest_revision == revision:
+                return revision
 
-    def set_challenge_fn(self, fn: Callable[[int], None]) -> None:
+    def set_challenge_fn(self, fn: Callable[[int], tuple[bool, list[str]] | None]) -> None:
         self.on_challenge = fn
 
     def _stop_requested(self) -> bool:

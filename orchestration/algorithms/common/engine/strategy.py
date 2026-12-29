@@ -519,7 +519,7 @@ class BenchmarkStrategy:
             self._release_author(executor, original=exc)
             raise
 
-    def _revise_author(self, executor, findings, triggers, *, reason=None, repair=False):
+    def _revise_author(self, executor, findings, triggers, *, reason=None, repair=False, on_submitted=None):
         if self.initial_policy is not None or not findings.strip() or not self.author_state_id:
             return
         with self._oracle_lock, self._round(executor, triggers, reason=reason or findings) as number:
@@ -533,6 +533,8 @@ class BenchmarkStrategy:
                 profile, prompt = self.author_revision(findings)
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(),
                                           idempotency_key=f"{scope}:step", profile=profile)
+                if on_submitted is not None:
+                    on_submitted()
                 _turn_binding(executor, receipt, "author", author_round=number)
                 try:
                     job = executor.wait_job(receipt)

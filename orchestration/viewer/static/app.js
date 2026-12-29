@@ -342,8 +342,8 @@
       if (ui.node === round.node) classes.push("focus");
       if (fresh && round.sequences.includes(current)) classes.push("fresh");
       const head = `第 ${index + 1} 轮` + (round.version !== null && round.version !== undefined ? ` · v${round.version}` : "");
-      const body = (round.failed ? R.failedAuthorRound(round.retainedVersion) : round.end === null ? (round.revision ? "修订中" : "生成中") : (round.revision ? "修订完成" : "初版完成"))
-        + (round.reason === "Full-score challenge" ? " · 满分挑战" : "");
+      const body = (round.failed ? R.failedAuthorRound(round.retainedVersion) : round.end === null ? (round.revision ? "修订中" : "生成中") : round.unchanged ? "未改动" : (round.revision ? "修订完成" : "初版完成"))
+        + (round.challengeBatch != null ? ` · 第 ${round.challengeBatch} 批挑战` : "");
       const span = [round.start, round.end].filter(Boolean).map(timeText).join("–");
       const card = svg("g", { class: classes.join(" "), transform: `translate(${left},${index * LANE_STEP - CARD_H / 2})`, "data-node": round.node, tabindex: "0", role: "button" });
       card.append(svg("title", { text: `${head}\n${body}${span ? `\n${span}` : ""}` }));
@@ -404,7 +404,7 @@
       if (retry) marks.push("补救 " + retry.attempt);
       if (node.forkSource) marks.push("补出");
       const challenge = state.challenges.filter((item) => item.parent === id).at(-1);
-      if (challenge) marks.push(R.challengeText(challenge.result, state.status));
+      if (challenge) marks.push(R.challengeView(challenge, state.status).text);
       const evaluated = node.currentEvaluation;
       if (node.evaluations.length && state.stopped?.reason === "invalid_scoring_basis") {
         marks.push(R.STOP_TEXT.invalid_scoring_basis);
@@ -713,9 +713,10 @@
     const parts = [el("h2", { text: "出题轮次" })];
     state.authorRounds.forEach((round, index) => {
       const rows = [
-        ["结果", round.failed ? R.failedAuthorRound(round.retainedVersion) : round.end === null ? "进行中" : (round.version == null ? "未改动" : "v" + round.version)],
+        ["结果", round.failed ? R.failedAuthorRound(round.retainedVersion) : round.end === null ? "进行中" : (round.unchanged ? `未改动，沿用 v${round.version}` : "v" + round.version)],
         ["触发", round.triggers && round.triggers.length ? linkList(round.triggers) : none("初稿")],
-        ...(round.reason ? [["原因", round.reason === "Full-score challenge" ? "满分挑战" : round.reason]] : []),
+        ...(round.challengeBatch != null ? [["原因", `第 ${round.challengeBatch} 批满分挑战`]]
+          : round.reason ? [["原因", round.reason]] : []),
         ...(round.failureReason && round.failureReason !== round.reason ? [["失败原因", round.failureReason]] : []),
         ["时间", [round.start, round.end].filter(Boolean).map(timeText).join("–") || none()],
       ];
@@ -764,12 +765,31 @@
     parts.push(...nodeStages(state, node), ...nodeEvaluations(state, node), ...nodeMessages(state, node), ...nodeTraces(state, node));
     for (const challenge of state.challenges.filter((item) => item.parent === node.id)) {
       const result = challenge.result;
-      parts.push(el("h2", { text: "满分挑战" }), fields([
-        ["挑战前版本", `v${challenge.revision ?? "—"}`],
-        ["结果", result ? el("span", { class: "pill " + (result.success ? "ok" : "bad"), text: result.success ? "达成" : "未通过" }) : none(R.challengeText(result, state.status))],
-        ["通过规则", result ? (R.MODE_TEXT[result.mode] || value(result.mode)) : none()],
-        ["通过节点", result && result.passed.length ? linkList(result.passed) : none("无")],
-      ]));
+      const after = new Map(result?.after.map(row => [row.node_id, row]));
+      const materials = new Map(result?.materials.map(row => [row.node_id, row]));
+      const score = row => !row ? "—" : row.failure || (row.score == null ? "无评分"
+        : `v${row.revision} · ${R.formatNumber(row.score)}${row.eligible ? "" : " · 无资格"}`);
+      parts.push(el("h2", { text: `满分挑战 · 第 ${challenge.batch_id} 批` }), fields([
+        ["结果", R.challengeView(challenge, state.status).text],
+        ["触发节点", linkList(challenge.trigger_nodes)],
+        ["出题轮次", result?.author_round != null ? String(result.author_round + 1) : none()],
+        ["挑战前版本", `v${challenge.revision}`],
+        ["修订版本", result?.revised_revision != null ? `v${result.revised_revision}` : none()],
+        ["判定版本", result?.final_revision != null ? `v${result.final_revision}` : none()],
+        ["通过规则", R.MODE_TEXT[challenge.mode]],
+        ["通过节点", result?.passed_nodes.length ? linkList(result.passed_nodes) : none()],
+      ]), el("table", { class: "list" },
+        el("tr", {}, ...["节点", "挑战前", "重评", "送审材料"].map(text => el("th", { text }))),
+        (challenge.before || []).map(row => {
+          const material = materials.get(row.node_id);
+          const detail = material ? [`已送审 ${material.submitted_chars} 字`,
+            material.submitted_chars < material.prepared_chars && `已准备 ${material.prepared_chars} 字`,
+            material.truncated && "已截断",
+            !material.diff_available && "差异不可用"].filter(Boolean).join(" · ")
+            : challenge.trigger_nodes.includes(row.node_id) ? "—" : "评分摘要";
+          return el("tr", {}, el("td", {}, linkList([row.node_id])), el("td", { text: score(row) }),
+            el("td", { text: score(after.get(row.node_id)) }), el("td", { text: detail }));
+        })));
     }
     for (const choice of node.choices) {
       parts.push(el("h2", { text: `第 ${choice.round} 轮选父` }), el("table", { class: "list" },

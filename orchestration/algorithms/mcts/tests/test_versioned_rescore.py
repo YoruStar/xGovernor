@@ -249,6 +249,95 @@ class SelectionRevisionTests(unittest.TestCase):
         self.assertEqual((stopped["reason"], stopped["oracle_version"], stopped["expansion_count"],
                           stopped["submitted_count"]), ("node_budget", 2, 3, 6))
 
+    def test_new_publication_rechecks_an_earlier_batch_before_full_score_early_stop(self):
+        for policy in ("default", "versioned"):
+            with self.subTest(policy=policy):
+                run, strategy, events = self._repairable_search(
+                    challenge=True, search_policy=policy, early_stop=True, early_stop_patience=1,
+                    max_concurrent=1,
+                )
+
+                def step(executor, parent, child, host):
+                    if child.depth == 1:
+                        return Expansion(0, "initial", oracle_version=0)
+                    if strategy.oracle_version == 0:
+                        strategy.note_revision(1)
+                        strategy._published_oracle = (1, b"assert True", "state-root")
+                    return Expansion(float(child.node_id.endswith("c0")), "current", oracle_version=1)
+
+                strategy.expand = step
+                strategy.rescore_node = lambda executor, node, revision, **kw: (1, "checked", True, revision)
+                run.run()
+                self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+                reviews = [p["data"] for _, data in events
+                           if (p := data.get("event", {}).get("payload", {})).get("name") == "challenge_result"]
+                self.assertEqual([(r["batch_id"], r["revision"], r["final_revision"], r["status"])
+                                  for r in reviews], [(1, 1, 2, "passed")])
+                self.assertEqual(events[-1][1]["result"]["stop_reason"], "challenge_satisfied")
+                self.assertEqual(run.coordinator.expansion_count, 2)
+
+    def test_superseded_challenge_success_resumes_with_remaining_budget(self):
+        for policy in ("default", "versioned"):
+            with self.subTest(policy=policy):
+                run, strategy, events = self._repairable_search(challenge=True, search_policy=policy)
+                strategy.expand = lambda *args: Expansion(float(strategy.oracle_version == 0), "checked",
+                                                          oracle_version=strategy.oracle_version)
+                strategy.rescore_node = lambda executor, node, revision, **kw: (
+                    float(revision == 1), "checked", revision == 1, revision)
+                finish = run.finish_search
+
+                def supersede():
+                    self.assertTrue(run.coordinator.challenge_satisfied)
+                    strategy.note_revision(2)
+                    strategy._published_oracle = (2, b"latest", "state-root")
+                    return finish()
+
+                run.finish_search = supersede
+                run.run()
+                self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+                self.assertEqual(events[-1][1]["result"]["stop_reason"], "node_budget")
+                self.assertEqual((run.coordinator.expansion_count, run.coordinator.dispatch_count), (3, 6))
+
+    def test_failed_final_challenge_revokes_early_stop_even_with_full_scores(self):
+        run, strategy, events = self._repairable_search(challenge=True, early_stop=True, early_stop_patience=1)
+        strategy.expand = lambda executor, parent, child, host: Expansion(
+            float(child.node_id.endswith("c0")), "checked", oracle_version=strategy.oracle_version)
+        strategy.rescore_node = lambda executor, node, revision, **kw: (1, "checked", True, revision)
+        finish = run.finish_search
+
+        def supersede():
+            self.assertEqual(run.coordinator.early_stop_at, 0)
+            strategy.note_revision(1)
+            strategy._published_oracle = (1, b"latest", "state-root")
+            return finish()
+
+        run.finish_search = supersede
+        run.wait_job = lambda receipt, **kw: {"outcome": "policy_rejected"}
+        run.run()
+        self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+        reviews = [p["data"]["status"] for _, data in events
+                   if (p := data.get("event", {}).get("payload", {})).get("name") == "challenge_result"]
+        self.assertEqual(reviews, ["author_revision_failed"])
+        self.assertEqual(events[-1][1]["result"]["stop_reason"], "node_budget")
+        self.assertEqual(run.coordinator.expansion_count, 3)
+
+    def test_final_alignment_can_trigger_a_challenge_after_the_last_expansion(self):
+        run, strategy, events = self._repairable_search(challenge=True, max_iters=0)
+        strategy.expand = lambda *args: Expansion(0, "initial", oracle_version=0)
+        finish = run.finish_search
+
+        def publish_before_finish():
+            strategy.note_revision(1)
+            strategy._published_oracle = (1, b"assert True", "state-root")
+            return finish()
+
+        run.finish_search = publish_before_finish
+        strategy.rescore_node = lambda executor, node, revision, **kw: (1, "checked", True, revision)
+        run.run()
+        self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+        self.assertEqual(events[-1][1]["result"]["stop_reason"], "challenge_satisfied")
+        self.assertEqual(run.coordinator.required_revision, 2)
+
     def test_publication_after_challenge_alignment_prevents_stale_success(self):
         for policy in ("default", "versioned"):
             with self.subTest(policy=policy), ThreadPoolExecutor(max_workers=1) as author:
@@ -267,7 +356,6 @@ class SelectionRevisionTests(unittest.TestCase):
                         author.submit(publish, 2).result(timeout=5)
                     return revision
 
-                strategy._challenge_evidence = lambda *args: "evidence"
                 strategy._sync_author = lambda *args, **kwargs: publish(1)
                 strategy.align_scores = align_then_publish
                 strategy.expand = lambda *args: Expansion(1 if strategy.oracle_version == 0 else 0.5,
@@ -278,7 +366,8 @@ class SelectionRevisionTests(unittest.TestCase):
                 self.assertEqual(events[-1][0], "plugin.completed", events[-1])
                 results = [p["data"] for _, data in events
                            if (p := data.get("event", {}).get("payload", {})).get("name") == "challenge_result"]
-                self.assertEqual([(r["success"], r["passed_nodes"]) for r in results], [(False, [])])
+                self.assertEqual([(r["status"], r["revised_revision"], r["final_revision"], r["passed_nodes"])
+                                  for r in results], [("not_passed", 1, 2, [])])
                 self.assertEqual(events[-1][1]["result"]["stop_reason"], "node_budget")
                 self.assertEqual(run.coordinator.expansion_count, 3)
 
