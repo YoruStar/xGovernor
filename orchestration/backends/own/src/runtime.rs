@@ -378,6 +378,14 @@ impl OwnBackend {
                 return Err(runtime_failure(e).into());
             }
         }
+        // Worktree creation verifies the full commit against the source repository.
+        // Keep its format even when the host registers the snapshot directly.
+        if self.0.environment == Environment::Worktree {
+            let commit = selection["commit"]
+                .as_str()
+                .ok_or_else(|| internal("missing worktree commit"))?;
+            self.set_git_sha256(commit.len() == 64)?;
+        }
         self.publish_execution(branch, &workspace)
             .map_err(Into::into)
     }

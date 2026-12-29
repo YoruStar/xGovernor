@@ -1,3 +1,5 @@
+mod binary;
+
 use super::*;
 use platform_contracts_operation::{capability::exec::ExecRequest, OperationBackend};
 use sha2::{Digest, Sha256};
@@ -39,10 +41,32 @@ impl FileDigest {
     }
 }
 
+pub(super) type SensitiveCheck = dyn Fn(&str) -> bool + Send + Sync;
 type Manifest = BTreeMap<String, FileDigest>;
 type RestoreGuards = (Option<BranchGuard>, tokio::sync::OwnedRwLockReadGuard<()>);
 
 impl OwnBackend {
+    /// The target checkout may be absent by the time a snapshot is diffed.
+    pub fn set_git_sha256(&self, enabled: bool) -> BackendResult<()> {
+        self.0.store.put("git_sha256", "run", &enabled)
+    }
+
+    /// Apply the host's patch disclosure policy before Git encodes either image.
+    pub fn set_binary_sensitive_check(
+        &self,
+        sensitive: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> BackendResult<()> {
+        self.0
+            .binary_sensitive
+            .set(Arc::new(sensitive))
+            .map_err(|_| {
+                error(
+                    ErrorCode::InvalidParams,
+                    "binary disclosure check already set",
+                )
+            })
+    }
+
     pub fn set_artifact_policy(&self, options: Value) -> BackendResult<()> {
         self.0
             .artifact_options
@@ -216,9 +240,21 @@ impl OwnBackend {
             old_files,
             read_changed(current.as_ref(), &new_paths, deadline)
         )?;
+        let sha256 = self.0.store.get("git_sha256", "run")?.unwrap_or(false);
+        let sensitive = self.0.binary_sensitive.get().cloned();
+        // Dropping the request closes the channel even without a deadline.
+        let (control, _request) = binary::Control::new(deadline);
         // Patch construction has no access to execution resources or their locks.
         let content = tokio::task::spawn_blocking(move || {
-            render_workspace_diff(&base, &candidate, &old, &new)
+            render_workspace_diff(
+                &base,
+                &candidate,
+                &old,
+                &new,
+                sha256,
+                sensitive.as_deref(),
+                control,
+            )
         })
         .await
         .map_err(internal)??;
@@ -491,11 +527,20 @@ fn diff_diagnostic(stderr: &[u8]) -> String {
     }
 }
 
+fn patch_text(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|_| !bytes.contains(&0))
+}
+
 fn render_workspace_diff(
     base: &Manifest,
     current: &Manifest,
     old_files: &BTreeMap<String, Vec<u8>>,
     new_files: &BTreeMap<String, Vec<u8>>,
+    sha256: bool,
+    sensitive: Option<&SensitiveCheck>,
+    control: binary::Control,
 ) -> BackendResult<String> {
     let paths: BTreeSet<_> = base.keys().chain(current.keys()).collect();
     let mut changes = Vec::new();
@@ -504,6 +549,23 @@ fn render_workspace_diff(
         let new = current.get(path);
         if old == new {
             continue;
+        }
+        control.check()?;
+        // Check the original pair before splitting type changes. Either image
+        // can disclose sensitive data, including the text half of a conversion.
+        if let Some(check) = sensitive {
+            let images = [old_files.get(path), new_files.get(path)];
+            if images
+                .into_iter()
+                .flatten()
+                .any(|bytes| patch_text(bytes).is_none())
+                && images
+                    .into_iter()
+                    .flatten()
+                    .any(|bytes| check(&String::from_utf8_lossy(bytes)))
+            {
+                return Err(internal("binary patch contains sensitive data"));
+            }
         }
         // Git represents a type change as two complete file sections.
         if old
@@ -517,74 +579,71 @@ fn render_workspace_diff(
         }
     }
     let mut patch = String::new();
+    let mut binary = Vec::new();
     for (path, old, new) in changes {
         let a = patch_path('a', path);
         let b = patch_path('b', path);
-        let git_header = format!("diff --git {a} {b}\n");
-        if let (Some(old), Some(new)) = (old, new) {
-            if old.same_content(new) {
-                patch.push_str(&git_header);
+        patch.push_str(&format!("diff --git {a} {b}\n"));
+        match (old, new) {
+            (None, Some(new)) => patch.push_str(&format!("new file mode {}\n", new.mode())),
+            (Some(old), None) => patch.push_str(&format!("deleted file mode {}\n", old.mode())),
+            (Some(old), Some(new)) if old.mode() != new.mode() => {
                 patch.push_str(&format!(
                     "old mode {}\nnew mode {}\n",
                     old.mode(),
                     new.mode()
                 ));
-                continue;
             }
+            _ => {}
         }
-        let from = if old.is_some() { &a } else { "/dev/null" };
-        let to = if new.is_some() { &b } else { "/dev/null" };
-        let (old_bytes, new_bytes) = (
-            old.and_then(|_| old_files.get(path))
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            new.and_then(|_| new_files.get(path))
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-        );
-        match (
-            std::str::from_utf8(old_bytes),
-            std::str::from_utf8(new_bytes),
-        ) {
-            (Ok(old_text), Ok(new_text)) => {
-                patch.push_str(&git_header);
-                match (old, new) {
-                    (None, Some(new)) => patch.push_str(&format!("new file mode {}\n", new.mode())),
-                    (Some(old), None) => {
-                        patch.push_str(&format!("deleted file mode {}\n", old.mode()))
-                    }
-                    (Some(old), Some(new)) if old.mode() != new.mode() => {
-                        patch.push_str(&format!(
-                            "old mode {}\nnew mode {}\n",
-                            old.mode(),
-                            new.mode()
-                        ));
-                    }
-                    (Some(old), Some(new)) => {
-                        if let (FileKind::Symlink(a), FileKind::Symlink(b)) = (&old.kind, &new.kind)
-                        {
-                            patch.push_str(&format!("index {a}..{b} 120000\n"));
-                        }
-                    }
-                    _ => {}
-                }
-                patch.push_str(
-                    &similar::TextDiff::from_lines(old_text, new_text)
-                        .unified_diff()
-                        .header(from, to)
-                        .to_string(),
-                );
-            }
-            // A binary summary for just one half could leave an applicable deletion.
-            _ if base.get(path).is_some_and(FileDigest::is_link)
-                || current.get(path).is_some_and(FileDigest::is_link) =>
+        if old.zip(new).is_some_and(|(a, b)| a.same_content(b)) {
+            continue;
+        }
+        let files = [
+            old.map(|_| old_files[path].as_slice()),
+            new.map(|_| new_files[path].as_slice()),
+        ];
+        let text = files.map(|file| patch_text(file.unwrap_or_default()));
+        if let [Some(before), Some(after)] = text {
+            if let (Some(FileKind::Symlink(a)), Some(FileKind::Symlink(b))) =
+                (old.map(|d| &d.kind), new.map(|d| &d.kind))
             {
-                return Err(internal("symlink patches require UTF-8 content"));
+                let oid = |target: &str, sha1: &str| {
+                    if sha256 {
+                        format!(
+                            "{:x}",
+                            Sha256::digest(format!("blob {}\0{target}", target.len()))
+                        )
+                    } else {
+                        sha1.to_owned()
+                    }
+                };
+                patch.push_str(&format!(
+                    "index {}..{} 120000\n",
+                    oid(before, a),
+                    oid(after, b)
+                ));
             }
-            _ => patch.push_str(&format!("Binary files {from} and {to} differ\n")),
+            let from = if old.is_some() { &a } else { "/dev/null" };
+            let to = if new.is_some() { &b } else { "/dev/null" };
+            patch.push_str(
+                &similar::TextDiff::from_lines(before, after)
+                    .unified_diff()
+                    .header(from, to)
+                    .to_string(),
+            );
+        } else {
+            binary.push(binary::Section {
+                offset: patch.len(),
+                files,
+                index_mode: old
+                    .zip(new)
+                    .filter(|(a, b)| a.mode() == b.mode())
+                    .map(|(a, _)| a.mode()),
+            });
         }
     }
-    Ok(patch)
+    binary::insert(patch, &binary, sha256, control)
 }
 
 fn patch_path(prefix: char, path: &str) -> String {
@@ -711,7 +770,17 @@ mod tests {
             let current = read_changed(cold.as_ref(), &files, Some(deadline))
                 .await
                 .unwrap();
-            let patch = render_workspace_diff(&base_manifest, &manifest, &base, &current).unwrap();
+            let (control, _request) = binary::Control::new(Some(deadline));
+            let patch = render_workspace_diff(
+                &base_manifest,
+                &manifest,
+                &base,
+                &current,
+                false,
+                None,
+                control,
+            )
+            .unwrap();
             assert!(patch.contains(" 120000\n") && patch.contains("+missing\n"));
             assert!(patch.starts_with(concat!(
                 "diff --git a/tracked.txt b/tracked.txt\n",
