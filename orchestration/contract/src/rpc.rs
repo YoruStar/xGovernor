@@ -237,6 +237,8 @@ pub struct HostForkParams {
     pub parent_state_id: String,
     #[serde(default = "inherit_history_default")]
     pub inherit_history: bool,
+    #[serde(default)]
+    pub environment_restore: EnvironmentRestore,
 }
 
 fn inherit_history_default() -> bool {
@@ -254,7 +256,12 @@ impl HostForkParams {
             },
             idempotency_key: self.idempotency_key,
         };
-        recorded_config.fork_request(context, self.parent_state_id, self.inherit_history)
+        recorded_config.fork_request(
+            context,
+            self.parent_state_id,
+            self.inherit_history,
+            self.environment_restore,
+        )
     }
 }
 

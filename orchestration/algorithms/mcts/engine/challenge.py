@@ -33,7 +33,9 @@ def _product_diff(strategy, executor, node, batch_id, revision):
     scope = f"{executor.context.run_id}:{node.node_id}:batch{batch_id}:v{revision}:challenge-evidence"
     stage = "fork"
     try:
-        branch = strategy._fork_for_scoring(executor, host, node.state_id, f"{scope}-fork")
+        branch = strategy._fork_for_evaluation(
+            executor, host, node.state_id, f"{scope}-fork", environment_restore="none",
+        )
         stage = "diff"
         with release_branch(
             host, branch["branch_id"], timeout_ms=executor.operation_timeout_ms(),

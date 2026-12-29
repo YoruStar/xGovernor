@@ -193,6 +193,7 @@ async fn execution_interface_on_docker() {
                         context: mutation(key),
                         parent_state_id: state.state_id.clone(),
                         inherit_history: false,
+                        environment_restore: Default::default(),
                         network_policy: NetworkPolicy::Offline,
                     })
                 };

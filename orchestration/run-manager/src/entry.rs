@@ -877,6 +877,7 @@ assert not sys.stdin.readline()
                     parent_state_id: snapshot.state_id,
                     network_policy: request.config.network_policy,
                     inherit_history: false,
+                    environment_restore: Default::default(),
                 })
                 .await?;
             use orchestration_contract::execution::{ExecRequest, JobState};
@@ -1062,11 +1063,12 @@ if (cg / 'cgroup.controllers').exists():
             })
             .await?;
         backend
-            .fork(
-                request
-                    .config
-                    .fork_request(context("fork"), snapshot.state_id, false),
-            )
+            .fork(request.config.fork_request(
+                context("fork"),
+                snapshot.state_id,
+                false,
+                Default::default(),
+            ))
             .await?;
         drop(backend);
         let dir = manager.run_directory(id)?;

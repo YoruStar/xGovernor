@@ -126,6 +126,7 @@ class SolverWorkspaceTests(unittest.TestCase):
                 self.assertEqual([c["idempotency_key"].rsplit(":", 1)[-1] for c in calls], expected)
                 for call in calls:
                     self.assertIs(call["inherit_history"], False)
+                    self.assertEqual(call["environment_restore"], "baseline")
                 self.assertEqual(result.score, 0.0 if revision else 0.5)
                 if revision:
                     self.assertIn("FAIL format", result.feedback)

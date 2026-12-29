@@ -23,6 +23,7 @@ class Host:
         self.turns = []
         self.forks = {}
         self.scripts = {}
+        self.environments = {}
         self.releases = []
         self.errors = {}
         self.scores = {}
@@ -38,6 +39,7 @@ class Host:
         if error := self.errors.pop(idempotency_key, None):
             raise error
         self.forks[idempotency_key] = state
+        self.environments[idempotency_key] = kwargs.get("environment_restore", "full")
         return {"branch_id": idempotency_key}
 
     def release(self, branch, **kwargs):
@@ -181,6 +183,8 @@ class Sampling(unittest.TestCase):
             key = f"r:root/c{i}"
             self.assertEqual(self.host.forks[key + ":fork"], "r:task-root-clean")
             self.assertEqual(self.host.forks[key + ":score-fork"], key + ":solution")
+            self.assertEqual(self.host.environments[key + ":fork"], "full")
+            self.assertEqual(self.host.environments[key + ":score-fork"], "baseline")
         self.assertCountEqual(self.host.releases, self.host.forks.keys())
 
     def test_rejection_terminal_timeout_and_recovered_busy_consume_slots(self):

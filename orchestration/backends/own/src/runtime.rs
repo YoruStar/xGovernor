@@ -9,7 +9,7 @@ use platform_contracts_operation::{
     BackendPath, OperationBackend, OperationError,
 };
 use platform_contracts_sandbox::{
-    BackendId, ProviderControlError, ProviderInstanceId, ProviderSnapshotId,
+    BackendId, ProviderCapability, ProviderControlError, ProviderInstanceId, ProviderSnapshotId,
 };
 use platform_execution::{
     CaptureCheckpointError, QuiescentCheckpointError, RestoreInstanceError, StartInstanceError,
@@ -408,6 +408,20 @@ impl OwnBackend {
 
     pub(super) async fn save_snapshot(&self, branch: &str) -> BackendResult<Snapshot> {
         let workspace = self.execution_workspace(branch)?;
+        // Reject product-only branches before recording a capture or exporting Agent state.
+        if self.0.worktree.is_some()
+            && !self
+                .worktree_instance(branch)
+                .await?
+                .capabilities
+                .lifecycle
+                .contains(&ProviderCapability::Snapshot)
+        {
+            return Err(error(
+                ErrorCode::Unsupported,
+                "cannot snapshot a product-only worktree",
+            ));
+        }
         let state_id = format!("checkpoint-{}", id());
         let started = chrono::Utc::now();
         let mut intent = CaptureIntent {
@@ -523,29 +537,33 @@ impl OwnBackend {
         })
     }
 
+    fn restore_options(&self, root: &str, mode: EnvironmentRestore) -> BackendResult<Value> {
+        let mut options = self.provider_options(root, &json!({}))?;
+        if self.0.worktree.is_some() {
+            options["environment_restore"] = json!(mode);
+        }
+        Ok(options)
+    }
+
     pub(super) async fn load(
         &self,
         state_id: &str,
         branch: &str,
         inherit: bool,
+        mode: EnvironmentRestore,
         deadline: Option<Instant>,
     ) -> Result<(), MutationFailure> {
         let _snapshot = self.0.snapshots.restoring(state_id).await;
         let state = self.state(state_id)?;
-        self.restore_manifest(
-            state.manifest,
-            branch,
-            inherit,
-            AdmissionPurpose::Restore,
-            deadline,
-        )
-        .await
+        self.restore_manifest(state.manifest, branch, inherit, mode, deadline)
+            .await
     }
 
     pub(super) async fn load_diff_baseline(
         &self,
         branch: &str,
         manifest: &SnapshotManifest,
+        mode: EnvironmentRestore,
     ) -> BackendResult<Arc<dyn OperationBackend>> {
         if manifest.backend_id != self.backend_id() {
             return Err(error(
@@ -553,7 +571,7 @@ impl OwnBackend {
                 "snapshot uses a different environment",
             ));
         }
-        let options = self.provider_options(&manifest.workspace.root, &json!({}))?;
+        let options = self.restore_options(&manifest.workspace.root, mode)?;
         self.record_provision(branch, ProvisionKind::Load, true)?;
         self.0.store.insert(diff::BASELINE, branch, &true)?;
         match self
@@ -588,7 +606,7 @@ impl OwnBackend {
         manifest: SnapshotManifest,
         branch: &str,
         inherit: bool,
-        purpose: AdmissionPurpose,
+        mode: EnvironmentRestore,
         deadline: Option<Instant>,
     ) -> Result<(), MutationFailure> {
         if manifest.backend_id != self.backend_id() {
@@ -606,12 +624,12 @@ impl OwnBackend {
         workspace.metadata = Value::Null;
         let mut request = self.branch_start(branch, workspace.clone(), self.0.llm.clone());
         request.state = history;
-        let options = self.provider_options(&workspace.root, &json!({}))?;
+        let options = self.restore_options(&workspace.root, mode)?;
         let _branch = self.branch_lock(branch).lock_owned().await;
         let mut target = execution::StartupTarget::new(
             self.backend_id(),
             options,
-            purpose,
+            AdmissionPurpose::Restore,
             self.agent_network_policy(),
             deadline,
         );

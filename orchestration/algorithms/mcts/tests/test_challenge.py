@@ -97,6 +97,21 @@ class RunChallengeTests(unittest.TestCase):
         self.assertEqual(material["scores"], start["before"])
         self.assertEqual([r["feedback"] for r in material["triggers"]], ["feedback-7a", "feedback-7b"])
         self.assertEqual(self.host.diff.call_count, 2)
+        self.assertCountEqual(
+            [p["parent_state_id"] for op, p in self.host.calls
+             if op == "fork" and p["environment_restore"] == "none"],
+            [self.a.state_id, self.b.state_id],
+        )
+
+    def test_challenge_reads_product_only_then_retests_with_clean_dependencies(self):
+        del self.strategy.rescore_node
+        self.strategy.scorer = Mock(return_value=Evaluation(1, "checked", True))
+        self.strategy.inherit_scoring_history = False
+        self.challenge()
+        for node in (self.a, self.b):
+            forks = [p for op, p in self.host.calls if op == "fork" and p["parent_state_id"] == node.state_id]
+            self.assertEqual([p["environment_restore"] for p in forks], ["none", "baseline"])
+            self.assertTrue(all(p["inherit_history"] is False for p in forks))
 
     def test_repair_during_review_rechecks_the_batch_before_early_stop(self):
         self.batch(8)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from typing import Any, Callable
 
+from xgovernor_sdk.host_api import EnvironmentRestore
 from xgovernor_sdk.protocol import (
     ProtocolError,
     require_capability, validate_result,
@@ -58,13 +59,15 @@ class RpcHostCapabilities:
 
     def fork(
         self, parent_state_id: str, *, timeout_ms: int | None, idempotency_key: str,
-        inherit_history: bool = True,
+        inherit_history: bool = True, environment_restore: EnvironmentRestore = "full",
     ) -> dict[str, Any]:
         params = {
             "timeout_ms": timeout_ms,
             "parent_state_id": parent_state_id,
             "idempotency_key": idempotency_key,
         }
+        if environment_restore != "full":
+            params["environment_restore"] = environment_restore
         if not inherit_history:
             params["inherit_history"] = False
         return self._call("fork", "host.fork", params)

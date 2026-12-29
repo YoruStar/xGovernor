@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::execution::{
-    Capability, Failure, ForkRequest, Isolation, MutationContext, NetworkPolicy,
+    Capability, EnvironmentRestore, Failure, ForkRequest, Isolation, MutationContext, NetworkPolicy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,12 +83,14 @@ impl RunConfig {
         context: MutationContext,
         parent_state_id: String,
         inherit_history: bool,
+        environment_restore: EnvironmentRestore,
     ) -> ForkRequest {
         ForkRequest {
             context,
             parent_state_id,
             network_policy: self.network_policy,
             inherit_history,
+            environment_restore,
         }
     }
 }

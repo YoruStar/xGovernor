@@ -30,8 +30,11 @@ class FakeHostCapabilities:
         self.states[state] = branch_id
         return {"state_id": state, "expires_at": "2030-01-01T00:00:00Z"}
 
-    def fork(self, parent_state_id: str, *, timeout_ms: int, idempotency_key: str) -> dict[str, Any]:
-        self._call("fork", parent_state_id=parent_state_id, timeout_ms=timeout_ms, idempotency_key=idempotency_key)
+    def fork(self, parent_state_id: str, *, timeout_ms: int, idempotency_key: str,
+             inherit_history: bool = True, environment_restore: str = "full") -> dict[str, Any]:
+        self._call("fork", parent_state_id=parent_state_id, timeout_ms=timeout_ms,
+                   idempotency_key=idempotency_key, inherit_history=inherit_history,
+                   environment_restore=environment_restore)
         if parent_state_id not in self.states:
             raise ProtocolError(f"unknown state: {parent_state_id}")
         self._counter += 1

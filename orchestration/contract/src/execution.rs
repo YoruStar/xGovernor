@@ -233,6 +233,32 @@ pub struct SnapshotRequest {
     pub branch_id: String,
 }
 
+/// Controls separately frozen worktree assets. Providers with a single
+/// filesystem snapshot restore it unchanged for all three modes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentRestore {
+    /// Resume execution with the candidate's environment changes.
+    #[default]
+    Full,
+    /// Evaluate candidate code with a writable copy of the frozen baseline.
+    Baseline,
+    /// Read product files without materializing environment assets.
+    None,
+}
+
+// Accept only the schema's string form, never an externally tagged object.
+impl<'de> Deserialize<'de> for EnvironmentRestore {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        match String::deserialize(input)?.as_str() {
+            "full" => Ok(Self::Full),
+            "baseline" => Ok(Self::Baseline),
+            "none" => Ok(Self::None),
+            _ => Err(serde::de::Error::custom("invalid environment restore mode")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForkRequest {
     #[serde(flatten)]
@@ -243,6 +269,8 @@ pub struct ForkRequest {
     pub network_policy: NetworkPolicy,
     /// False copies the workspace but starts an empty Agent conversation.
     pub inherit_history: bool,
+    #[serde(default)]
+    pub environment_restore: EnvironmentRestore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

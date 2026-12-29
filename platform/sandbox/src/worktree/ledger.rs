@@ -7,7 +7,7 @@ use platform_storage::{configure_connection, ConnectionMode};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::{conflict, io, Id, Result};
+use super::{conflict, io, EnvironmentRestore, Id, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -18,8 +18,13 @@ pub(super) enum Phase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Resource {
-    Instance { restored_from: Option<Id> },
-    Snapshot { source: Id },
+    Instance {
+        restored_from: Option<Id>,
+        environment_restore: EnvironmentRestore,
+    },
+    Snapshot {
+        source: Id,
+    },
 }
 
 impl Resource {
@@ -47,6 +52,16 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub fn supports_checkpoint(&self) -> bool {
+        matches!(
+            self.resource,
+            Resource::Instance {
+                environment_restore: EnvironmentRestore::Full | EnvironmentRestore::Baseline,
+                ..
+            }
+        )
+    }
+
     pub fn git_ref(&self) -> String {
         format!("refs/xgovernor/{}/{}", self.resource.category(), self.id)
     }

@@ -86,10 +86,12 @@ impl Worker<'_> {
                 return Err("selected snapshot is not owned by run".into());
             }
             let context = self.mutation("selected");
-            let request = self
-                .request
-                .config
-                .fork_request(context.clone(), state.into(), true);
+            let request = self.request.config.fork_request(
+                context.clone(),
+                state.into(),
+                true,
+                EnvironmentRestore::None,
+            );
             let backend = self.backend.clone();
             let branch: Branch = serde_json::from_value(
                 self.mutation_call("host.fork", &context, &backend, backend.fork(request))

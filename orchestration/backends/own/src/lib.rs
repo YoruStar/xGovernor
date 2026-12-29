@@ -1216,6 +1216,7 @@ impl ExecutionBackend for OwnBackend {
                     &request.parent_state_id,
                     &branch,
                     request.inherit_history,
+                    request.environment_restore,
                     deadline,
                 )
                 .await?;

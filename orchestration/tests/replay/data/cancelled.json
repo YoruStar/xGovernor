@@ -102,6 +102,7 @@
       "order": 8,
       "method": "fork",
       "request": {
+        "environment_restore": "full",
         "idempotency_key": "solution-fork",
         "inherit_history": true,
         "network_policy": "offline",

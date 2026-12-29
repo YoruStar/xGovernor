@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import time
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Literal, Protocol, Sequence
+
+EnvironmentRestore = Literal["full", "baseline", "none"]
 
 
 @dataclass(frozen=True)
@@ -32,7 +34,7 @@ class HostCapabilities(Protocol):
     def snapshot(self, branch_id: str, *, timeout_ms: int | None, idempotency_key: str) -> dict[str, Any]: ...
     def fork(
         self, parent_state_id: str, *, timeout_ms: int | None, idempotency_key: str,
-        inherit_history: bool = True,
+        inherit_history: bool = True, environment_restore: EnvironmentRestore = "full",
     ) -> dict[str, Any]: ...
     def agent_turn(self, branch_id: str, text: str, *, timeout_ms: int | None, idempotency_key: str, profile: str | None = None, tool_policy: dict[str, str] | None = None) -> dict[str, Any]: ...
     def cancel_job(self, job_id: str, *, reason: str, timeout_ms: int | None, idempotency_key: str) -> dict[str, Any]: ...

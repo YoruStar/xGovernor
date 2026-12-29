@@ -152,6 +152,7 @@ async fn worktree_fork_keeps_writes_out_of_the_source() {
             parent_state_id: state.state_id,
             network_policy: NetworkPolicy::AllowInternet,
             inherit_history: false,
+            environment_restore: Default::default(),
         })
         .await
         .unwrap();
@@ -175,6 +176,51 @@ async fn worktree_fork_keeps_writes_out_of_the_source() {
     assert_eq!(file.content_base64, "b25l");
     assert!(!source.join("compat.txt").exists());
     backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn product_only_snapshot_is_a_settled_rejection_and_the_run_continues() {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let fixture = worktree_compat(&backend, context, state);
+    let mut fork = fixture.fork_request("product", &fixture.root_state_id);
+    fork.environment_restore = EnvironmentRestore::None;
+    let product = backend.fork(fork).await.unwrap();
+    let request = SnapshotRequest {
+        context: fixture.mutation("product-snapshot"),
+        branch_id: product.branch_id,
+    };
+    let operation = OperationIdentity {
+        run_id: fixture.context.run_id.clone(),
+        method: "host.snapshot".into(),
+        idempotency_key: request.context.idempotency_key.clone(),
+    };
+    assert!(matches!(
+        backend.snapshot(request).await,
+        Err(BackendError::Rejected {
+            code: ErrorCode::Unsupported,
+            ..
+        })
+    ));
+    assert!(matches!(
+        backend
+            .reconcile(fixture.context.clone(), operation)
+            .await
+            .unwrap(),
+        OperationResolution::Rejected {
+            code: ErrorCode::Unsupported,
+            ..
+        }
+    ));
+    compat::snapshot(&fixture).await;
+    let reclaimed = backend
+        .reclaim_run(ReclaimRunRequest {
+            context: fixture.mutation("reclaim"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.status, ReclaimStatus::Complete);
+    assert!(reclaimed.remaining.is_empty());
 }
 
 #[tokio::test]
@@ -650,6 +696,7 @@ async fn diff_fixture(
         large_file,
         DiffRoot::Prepared("sha1"),
         serde_json::json!({}),
+        vec![],
         |_| {},
     )
     .await
@@ -666,6 +713,7 @@ async fn diff_fixture_with(
     large_file: bool,
     entry: DiffRoot,
     options: serde_json::Value,
+    environment: Vec<String>,
     setup: impl FnOnce(&Path),
 ) -> (OwnBackend, Arc<WorktreeProvider>, DiffRequest) {
     let source = root.join("source");
@@ -719,6 +767,15 @@ async fn diff_fixture_with(
         agent,
         false,
     );
+    let commit = if environment.is_empty() {
+        commit
+    } else {
+        provider
+            .snapshot_checkout_with_environment(commit, environment, Default::default(), vec![])
+            .await
+            .unwrap()
+            .0
+    };
     backend.set_artifact_policy(options).unwrap();
     backend
         .renew_run_lease(RenewRunLeaseRequest {
@@ -761,6 +818,7 @@ async fn diff_fixture_with(
             parent_state_id: root.state_id.clone(),
             network_policy,
             inherit_history: false,
+            environment_restore: Default::default(),
         })
         .await
         .unwrap();
@@ -1117,6 +1175,7 @@ async fn frozen_product_paths_agree_before_limits_and_after_snapshot_restore() {
         false,
         DiffRoot::Prepared("sha1"),
         options,
+        vec![],
         |source| {
             fs::create_dir(source.join("build")).unwrap();
             fs::create_dir(source.join("nested")).unwrap();
@@ -1202,6 +1261,7 @@ async fn frozen_product_paths_agree_before_limits_and_after_snapshot_restore() {
             parent_state_id: snapshot.state_id,
             network_policy: NetworkPolicy::AllowInternet,
             inherit_history: false,
+            environment_restore: Default::default(),
         })
         .await
         .unwrap()
@@ -1270,6 +1330,7 @@ async fn binary_workspace_patch_round_trips_without_checkout_metadata() {
             false,
             entry,
             serde_json::json!({}),
+            vec![],
             |source| {
                 fs::write(source.join("old.gz"), &gzip).unwrap();
                 fs::write(source.join("data"), b"before\0").unwrap();
@@ -1365,6 +1426,7 @@ async fn binary_type_changes_reject_sensitive_text_on_either_side() {
         false,
         DiffRoot::Prepared("sha1"),
         serde_json::json!({}),
+        vec![],
         |source| {
             symlink(
                 std::ffi::OsStr::from_bytes(b"old-\xff"),
@@ -1408,6 +1470,7 @@ async fn workspace_patch_round_trips_symlinks_and_type_changes() {
         false,
         DiffRoot::Prepared("sha1"),
         serde_json::json!({}),
+        vec![],
         |source| {
             fs::create_dir(source.join("dir")).unwrap();
             fs::write(source.join("dir/file"), "inside").unwrap();
@@ -1593,3 +1656,127 @@ async fn admission_rejects_open_host_for_container_task() {
 
 #[path = "workspace_package/transport.rs"]
 mod workspace_package_transport;
+
+async fn candidate_with_dependencies(root: &Path) -> (OwnBackend, DiffRequest, Snapshot) {
+    let (backend, provider, request) = diff_fixture_with(
+        root,
+        Arc::new(TestAgent::default()),
+        false,
+        DiffRoot::Prepared("sha1"),
+        serde_json::json!({}),
+        vec!["node_modules".into()],
+        |source| {
+            fs::write(source.join(".gitignore"), "/node_modules/\n").unwrap();
+            fs::create_dir(source.join("node_modules")).unwrap();
+            fs::write(source.join("node_modules/check"), "original").unwrap();
+            fs::write(source.join("node_modules/other"), "dependency").unwrap();
+        },
+    )
+    .await;
+    let instance = provider.list_instances().await.unwrap().pop().unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    fs::write(workspace.join("node_modules/check"), "tampered").unwrap();
+    fs::write(workspace.join("baseline.sh"), "solution\n").unwrap();
+    let snapshot = backend
+        .snapshot(SnapshotRequest {
+            context: diff_mutation(&request.context, "save"),
+            branch_id: request.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    (backend, request, snapshot)
+}
+
+#[tokio::test]
+async fn scoring_forks_get_independent_clean_dependencies() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let root = TestDirectory::new();
+    let (backend, request, snapshot) = candidate_with_dependencies(&root.0).await;
+    for (key, mode, expected) in [
+        ("score", EnvironmentRestore::Baseline, "original"),
+        ("retest", EnvironmentRestore::Baseline, "original"),
+        ("resume", EnvironmentRestore::Full, "tampered"),
+    ] {
+        let branch = backend
+            .fork(ForkRequest {
+                context: diff_mutation(&request.context, key),
+                parent_state_id: snapshot.state_id.clone(),
+                network_policy: NetworkPolicy::AllowInternet,
+                inherit_history: false,
+                environment_restore: mode,
+            })
+            .await
+            .unwrap();
+        for (path, text) in [
+            ("node_modules/check", expected),
+            ("baseline.sh", "solution\n"),
+        ] {
+            let file = backend
+                .file_read(FileReadRequest {
+                    context: request.context.clone(),
+                    branch_id: branch.branch_id.clone(),
+                    path: path.into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(file.content_base64, STANDARD.encode(text));
+        }
+        if key == "score" {
+            backend
+                .file_write(FileWriteRequest {
+                    context: diff_mutation(&request.context, "write"),
+                    branch_id: branch.branch_id,
+                    path: "node_modules/check".into(),
+                    content_base64: STANDARD.encode("scorer"),
+                })
+                .await
+                .unwrap();
+        }
+    }
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn product_diff_and_snapshot_archive_do_not_require_dependency_payloads() {
+    let root = TestDirectory::new();
+    let (backend, request, snapshot) = candidate_with_dependencies(&root.0).await;
+    // Either a full or baseline restore would have to copy this unchanged file.
+    fs::remove_file(
+        root.0
+            .join("state/worktree/environment/baseline/node_modules/other"),
+    )
+    .unwrap();
+    let patch = backend.diff(request.clone()).await.unwrap().content;
+    assert!(
+        patch.contains("+solution") && !patch.contains("node_modules"),
+        "{patch}"
+    );
+    let listing = backend
+        .inspect(InspectRequest {
+            context: request.context.clone(),
+            branch_id: request.branch_id,
+            view: InspectView::ProductFiles,
+        })
+        .await
+        .unwrap();
+    assert!(listing.content.contains("baseline.sh") && !listing.content.contains("node_modules"));
+    backend
+        .export_workspace(ExportWorkspaceRequest {
+            context: diff_mutation(&request.context, "archive"),
+            source: WorkspaceRef::Snapshot(snapshot.state_id),
+            run_directory: root.0.to_str().unwrap().into(),
+            path: "workspace.tar".into(),
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+    let output = Command::new("tar")
+        .arg("-tf")
+        .arg(root.0.join("workspace.tar"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let members = String::from_utf8(output.stdout).unwrap();
+    assert!(members.contains("baseline.sh") && !members.contains("node_modules"));
+    backend.cleanup().await.unwrap();
+}

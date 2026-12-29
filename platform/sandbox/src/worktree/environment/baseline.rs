@@ -300,25 +300,28 @@ impl Baseline {
             serde_json::from_reader(self.manifest).map_err(io)?;
         let source = directory(&self.dir, Path::new("baseline"))?;
         let destination = directory(rustix::fs::CWD, workspace)?;
+        let mut blocked = BTreeSet::new();
         for root in &self.roots.0 {
             if !matches!(entries.get(root).map(|e| &e.kind), Some(Kind::Directory)) {
                 return Err(invalid("missing environment root in manifest"));
             }
-            // Git may have replaced an ancestor with a regular file, but a
-            // redirected parent or an occupied root is never safe to restore.
-            if removed.contains(root)
-                && !matches!(locate_root(workspace, root)?, RootLocation::Absent)
-            {
-                return Err(invalid(
-                    "unexpected checkout entry at removed environment root",
-                ));
+            // A candidate file can occupy an ancestor even when restoring
+            // without the candidate delta. Preserve it and skip only that tree.
+            match locate_root(workspace, root)? {
+                RootLocation::Absent => {}
+                RootLocation::BlockedByFile => {
+                    blocked.insert(root.as_path());
+                }
+                _ => return Err(invalid("unexpected checkout entry at environment root")),
             }
         }
         // Path ordering visits parents first. Only ancestors above an asset
         // root may be shared with the Git checkout.
         for (path, entry) in entries {
             self.roots.validate_entry(&path)?;
-            if removed.contains(&path) {
+            if removed.contains(&path)
+                || (!blocked.is_empty() && path.ancestors().any(|p| blocked.contains(p)))
+            {
                 continue;
             }
             let parent = path.parent().unwrap();

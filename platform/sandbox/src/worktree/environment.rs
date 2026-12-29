@@ -98,6 +98,7 @@ impl EnvironmentRoots {
 enum RootLocation {
     Present(File),
     Absent,
+    BlockedByFile,
     Redirected,
 }
 
@@ -117,7 +118,7 @@ fn locate_root(workspace: &Path, root: &Path) -> Result<RootLocation> {
             return Ok(RootLocation::Present(parent));
         }
         match FileType::from_raw_mode(stat.st_mode) {
-            FileType::RegularFile => return Ok(RootLocation::Absent),
+            FileType::RegularFile => return Ok(RootLocation::BlockedByFile),
             FileType::Directory => parent = directory(&parent, Path::new(name))?,
             _ => return Ok(RootLocation::Redirected),
         }
