@@ -9,8 +9,8 @@ use platform_contracts_operation::{
         },
         OperationExport, OperationFileSystem,
     },
-    BackendPath, ExportedFileHandle, ExportedFileMeta, ExportedFileReader, OperationError,
-    PathKind, PathStat, SharedExportedFileHandle,
+    BackendPath, ExecutionState, ExportedFileHandle, ExportedFileMeta, ExportedFileReader,
+    OperationError, PathKind, PathStat, SharedExportedFileHandle,
 };
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use super::backend::{connect_json, http_error, shell_quote, E2bBackendState};
 use super::error::E2bFailure;
-use super::exec::E2bExec;
+use super::exec::{E2bExec, E2bExecOutput};
 use super::http::send_replayable;
 
 pub(crate) struct E2bFileSystem {
@@ -46,13 +46,27 @@ impl E2bFileSystem {
         atomic: bool,
     ) -> Result<FileTarget, OperationError> {
         let script = prepare_file(&self.state.workspace_root.0, &path.0, atomic);
-        let output = self.exec.run_shell_script(&script, None).await?;
+        let output = match self.exec.run_shell_script(&script, None).await {
+            // The script's exit code cannot identify an already created file
+            // when the target record was lost in transit.
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::StopConfirmed,
+                exit_code: Some(0 | 4),
+                ..
+            }) if atomic => return Err(missing_staging_receipt()),
+            other => other?,
+        };
         match output.exit_code {
-            Some(0) => {
-                serde_json::from_slice(&output.stdout).map_err(|e| OperationError::Transport {
-                    message: format!("invalid E2B file target: {e}"),
-                })
-            }
+            Some(4) | None if atomic => Err(missing_staging_receipt()),
+            Some(0) => serde_json::from_slice(&output.stdout).map_err(|e| {
+                if atomic {
+                    missing_staging_receipt()
+                } else {
+                    OperationError::Transport {
+                        message: format!("invalid E2B file target: {e}"),
+                    }
+                }
+            }),
             Some(2) => Err(OperationError::NotFile {
                 path: path.0.clone(),
             }),
@@ -71,11 +85,18 @@ impl E2bFileSystem {
         path: &BackendPath,
         content: Vec<u8>,
     ) -> Result<(), OperationError> {
+        let cleanup_script = format!("rm -f -- {}", shell_quote(&temp.0));
+        let mut reserved = None;
         let result = async {
             self.upload_raw(temp, content).await?;
             let script = commit_file(&temp.0, &path.0);
-            let output = self.exec.run_shell_script(&script, None).await?;
+            let (output, cleanup) = self.exec.run_replacement(&script, &cleanup_script).await;
+            reserved = cleanup;
+            let output = output?;
             match output.exit_code {
+                None => Err(OperationError::Transport {
+                    message: "missing E2B replace receipt".into(),
+                }),
                 Some(0) => Ok(()),
                 Some(2) => Err(OperationError::NotFile {
                     path: path.0.clone(),
@@ -88,19 +109,23 @@ impl E2bFileSystem {
         .await;
         if let Err(error) = result {
             // Upload or dispatch can fail before the remote cleanup handler runs.
-            let cleanup = format!("rm -f -- {}", shell_quote(&temp.0));
-            let cleanup = self.exec.run_shell_script(&cleanup, None).await;
-            if !matches!(cleanup, Ok(output) if output.exit_code == Some(0)) {
-                return Err(OperationError::ExecutionFailed {
-                    message: format!("{error}; failed to remove {}", temp.0),
-                });
-            }
-            return Err(error);
+            let cleanup = match reserved {
+                Some(receipt) => receipt,
+                None => {
+                    self.exec
+                        .cleanup_staging(&cleanup_script, unknown_state(&error).is_some())
+                        .await
+                }
+            };
+            return Err(replacement_failure(error, temp, cleanup));
         }
         Ok(())
     }
 
     async fn upload_raw(&self, path: &BackendPath, content: Vec<u8>) -> Result<(), OperationError> {
+        self.state
+            .ensure_active()
+            .map_err(crate::exec_control::classify_before_dispatch)?;
         let _lease = self.state.lease_use();
         let request = self
             .state
@@ -129,6 +154,78 @@ impl E2bFileSystem {
         }
         Err(http_error("upload e2b file", response).await)
     }
+}
+
+fn missing_staging_receipt() -> OperationError {
+    OperationError::ExecutionInterrupted {
+        message: "E2B staging file identity or cleanup unconfirmed".into(),
+        state: ExecutionState::StopConfirmed,
+        exit_code: None,
+        timed_out: None,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    }
+}
+
+fn unknown_state(err: &OperationError) -> Option<ExecutionState> {
+    use ExecutionState::{RunningOrCompleted, StopConfirmed};
+    use OperationError::{ExecutionInterrupted, Transport};
+    match err {
+        Transport { .. }
+        | ExecutionInterrupted {
+            state: RunningOrCompleted,
+            ..
+        } => Some(RunningOrCompleted),
+        ExecutionInterrupted {
+            state: StopConfirmed,
+            exit_code: None,
+            ..
+        } => Some(StopConfirmed),
+        _ => None,
+    }
+}
+
+// Removing the staging file cannot establish whether os.replace committed.
+fn replacement_failure(
+    mut error: OperationError,
+    temp: &BackendPath,
+    cleanup: Result<E2bExecOutput, OperationError>,
+) -> OperationError {
+    use ExecutionState::{RunningOrCompleted, StopConfirmed};
+    use OperationError::{ExecutionInterrupted, Transport};
+
+    let mut cleanup = match cleanup {
+        Ok(output) => match output.exit_code {
+            Some(0) => return error,
+            Some(code) => OperationError::ExecutionFailed {
+                message: format!("rm exited with {code}"),
+            },
+            None => OperationError::Transport {
+                message: "missing E2B cleanup receipt".into(),
+            },
+        },
+        Err(cleanup) => cleanup,
+    };
+    // Prefer the original outcome unless cleanup is less certain.
+    if matches!(
+        (unknown_state(&error), unknown_state(&cleanup)),
+        (None, Some(_)) | (Some(StopConfirmed), Some(RunningOrCompleted))
+    ) {
+        if let ExecutionInterrupted { message, .. } | Transport { message } = &mut cleanup {
+            *message = format!("{error}; failed to remove {}: {message}", temp.0);
+        }
+        return cleanup;
+    }
+    let note = format!("; failed to remove {}: {cleanup}", temp.0);
+    match &mut error {
+        ExecutionInterrupted { message, .. } | Transport { message } => message.push_str(&note),
+        _ => {
+            return OperationError::ExecutionFailed {
+                message: format!("{error}{note}"),
+            }
+        }
+    }
+    error
 }
 
 #[derive(Deserialize)]
@@ -166,7 +263,10 @@ try:
     print(json.dumps(dict(path=str(target), exists=entry is not None, temp=temp)), flush=True)
 except BaseException:
     if temp is not None:
-        os.unlink(temp)
+        try:
+            os.unlink(temp)
+        except OSError:
+            sys.exit(4)
     raise
 "#;
     format!(
@@ -337,9 +437,17 @@ impl OperationFileSystem for E2bFileSystem {
         }
         match request.mode {
             WriteMode::AtomicOverwrite => {
-                let temp = target.temp.ok_or_else(|| OperationError::Transport {
-                    message: "missing E2B temporary file".into(),
-                })?;
+                let temp = target
+                    .temp
+                    .filter(|temp| {
+                        let path = std::path::Path::new(&temp.0);
+                        path.parent() == std::path::Path::new(&target.path.0).parent()
+                            && path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name.starts_with(".atomic-"))
+                    })
+                    .ok_or_else(missing_staging_receipt)?;
                 self.replace_file(&temp, &target.path, request.content)
                     .await?;
             }
@@ -503,6 +611,217 @@ mod tests {
         let result = run(prepare_file(root.to_str().unwrap(), name, true));
         assert!(result.status.success(), "{:?}", result.stderr);
         serde_json::from_slice(&result.stdout).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn atomic_prepare_requires_the_staging_name_even_after_exit_zero() {
+        use crate::e2b::control_transport_tests::{endpoint, StreamTail};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let (state, _, _, server) = endpoint(StreamTail::PartialOutput { guard_exit: 0 }).await;
+        let result = E2bFileSystem::new(state)
+            .write_bytes(WriteBytesRequest {
+                path: BackendPath(target.display().to_string()),
+                content: vec![],
+                mode: WriteMode::AtomicOverwrite,
+            })
+            .await;
+        server.abort();
+        assert!(
+            matches!(
+                result,
+                Err(OperationError::ExecutionInterrupted {
+                    state: ExecutionState::StopConfirmed,
+                    exit_code: None,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+        assert!(fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".atomic-")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lost_replace_reserves_cleanup_before_the_writer_resumes() {
+        use crate::e2b::control_transport_tests::{endpoint, StreamTail};
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let target = dir.path().join("target");
+        fs::write(&staging, b"new").unwrap();
+        let (state, started, _, server) = endpoint(StreamTail::Replace {
+            staging: staging.clone(),
+            deny_upload: false,
+            drop_receipts: Arc::new(1.into()),
+            lose_cleanup_end: None,
+        })
+        .await;
+        let exec = E2bExec::new(state.clone());
+        let script = commit_file(staging.to_str().unwrap(), target.to_str().unwrap());
+        let cleanup = format!("rm -f -- {}", shell_quote(staging.to_str().unwrap()));
+        let writer = exec.run_replacement(&script, &cleanup);
+        tokio::pin!(writer);
+        assert!(futures::poll!(&mut writer).is_pending());
+        // Do not poll the writer again until both the commit and the reserved
+        // cleanup have reached the transport.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            started.notified().await;
+            started.notified().await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"new");
+        assert!(state.execution.register_operation(None).is_err());
+        let (result, cleanup) = writer.await;
+        assert!(matches!(
+            result,
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::StopConfirmed,
+                exit_code: None,
+                ..
+            })
+        ));
+        assert_eq!(cleanup.unwrap().unwrap().exit_code, Some(0));
+        assert!(state.execution.register_operation(None).is_err());
+        server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lost_replace_fences_writes_while_cleanup_connect_returns_404() {
+        use crate::e2b::control_transport_tests::{endpoint, StreamTail};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let staging = dir.path().join("staging");
+        let reconnected = Arc::new(tokio::sync::Notify::new());
+        let (state, _, _, server) = endpoint(StreamTail::Replace {
+            staging: staging.clone(),
+            deny_upload: false,
+            drop_receipts: Arc::new(1.into()),
+            lose_cleanup_end: Some(reconnected.clone()),
+        })
+        .await;
+        let files = E2bFileSystem::new(state.clone());
+        let caller = tokio::spawn(async move {
+            files
+                .replace_file(
+                    &BackendPath(staging.display().to_string()),
+                    &BackendPath(target.display().to_string()),
+                    b"123".to_vec(),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), reconnected.notified())
+            .await
+            .unwrap();
+        assert!(state.execution.register_operation(None).is_err());
+        assert!(!caller.is_finished());
+        tokio::time::pause();
+        tokio::time::advance(crate::exec_control::CLEANUP_WAIT).await;
+        let result = tokio::time::timeout(crate::exec_control::CLEANUP_WAIT, caller)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result, Err(OperationError::ExecutionInterrupted {
+            state: ExecutionState::RunningOrCompleted, ref message, ..
+        }) if message.contains("receipt interrupted") && message.contains("failed to remove")),
+            "{result:?}"
+        );
+        assert!(state.execution.has_unconfirmed(""));
+        state.execution.confirm_shutdown();
+        server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn staging_cleanup_preserves_missing_commit_receipt() {
+        use crate::e2b::control_transport_tests::{endpoint, StreamTail};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let staging = dir.path().join("staging");
+        for lost in [1usize, 2] {
+            fs::write(&target, "old").unwrap();
+            let (state, _, _, server) = endpoint(StreamTail::Replace {
+                staging: staging.clone(),
+                deny_upload: false,
+                drop_receipts: Arc::new(lost.into()),
+                lose_cleanup_end: None,
+            })
+            .await;
+            let result = E2bFileSystem::new(state)
+                .replace_file(
+                    &BackendPath(staging.display().to_string()),
+                    &BackendPath(target.display().to_string()),
+                    b"123".to_vec(),
+                )
+                .await;
+            server.abort();
+            assert_eq!(fs::read(&target).unwrap(), b"123");
+            assert!(matches!(result, Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::StopConfirmed, exit_code: None, message, ..
+            }) if message.contains("failed to remove") == (lost == 2)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rejected_upload_preserves_missing_cleanup_receipt() {
+        use crate::e2b::control_transport_tests::{endpoint, StreamTail};
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        for lost in [0usize, 1] {
+            fs::write(&staging, "").unwrap();
+            let (state, _, _, server) = endpoint(StreamTail::Replace {
+                staging: staging.clone(),
+                deny_upload: true,
+                drop_receipts: Arc::new(lost.into()),
+                lose_cleanup_end: None,
+            })
+            .await;
+            let error = E2bFileSystem::new(state)
+                .replace_file(
+                    &BackendPath(staging.display().to_string()),
+                    &BackendPath(dir.path().join("target").display().to_string()),
+                    b"123".to_vec(),
+                )
+                .await
+                .unwrap_err();
+            server.abort();
+            assert!(!staging.exists());
+            if lost == 0 {
+                assert!(matches!(error, OperationError::PermissionDenied { .. }));
+            } else {
+                assert!(matches!(error, OperationError::ExecutionInterrupted {
+                    state: ExecutionState::StopConfirmed, exit_code: None, message, ..
+                } if message.contains("permission denied")));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_cleanup_does_not_mask_lost_upload() {
+        let error = OperationError::Transport {
+            message: "connection lost".into(),
+        };
+        assert!(matches!(
+            replacement_failure(
+                error,
+                &BackendPath("staging".into()),
+                Err(OperationError::PermissionDenied {
+                    path: "staging".into(),
+                }),
+            ),
+            OperationError::Transport { .. }
+        ));
     }
 
     #[test]

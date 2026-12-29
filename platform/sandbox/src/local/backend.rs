@@ -190,6 +190,18 @@ pub(crate) fn io_error_for_path(path: &Path, error: std::io::Error) -> Operation
         std::io::ErrorKind::NotFound => OperationError::NotFound {
             path: path.display().to_string(),
         },
+        std::io::ErrorKind::NotADirectory => OperationError::NotDirectory {
+            path: path.display().to_string(),
+        },
+        std::io::ErrorKind::InvalidInput => OperationError::InvalidPath {
+            message: error.to_string(),
+        },
+        #[cfg(unix)]
+        _ if matches!(error.raw_os_error(), Some(libc::ENAMETOOLONG | libc::ELOOP)) => {
+            OperationError::InvalidPath {
+                message: error.to_string(),
+            }
+        }
         std::io::ErrorKind::AlreadyExists => OperationError::AlreadyExists {
             path: path.display().to_string(),
         },

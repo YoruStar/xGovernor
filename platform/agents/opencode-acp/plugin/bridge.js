@@ -31,10 +31,17 @@ function workspacePath(cwd, path) {
   return name ? `./${name}` : ".";
 }
 
-class UnknownOutcome extends Error {}
+class UnknownOutcome extends Error {
+  constructor(operation, cause) {
+    super(operation + " outcome unknown", { cause });
+    this.operation = operation;
+    this.stopConfirmed = false;
+    this.cleanupConfirmed = false;
+  }
+}
 class TerminalRejected extends Error {}
 
-async function call(socket, method, params, signal, effects) {
+async function call(socket, method, params, owner, signal, effects) {
   signal?.throwIfAborted();
   const mutates = method === "fs/write_text_file" || method === "terminal/create";
   if (mutates && effects.blocked) throw effects.blocked;
@@ -65,49 +72,55 @@ async function call(socket, method, params, signal, effects) {
       // Closing this socket cannot cancel a request already forwarded to ACP.
       if (mutates) signal?.removeEventListener("abort", abort);
       sent = true;
-      stream.write(JSON.stringify({ method, params }) + "\n");
+      stream.write(JSON.stringify({ method, params, ...owner }) + "\n");
     });
   }).catch((cause) => {
-    if (sent && mutates) throw new UnknownOutcome(method + " outcome unknown", { cause });
+    if (sent && mutates) throw new UnknownOutcome(method, cause);
     throw cause;
   });
+  if ((mutates || method.startsWith("terminal/")) && frame?.error?.data?.reason === "operation_result_unknown") {
+    throw new UnknownOutcome(method);
+  }
   if (frame?.error?.message && !(mutates && frame.error.code === -32800)) {
     if (method === "terminal/wait_for_exit" && frame.error.code === -32602 &&
         ["permission_denied", "invalid_path", "not_started"].includes(frame.error.data?.reason)) {
-      throw new TerminalRejected(frame.error.message);
+      const rejection = new TerminalRejected(frame.error.message);
+      rejection.reason = frame.error.data.reason;
+      throw rejection;
     }
     throw new Error(frame.error.message);
   }
   if (!frame?.result || typeof frame.result !== "object" ||
       (method === "terminal/create" && !frame.result.terminalId)) {
-    const Failure = mutates ? UnknownOutcome : Error;
-    throw new Failure(method + " outcome unknown");
+    if (mutates) throw new UnknownOutcome(method);
+    throw new Error(method + " outcome unknown");
   }
   return frame.result;
 }
 
-function sideEffects() {
+function sideEffects(socket) {
+  let pluginId;
   let tail = Promise.resolve();
   let blocked;
-  // Reads run concurrently, but their terminals can also lose a cleanup receipt.
-  const observe = async (run) => {
-    try {
-      return await run();
-    } catch (error) {
-      if (error instanceof UnknownOutcome) blocked ??= error;
-      throw error;
+  let notification;
+  const block = (sessionId, owner, error) => {
+    if (!blocked) {
+      blocked = error;
+      const { operation, stopConfirmed, cleanupConfirmed, primaryFailure } = error;
+      notification = call(socket, "blocked", { sessionId, operation, stopConfirmed, cleanupConfirmed, primaryFailure },
+        owner)
+        .catch(() => process.exit(1));
     }
+    return notification;
   };
-  const schedule = (signal, run, mutates) => !mutates ? observe(run) : new Promise((resolve, reject) => {
+  const enqueue = (signal, run) => new Promise((resolve, reject) => {
     const cancel = () => reject(signal.reason);
-    signal?.throwIfAborted();
     signal?.addEventListener("abort", cancel, { once: true });
     tail = tail.then(async () => {
       signal?.removeEventListener("abort", cancel);
       if (signal?.aborted) return;
-      if (blocked) return reject(blocked);
       try {
-        const result = await observe(run);
+        const result = await run();
         signal?.throwIfAborted();
         resolve(result);
       } catch (error) {
@@ -115,59 +128,106 @@ function sideEffects() {
       }
     });
   });
-  return { schedule, get blocked() { return blocked; } };
+  const schedule = async (sessionId, signal, run, mutates) => {
+    if (blocked) throw blocked;
+    signal?.throwIfAborted();
+    // Register before queueing: the wrapper must hold prompt completion even
+    // between two edits, without reordering them by registration latency.
+    const start = call(socket, "tool/start", { sessionId }, { pluginId })
+      .then(({ toolId }) => ({ pluginId, toolId })).catch(() => process.exit(1));
+    const observe = async () => {
+      const owner = await start;
+      if (blocked) throw blocked;
+      try {
+        return await run(owner, error => block(sessionId, owner, error));
+      } catch (error) {
+        if (error instanceof UnknownOutcome) await block(sessionId, owner, error);
+        throw error;
+      }
+    };
+    try {
+      return await (mutates ? enqueue(signal, observe) : observe());
+    } finally {
+      const owner = await start;
+      if (!blocked) {
+        await call(socket, "tool/end", { sessionId }, owner).catch(() => process.exit(1));
+      }
+    }
+  };
+  const ready = async cwd => {
+    ({ pluginId } = await call(socket, "ready", { cwd }));
+  };
+  return { ready, schedule, get blocked() { return blocked; } };
 }
 
-function terminalMeta(status) {
+function terminalMeta(status, operation) {
   const meta = status?._meta?.["org.openeuler.xgovernor/terminal"];
   if (meta !== undefined && (meta?.stopConfirmed !== true || typeof meta.timedOut !== "boolean" ||
       !Number.isInteger(status.exitCode))) {
-    throw new UnknownOutcome("Terminal cleanup unconfirmed");
+    throw new UnknownOutcome(operation);
   }
   return meta;
 }
 
-async function terminal(rpc, signal, command, args, cwd) {
+async function terminal(rpc, signal, command, args, cwd, block) {
   let terminalId;
   let settled = false;
+  let failure;
+  let rejection;
+  const rejected = error => {
+    settled = true;
+    rejection = { operation: "terminal/wait_for_exit", code: error.reason };
+  };
+  const fail = error => {
+    if (failure) return;
+    failure = error;
+    failure.primaryFailure = rejection;
+    failure.stopConfirmed = settled;
+    // Latch and notify before any further cleanup await. Later receipts only
+    // update the local error, never the original notification.
+    block(failure);
+  };
   try {
     ({ terminalId } = await rpc("terminal/create", { command, args, cwd }, signal));
     const status = await rpc("terminal/wait_for_exit", { terminalId }, signal);
-    const meta = terminalMeta(status);
+    const meta = terminalMeta(status, "terminal/wait_for_exit");
     settled = true;
     const { output, truncated, exitStatus } = await rpc("terminal/output", { terminalId }, signal);
-    const timeout = [meta, terminalMeta(exitStatus)].find(m => m?.timedOut);
+    const timeout = [meta, terminalMeta(exitStatus, "terminal/output")].find(m => m?.timedOut);
     return { output, truncated, exitCode: status.exitCode ?? exitStatus?.exitCode, timeout };
   } catch (error) {
-    // A rejected command never started. Only the handle needs release.
-    if (error instanceof TerminalRejected) settled = true;
+    if (error instanceof TerminalRejected) rejected(error);
+    if (error instanceof UnknownOutcome) fail(error);
     throw error;
   } finally {
     if (terminalId) {
-      try {
-        await cleanup(rpc, { terminalId }, settled);
-      } catch (cause) {
-        // An aborted wait may receive the rejection only during cleanup.
-        if (!(cause instanceof TerminalRejected)) {
-          throw new UnknownOutcome("Terminal cleanup unconfirmed", { cause });
+      const id = { terminalId };
+      // Preserve the first failed step even if subsequent cleanup also fails.
+      if (!settled) {
+        try {
+          await rpc("terminal/kill", id);
+        } catch (cause) {
+          fail(new UnknownOutcome("terminal/kill", cause));
+        }
+        try {
+          terminalMeta(await rpc("terminal/wait_for_exit", id), "terminal/wait_for_exit");
+          settled = true;
+        } catch (cause) {
+          if (cause instanceof TerminalRejected) rejected(cause);
+          else fail(new UnknownOutcome("terminal/wait_for_exit", cause));
         }
       }
-    }
-  }
-}
-
-async function cleanup(rpc, id, settled) {
-  try {
-    if (!settled) {
-      // A stop request alone does not establish that the command exited.
       try {
-        await rpc("terminal/kill", id);
-      } finally {
-        terminalMeta(await rpc("terminal/wait_for_exit", id));
+        await rpc("terminal/release", id);
+        if (failure) failure.cleanupConfirmed = true;
+      } catch (cause) {
+        fail(new UnknownOutcome("terminal/release", cause));
+      }
+      if (failure) {
+        failure.stopConfirmed = settled;
+        throw failure;
       }
     }
-  } finally {
-    await rpc("terminal/release", id);
   }
 }
 
@@ -240,12 +300,12 @@ done
 exit 0
 `;
 
-async function execute(tool, args, cwd, rpc, signal, entries) {
+async function execute(tool, args, cwd, rpc, signal, entries, block) {
   const path = resolve(cwd, args.path ?? ".");
   const read = async (range = {}) => (await rpc("fs/read_text_file", { path, ...range }, signal)).content;
   const write = (content) => rpc("fs/write_text_file", { path, content }, signal);
   const run = async (command, argv, dir = cwd) => {
-    const result = await terminal(rpc, signal, command, argv, dir);
+    const result = await terminal(rpc, signal, command, argv, dir, block);
     // A timed-out probe must not drive a subsequent read or write, even on exit 0.
     if (result.timeout && tool !== "shell") {
       const start = Math.max(0, (args.offset ?? 1) - 1);
@@ -307,7 +367,7 @@ export default {
   async setup(ctx) {
     const socket = process.env.XG_OPENCODE_ACP_SOCKET;
     const cwd = process.env.XG_OPENCODE_REMOTE_ROOT ?? ctx.location.directory;
-    const effects = sideEffects();
+    const effects = sideEffects(socket);
     const configured = process.env.XGOVERNOR_AGENT_SEARCH_ENTRIES;
     let entries = Infinity;
     if (configured !== undefined) {
@@ -342,6 +402,7 @@ export default {
         editor.update(tool.id, (entry) => {
           entry.output = undefined;
           entry.execute = async (args, context) => {
+            if (effects.blocked) throw effects.blocked;
             await ctx.permission.assert({
               sessionID: context.sessionID,
               agent: context.agent,
@@ -349,8 +410,6 @@ export default {
               resources: [args.path ?? args.workdir ?? args.pattern ?? args.command ?? "."],
               source: { type: "tool", messageID: context.messageID, id: context.id },
             });
-            const rpc = (method, params, signal) =>
-              call(socket, method, { sessionId: context.sessionID, ...params }, signal, effects);
             const input = { ...args };
             for (const key of ["path", "workdir"]) {
               const local = ctx.location.directory;
@@ -358,13 +417,17 @@ export default {
                 input[key] = cwd + input[key].slice(local.length);
               }
             }
-            const run = () => execute(tool.id, input, cwd, rpc, context.signal, entries);
+            const run = (owner, block) => {
+              const rpc = (method, params, signal) =>
+                call(socket, method, { sessionId: context.sessionID, ...params }, owner, signal, effects);
+              return execute(tool.id, input, cwd, rpc, context.signal, entries, block);
+            };
             const mutates = ["edit", "write", "shell"].includes(tool.id);
-            return { content: await effects.schedule(context.signal, run, mutates) };
+            return { content: await effects.schedule(context.sessionID, context.signal, run, mutates) };
           };
         });
       }
     });
-    await call(socket, "ready", { cwd: ctx.location.directory });
+    await effects.ready(ctx.location.directory);
   },
 };

@@ -96,6 +96,12 @@ pub(super) enum StreamTail {
     PartialOutput {
         guard_exit: i32,
     },
+    Replace {
+        staging: std::path::PathBuf,
+        deny_upload: bool,
+        drop_receipts: Arc<AtomicUsize>,
+        lose_cleanup_end: Option<Arc<Notify>>,
+    },
     ObserveStop(Arc<AtomicBool>),
     Download(Arc<Notify>),
     Lease(Arc<AtomicUsize>),
@@ -135,6 +141,25 @@ pub(super) async fn endpoint(
                     let Some((path, body)) = request(&mut socket).await else {
                         return;
                     };
+                    if let StreamTail::Replace {
+                        staging,
+                        deny_upload,
+                        ..
+                    } = &tail
+                    {
+                        if path.starts_with("/files?") {
+                            if *deny_upload {
+                                socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                                return;
+                            }
+                            std::fs::write(staging, body.to_string()).unwrap();
+                            socket
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                .await
+                                .unwrap();
+                            return;
+                        }
+                    }
                     if let StreamTail::Download(release) = &tail {
                         if path.starts_with("GET /files?") {
                             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\npart").await.unwrap();
@@ -207,7 +232,12 @@ pub(super) async fn endpoint(
                     }
                     if path.ends_with("/Connect") {
                         socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-                        if let StreamTail::MissingEnd(reconnected) = &tail {
+                        if let StreamTail::MissingEnd(reconnected)
+                        | StreamTail::Replace {
+                            lose_cleanup_end: Some(reconnected),
+                            ..
+                        } = &tail
+                        {
                             reconnected.notify_one();
                         }
                         return;
@@ -339,6 +369,15 @@ pub(super) async fn endpoint(
                     processes.lock().unwrap().remove(&tag);
                     let code = status.unwrap().code().unwrap_or(-1);
                     let _ = finished.send(code);
+                    if let StreamTail::Replace { drop_receipts, .. } = &tail {
+                        // Deliver the guard End but lose the foreground exit receipt.
+                        if drop_receipts
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                        {
+                            bytes.clear();
+                        }
+                    }
                     let code = if let StreamTail::PartialOutput { guard_exit } = &tail {
                         bytes.remove(0);
                         *guard_exit
@@ -351,7 +390,15 @@ pub(super) async fn endpoint(
                     data.extend(frame(json!({"event":{"data":{"stderr":base64::engine::general_purpose::STANDARD.encode(errors)}}})));
                     let end = frame(json!({"event":{"end":{"exitCode":code}}}));
                     socket.write_all(&data).await.unwrap();
-                    if matches!(tail, StreamTail::MissingEnd(_)) {
+                    if matches!(tail, StreamTail::MissingEnd(_))
+                        || (matches!(
+                            tail,
+                            StreamTail::Replace {
+                                lose_cleanup_end: Some(_),
+                                ..
+                            }
+                        ) && args.last().unwrap().starts_with("rm -f"))
+                    {
                         return;
                     }
                     if let StreamTail::Reclaim {

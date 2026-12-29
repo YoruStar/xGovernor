@@ -18,8 +18,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod environment;
 mod operations;
 mod state;
+use environment::{Cause, Environment};
 use operations::AcpOperations;
 pub use operations::{TerminalLimits, ToolLimits};
 pub use state::{run_standalone, AcpStateTransfer, STANDALONE_TIMEOUT};
@@ -65,6 +67,7 @@ struct ActiveTurn {
 
 #[derive(Default)]
 struct AcpPermissions {
+    environment: Arc<Environment>,
     turn: StdMutex<Option<Arc<ActiveTurn>>>,
     rejected: AtomicBool,
 }
@@ -82,6 +85,9 @@ impl Permissions for AcpPermissions {
             .clone()
             .filter(|turn| turn.session == request.session_id && !turn.cancel.is_cancelled())
             .ok_or_else(Error::invalid_params)?;
+        self.environment
+            .check()
+            .map_err(|_| Error::invalid_params())?;
         let fields = request.tool_call.fields;
         let decide = |category| {
             turn.policy.decide(ToolPermission {
@@ -256,14 +262,21 @@ impl Session {
         Ok(())
     }
 
-    fn idle(&self) -> Result<OwnedMutexGuard<Client>, RuntimeError> {
-        self.client
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| RuntimeError::Conflict {
-                code: "branch_busy".into(),
-                message: "ACP session has an active operation".into(),
-            })
+    async fn idle(&self) -> Result<OwnedMutexGuard<Client>, RuntimeError> {
+        let mut client =
+            self.client
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| RuntimeError::Conflict {
+                    code: "branch_busy".into(),
+                    message: "ACP session has an active operation".into(),
+                })?;
+        let environment = &self.operations.permissions.environment;
+        if !client.alive() {
+            environment.fail(Cause::connection("session", client.terminate().await));
+        }
+        environment.check()?;
+        Ok(client)
     }
 }
 
@@ -377,6 +390,16 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
                 (response.session_id, options)
             }
         };
+        let session_id = id.clone();
+        client.on_notification(move |session, method, params| {
+            if method == crate::ENVIRONMENT_BLOCKED && session == session_id.0.as_ref() {
+                let mut cause = Cause::bridge(params);
+                if let Some(primary) = blocked_prompt_error(&params["promptError"]) {
+                    cause.primary = Some(primary);
+                }
+                permissions.environment.fail(cause);
+            }
+        });
         let mut sessions = self.sessions.lock().await;
         if sessions.contains_key(&request.runtime_id) {
             return Err(unavailable("ACP session already exists"));
@@ -401,6 +424,7 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
 
     async fn attach(&self, id: &str, context: RuntimeExecutionContext) -> Result<(), RuntimeError> {
         let session = self.session(id).await?;
+        session.operations.permissions.environment.check()?;
         if !Arc::ptr_eq(&session.operations.backend, &context.operation_backend) {
             return Err(unavailable("ACP workspace binding changed"));
         }
@@ -409,6 +433,15 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
 
     async fn check_alive(&self, id: &str) -> Result<bool, RuntimeError> {
         let session = self.session(id).await?;
+        if session
+            .operations
+            .permissions
+            .environment
+            .blocked
+            .is_cancelled()
+        {
+            return Ok(false);
+        }
         Ok(session
             .client
             .try_lock()
@@ -438,14 +471,24 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
         request: RuntimeTurnRequest,
     ) -> Result<RuntimeEventReceiver, RuntimeError> {
         let session = self.session(&request.runtime_id).await?;
-        let mut client = session.idle()?;
+        let mut client = session.idle().await?;
         if let Some(role) = request.ext.get("role_options") {
             let role = if role["selection"].is_null() {
                 self.defaults.get().unwrap_or(role)
             } else {
                 role
             };
-            if let Err(error) = session.configure(&mut client, role).await {
+            if let Err(mut error) = session.configure(&mut client, role).await {
+                let environment = &session.operations.permissions.environment;
+                if !client.alive() {
+                    environment.fail(Cause::connection(
+                        "session/set_config_option",
+                        client.terminate().await,
+                    ));
+                }
+                if let Some(failure) = environment.finish(true, true) {
+                    error = failure;
+                }
                 let (events, receiver) = mpsc::channel(1);
                 let _ = events
                     .send(RuntimeEvent::Failed {
@@ -457,6 +500,8 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
                 return Ok(receiver);
             }
         }
+        let permissions = &session.operations.permissions;
+        permissions.environment.check()?;
         let policy = ToolPolicyContext::from_turn(&request)?;
         let turn = Arc::new(ActiveTurn {
             policy,
@@ -465,13 +510,19 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             cancel: CancellationToken::new(),
             terminals: Mutex::default(),
         });
-        session
+        if session
             .operations
             .backend
             .begin_turn(&turn.id)
             .await
-            .map_err(unavailable)?;
-        let permissions = &session.operations.permissions;
+            .is_err()
+        {
+            permissions
+                .environment
+                .fail(Cause::unknown("turn", "begin"));
+            client.terminate().await;
+            permissions.environment.check()?;
+        }
         permissions.rejected.store(false, Ordering::Release);
         *permissions.turn.lock().unwrap() = Some(turn.clone());
         // A slow event consumer must never stall ACP callbacks or cancellation.
@@ -506,7 +557,7 @@ impl<A: AcpAgent> AgentRuntime for AcpRuntime<A> {
             .agent
             .state_transfer()
             .ok_or_else(|| unsupported_state("state_export"))?;
-        let mut client = session.idle()?;
+        let mut client = session.idle().await?;
         let state = transfer
             .export(&session.launch, &mut client, &session.id)
             .await?;
@@ -594,6 +645,24 @@ impl TurnUpdates {
     }
 }
 
+// Reconstruct the diagnosis only from typed, non-textual fields. A bridge
+// notification cannot supply a raw model message or provider request ID.
+fn blocked_prompt_error(data: &Value) -> Option<Value> {
+    let rpc = i32::try_from(data["rpcCode"].as_i64()?).ok()?;
+    let model = ModelError {
+        status: data["httpStatus"].as_u64(),
+        timeout: data["timedOut"].as_bool().unwrap_or(false),
+        retryable: data["retryable"].as_bool(),
+        request: None,
+    };
+    let error = Error::new(rpc, "prompt failed");
+    let failure = crate::adapters::prompt_failure(model, &error, std::convert::identity);
+    Some(
+        serde_json::json!({"operation":"session/prompt", "code":failure.code,
+        "message":failure.message, "details":failure.details}),
+    )
+}
+
 async fn run_turn(
     session: Arc<Session>,
     mut client: OwnedMutexGuard<Client>,
@@ -602,28 +671,71 @@ async fn run_turn(
     events: mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     let mut updates = TurnUpdates::default();
-    let reply = client
-        .prompt(
+    let permissions = &session.operations.permissions;
+    let environment = &permissions.environment;
+    let reply = tokio::select! {
+        biased;
+        _ = environment.blocked.cancelled() => Err(crate::Error::Protocol("ACP environment blocked")),
+        reply = client.prompt(
             PromptRequest::new(session.id.clone(), vec![input.into()]),
             &turn.cancel,
             |notice| updates.record(notice.update, &events),
-        )
-        .await;
+        ) => reply,
+    };
     updates.trace.end_text();
     let backend = &session.operations.backend;
     let cancelled = turn.cancel.is_cancelled();
     let grace = client.cancel_grace;
-    let mut settled = client.unsettled_effects == 0;
-    if cancelled || reply.is_err() {
-        let cancel = tokio::time::timeout(grace, backend.cancel_turn(&turn.id)).await;
-        settled &= matches!(cancel, Ok(Ok(())));
+    let prompt_replied = !environment.blocked.is_cancelled()
+        && matches!(reply, Ok(_) | Err(crate::Error::Rpc { .. }));
+    let mut settled = client.unsettled_effects.is_empty();
+    if let Some((_, operation)) = client.unsettled_effects.first() {
+        environment.fail(Cause::unknown(operation, "receipt"));
     }
-    settled &= turn.finish_terminals(backend.as_ref()).await;
+    if let Err(
+        crate::Error::Connection {
+            cleanup_confirmed, ..
+        }
+        | crate::Error::Timeout {
+            cleanup_confirmed, ..
+        },
+    ) = &reply
+    {
+        environment.fail(Cause::connection(
+            "session/prompt",
+            *cleanup_confirmed && !cancelled,
+        ));
+    }
+    let blocked = environment.blocked.is_cancelled();
+    if blocked {
+        settled &= turn.block(backend.as_ref()).is_ok();
+        settled &= client.terminate().await;
+    }
+    if turn.cancel.is_cancelled() || reply.is_err() {
+        let cancel = tokio::time::timeout(grace, backend.cancel_turn(&turn.id)).await;
+        if !matches!(cancel, Ok(Ok(()))) {
+            environment.fail(Cause::unknown("turn", "cancel"));
+            settled = false;
+        }
+    }
+    if !matches!(
+        tokio::time::timeout(grace, turn.finish_terminals()).await,
+        Ok(true)
+    ) {
+        environment.fail(Cause::unknown("terminal", "cleanup"));
+        settled = false;
+    }
     let finish = tokio::time::timeout(grace, backend.finish_turn(&turn.id)).await;
-    settled &= matches!(finish, Ok(Ok(())));
-    let _ = session.operations.permissions.turn.lock().unwrap().take();
-    if !settled {
-        client.terminate().await;
+    if !matches!(finish, Ok(Ok(()))) {
+        environment.fail(Cause::unknown("turn", "finish"));
+        settled = false;
+    }
+    let _ = permissions.turn.lock().unwrap().take();
+    if cancelled && reply.is_err() {
+        environment.fail(Cause::unknown("session/prompt", "cancel"));
+    }
+    if !blocked && environment.blocked.is_cancelled() {
+        settled &= client.terminate().await;
     }
     let text = updates.text;
     if !text.is_empty() {
@@ -633,16 +745,9 @@ async fn run_turn(
             delta: text,
         });
     }
-    let policy_rejected = settled
-        && !cancelled
-        && session
-            .operations
-            .permissions
-            .rejected
-            .load(Ordering::Acquire);
-    drop(client);
+    let policy_rejected = settled && !cancelled && permissions.rejected.load(Ordering::Acquire);
     let mut details = serde_json::json!({});
-    let ((usage, complete), mut outcome, message) = match reply {
+    let ((usage, complete), outcome, message) = match reply {
         Ok(response) => (
             (session.reported_usage)(&response).unwrap_or_default(),
             crate::prompt_outcome(&response, cancelled, policy_rejected),
@@ -675,19 +780,31 @@ async fn run_turn(
             payload: serde_json::json!({"kind":"usage_observation","status":"incomplete"}),
         });
     }
-    if !settled || (cancelled && outcome.is_err()) {
-        outcome = Err("operation_result_unknown");
+    let mut failure = environment.finish(settled, complete);
+    // An uncertain cleanup prevents replay. Keep the already sanitized prompt
+    // diagnosis independently of the environment's stop and cleanup receipts.
+    if let (true, Some(error), Err(code)) = (prompt_replied, &mut failure, &outcome) {
+        error.details["primary_failure"] = serde_json::json!({
+            "operation":"session/prompt", "code":code, "message":message, "details":details
+        });
     }
-    let trace_complete =
-        matches!(outcome, Ok(RuntimeTurnOutcome::Complete)) && !updates.missing_tool_start;
+    drop(client);
+    let trace_complete = failure.is_none()
+        && matches!(outcome, Ok(RuntimeTurnOutcome::Complete))
+        && !updates.missing_tool_start;
     let trace = Some(updates.trace.finish(trace_complete));
-    let event = match outcome {
-        Ok(outcome) => RuntimeEvent::Completed {
+    let event = match (failure, outcome) {
+        (Some(error), _) => RuntimeEvent::Failed {
+            error,
+            usage,
+            trace,
+        },
+        (None, Ok(outcome)) => RuntimeEvent::Completed {
             outcome,
             usage,
             trace,
         },
-        Err(code) => RuntimeEvent::Failed {
+        (None, Err(code)) => RuntimeEvent::Failed {
             error: RuntimeFailure {
                 code: code.into(),
                 message,

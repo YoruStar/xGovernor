@@ -66,8 +66,9 @@ pub struct Wire {
     stdout: BufReader<ChildStdout>,
     stderr: Option<Stderr>,
     partial: Vec<u8>,
-    incoming: VecDeque<Result<Value, Error>>,
-    stdout_ended: bool,
+    incoming: VecDeque<Message>,
+    disconnected: bool,
+    pub(crate) notification: Option<crate::NotificationHandler>,
     pending: Option<u64>,
     next_id: u64,
     pub request_timeout: Option<Duration>,
@@ -124,7 +125,8 @@ impl Wire {
             stderr,
             partial: Vec::new(),
             incoming: VecDeque::new(),
-            stdout_ended: false,
+            disconnected: false,
+            notification: None,
             pending: None,
             next_id: 0,
             request_timeout: None,
@@ -188,38 +190,91 @@ impl Wire {
     }
 
     async fn write(&mut self, message: &Value) -> Result<(), Error> {
+        if self.disconnected {
+            return Err(Error::Protocol("ACP write failed"));
+        }
         let mut line = serde_json::to_vec(message)
             .map_err(|_| Error::Protocol("could not encode ACP message"))?;
         line.push(b'\n');
-        let write = self.stdin.write_all(&line);
-        tokio::pin!(write);
+        let mut remaining = line.as_slice();
         loop {
             tokio::select! {
                 biased;
-                result = &mut write => return result.map_err(|_| Error::Protocol("ACP write failed")),
-                // Drain stdout while sending large callback responses over stdin.
-                message = Self::read_message(&mut self.stdout, &mut self.partial), if !self.stdout_ended => {
-                    self.stdout_ended = message.is_err();
-                    self.incoming.push_back(message);
+                result = self.stdin.write_all_buf(&mut remaining) => {
+                    if result.is_err() {
+                        let _ = self.disconnect();
+                        return Err(Error::Protocol("ACP write failed"));
+                    }
+                    return Ok(());
+                }
+                _ = self.process.wait() => {
+                    let _ = self.disconnect();
+                    return Err(Error::Protocol("ACP write failed"));
+                }
+                // A large callback response can fill stdin while the peer is
+                // sending notifications. Observe each frame once, in input order.
+                frame = Self::read_message(&mut self.stdout, &mut self.partial) => {
+                    self.accept_read(frame)?;
                 }
             }
         }
     }
 
-    async fn read(&mut self) -> Result<Value, Error> {
-        if let Some(message) = self.incoming.pop_front() {
-            return message;
+    fn accept_read(&mut self, frame: Result<Value, Error>) -> Result<(), Error> {
+        frame
+            .and_then(|value| self.receive(value))
+            .inspect_err(|_| {
+                // A malformed frame can share a pipe read with a final notification.
+                // Preserve the first error and observe only the already buffered tail.
+                let _ = self.disconnect();
+            })
+    }
+
+    fn receive(&mut self, frame: Value) -> Result<(), Error> {
+        let message = Self::classify(frame, self.pending)?;
+        if matches!(message, Message::Result(_))
+            && self
+                .incoming
+                .iter()
+                .any(|m| matches!(m, Message::Result(_)))
+        {
+            return Err(Error::Protocol("duplicate ACP response"));
         }
-        tokio::select! {
-            biased;
-            frame = Self::read_message(&mut self.stdout, &mut self.partial) => return frame,
-            _ = self.process.wait() => {}
+        let notice = match &message {
+            Message::Update(params) => Some((schema::CLIENT_METHOD_NAMES.session_update, params)),
+            Message::Notification { method, params } => Some((method.as_str(), params)),
+            _ => None,
+        };
+        if let (Some((method, params)), Some(handler)) = (notice, &mut self.notification) {
+            if let Some(session) = params["sessionId"].as_str() {
+                handler(session, method, params);
+            }
         }
-        tokio::select! {
-            biased;
-            frame = Self::read_message(&mut self.stdout, &mut self.partial) => frame,
-            _ = std::future::ready(()) => Err(Error::Protocol("ACP process exited")),
+        self.incoming.push_back(message);
+        Ok(())
+    }
+
+    // The reactor may not have observed the last pipe write yet. Consume bytes
+    // already in the nonblocking pipe, without waiting for inherited writers.
+    fn disconnect(&mut self) -> Result<(), Error> {
+        use std::{io::Read, os::fd::AsFd};
+
+        self.disconnected = true;
+        let mut bytes = std::mem::take(&mut self.partial);
+        bytes.extend_from_slice(self.stdout.buffer());
+        if let Ok(fd) = self.stdout.get_ref().as_fd().try_clone_to_owned() {
+            let _ = std::fs::File::from(fd).read_to_end(&mut bytes);
         }
+        let mut first_error = None;
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            if line.ends_with(b"\n") {
+                // Keep looking for complete notices even after a malformed frame.
+                if let Err(error) = Self::decode_frame(line).and_then(|frame| self.receive(frame)) {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     async fn read_message(
@@ -239,15 +294,20 @@ impl Wire {
             partial.extend_from_slice(&available[..length]);
             stdout.consume(length);
             if newline.is_some() {
-                let parsed: Value = serde_json::from_slice(partial)
-                    .map_err(|_| Error::Protocol("invalid ACP JSON-RPC frame"))?;
+                let frame = Self::decode_frame(partial);
                 partial.clear();
-                if parsed["jsonrpc"] != "2.0" {
-                    return Err(Error::Protocol("unsupported ACP JSON-RPC envelope"));
-                }
-                return Ok(parsed);
+                return frame;
             }
         }
+    }
+
+    fn decode_frame(line: &[u8]) -> Result<Value, Error> {
+        let parsed: Value = serde_json::from_slice(line)
+            .map_err(|_| Error::Protocol("invalid ACP JSON-RPC frame"))?;
+        if parsed["jsonrpc"] != "2.0" {
+            return Err(Error::Protocol("unsupported ACP JSON-RPC envelope"));
+        }
+        Ok(parsed)
     }
 
     pub async fn request(&mut self, method: &str, params: impl Serialize) -> Result<u64, Error> {
@@ -283,10 +343,30 @@ impl Wire {
     }
 
     pub async fn next(&mut self, request: u64) -> Result<Message, Error> {
-        let mut frame = self.read().await?;
-        let Some(method) = frame["method"].as_str().map(str::to_owned) else {
-            if self.pending != Some(request)
-                || frame["id"] != request
+        if !self.disconnected && self.incoming.is_empty() {
+            tokio::select! {
+                biased;
+                frame = Self::read_message(&mut self.stdout, &mut self.partial) => self.accept_read(frame)?,
+                _ = self.process.wait() => self.disconnect()?,
+            }
+        }
+        let message = self
+            .incoming
+            .pop_front()
+            .ok_or(Error::Protocol("ACP process exited"))?;
+        if matches!(message, Message::Result(_)) {
+            if self.pending != Some(request) {
+                return Err(Error::Protocol("unexpected ACP response"));
+            }
+            self.pending = None;
+        }
+        Ok(message)
+    }
+
+    fn classify(mut frame: Value, pending: Option<u64>) -> Result<Message, Error> {
+        if frame.get("method").is_none() {
+            if pending.is_none()
+                || frame["id"].as_u64() != pending
                 || frame.get("result").is_some() == frame.get("error").is_some()
             {
                 return Err(Error::Protocol("unexpected ACP response"));
@@ -295,9 +375,20 @@ impl Wire {
                 Some(value) => Ok(value),
                 None => Err(crate::decode(frame["error"].take())?),
             };
-            self.pending = None;
             return Ok(Message::Result(response));
-        };
+        }
+        if frame.get("result").is_some()
+            || frame.get("error").is_some()
+            || frame
+                .get("params")
+                .is_some_and(|v| !v.is_object() && !v.is_array())
+        {
+            return Err(Error::Protocol("invalid ACP request envelope"));
+        }
+        let method = frame["method"]
+            .as_str()
+            .ok_or(Error::Protocol("invalid ACP method"))?
+            .to_owned();
         let params = frame["params"].take();
         let id = frame.as_object_mut().unwrap().remove("id");
         match id {
@@ -396,5 +487,167 @@ impl Stderr {
 impl Drop for Stderr {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn broken_reply_stops_on_stdout_eof_while_child_keeps_stdin_open() {
+        let mut child = Command::new("sh");
+        child.args([
+            "-c",
+            r#"
+            read -r prompt
+            echo '{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{}}'
+            echo '{"jsonrpc":"2.0","method":"_notice","params":{"sessionId":"s"}}'
+            exec 1>&-
+            exec sleep 30
+        "#,
+        ]);
+        let mut wire = Wire::spawn(&mut child, None).unwrap();
+        let (send, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        wire.notification = Some(Box::new(move |_, method, _| {
+            send.send(method.to_owned()).unwrap()
+        }));
+        let id = wire.request("session/prompt", json!({})).await.unwrap();
+        assert!(matches!(wire.next(id).await, Ok(Message::Request { .. })));
+        let reply = wire.respond(json!(7), Ok(json!({"content":"x".repeat(4 * 1024 * 1024)})));
+        assert!(matches!(
+            timeout(Duration::from_secs(5), reply).await,
+            Ok(Err(Error::Protocol(_)))
+        ));
+        assert_eq!(notices.try_recv().unwrap(), "_notice");
+        assert!(wire.terminate().await);
+    }
+
+    #[tokio::test]
+    async fn invalid_frame_preserves_error_and_buffered_notices_during_reads_and_writes() {
+        for writing in [false, true] {
+            for (bad, expected) in [
+                ("{", "invalid ACP JSON-RPC frame"),
+                (
+                    r#"{"jsonrpc":"2.0","method":"_bad","result":{}}"#,
+                    "invalid ACP request envelope",
+                ),
+            ] {
+                let mut child = Command::new("python3");
+                child.args(["-c", r#"
+import os, sys, time
+sys.stdin.readline()
+if sys.argv[1] == "write":
+    print('{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{}}', flush=True)
+    assert sys.stdin.read(1) == "{"
+os.write(1, (sys.argv[2] + '\n{"jsonrpc":"2.0","method":"_notice","params":{"sessionId":"s"}}\n{').encode())
+time.sleep(30)
+"#, if writing {"write"} else {"read"}, bad]);
+                let mut wire = Wire::spawn(&mut child, None).unwrap();
+                let (send, mut notices) = tokio::sync::mpsc::unbounded_channel();
+                wire.notification = Some(Box::new(move |_, method, _| {
+                    send.send(method.to_owned()).unwrap()
+                }));
+                let id = wire.request("session/prompt", json!({})).await.unwrap();
+                let result = timeout(Duration::from_secs(5), async {
+                    if writing {
+                        assert!(matches!(wire.next(id).await?, Message::Request { .. }));
+                        wire.respond(json!(7), Ok(json!({"content":"x".repeat(4 * 1024 * 1024)})))
+                            .await
+                    } else {
+                        wire.next(id).await.map(drop)
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(matches!(result, Err(Error::Protocol(reason)) if reason == expected));
+                assert_eq!(notices.try_recv().unwrap(), "_notice");
+                assert!(notices.try_recv().is_err());
+                assert!(wire.terminate().await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_notifications_cannot_update_or_cancel() {
+        for method in ["session/update", "$/cancel_request"] {
+            let mut child = Command::new("sh");
+            child.args(["-c", "read -r prompt; echo \"$1\"", "fixture",
+                &json!({"jsonrpc":"2.0","method":method,"params":{"sessionId":"s","requestId":7},"result":{}}).to_string()]);
+            let mut wire = Wire::spawn(&mut child, None).unwrap();
+            wire.notification = Some(Box::new(|_, _, _| panic!("invalid notification")));
+            let id = wire.request("session/prompt", json!({})).await.unwrap();
+            assert!(matches!(wire.next(id).await, Err(Error::Protocol(_))));
+            assert!(wire.terminate().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_reply_delivers_buffered_session_notifications_in_order() {
+        let mut child = Command::new("sh");
+        child.args([
+            "-c",
+            r#"
+            read -r prompt
+            echo '{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{}}'
+            read -r sync
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s"}}'
+            echo '{"jsonrpc":"2.0","id":3,"method":"_request","params":{"sessionId":"s"}}'
+            echo '{"jsonrpc":"2.0","method":"_invalid","result":{},"params":{"sessionId":"s"}}'
+            echo '{"jsonrpc":"2.0","method":"_notice","params":{"sessionId":"s"}}'
+        "#,
+        ]);
+        let mut wire = Wire::spawn(&mut child, None).unwrap();
+        let (send, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        wire.notification = Some(Box::new(move |session, method, _| {
+            assert_eq!(session, "s");
+            send.send(method.to_owned()).unwrap();
+        }));
+        let request = wire.request("session/prompt", json!({})).await.unwrap();
+        let Message::Request { id, .. } = wire.next(request).await.unwrap() else {
+            panic!("missing callback");
+        };
+        wire.notify("_sync", json!({})).await.unwrap();
+        // Keep the current-thread reactor off the pipe until the first reply
+        // hits EPIPE, as happens when the child exits during serialization.
+        let start = std::time::Instant::now();
+        while wire.process().try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(
+            wire.respond(id, Ok(json!({}))).await,
+            Err(Error::Protocol("ACP write failed"))
+        ));
+        assert_eq!(notices.try_recv().unwrap(), "session/update");
+        assert_eq!(notices.try_recv().unwrap(), "_notice");
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn broken_reply_does_not_wait_for_an_unfinished_frame() {
+        let mut child = Command::new("sh");
+        child.args([
+            "-c",
+            r#"
+            read -r prompt
+            exec 0<&-
+            echo '{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{}}'
+            printf '{'
+            exec sleep 30
+        "#,
+        ]);
+        let mut wire = Wire::spawn(&mut child, None).unwrap();
+        wire.notification = Some(Box::new(|_, _, _| panic!("incomplete notification")));
+        let request = wire.request("session/prompt", json!({})).await.unwrap();
+        let Message::Request { id, .. } = wire.next(request).await.unwrap() else {
+            panic!("missing callback");
+        };
+        let result = timeout(Duration::from_secs(2), wire.respond(id, Ok(json!({})))).await;
+        assert!(matches!(
+            result,
+            Ok(Err(Error::Protocol("ACP write failed")))
+        ));
+        assert!(wire.terminate().await);
     }
 }

@@ -174,8 +174,29 @@ impl CommandControl {
         &self,
         context: Option<OperationContext>,
     ) -> Result<Arc<Flight>, OperationError> {
+        self.register(context, false)
+    }
+
+    /// Reserve the last cleanup and close admission in the same critical section.
+    pub(crate) fn register_final_cleanup(
+        &self,
+        context: Option<OperationContext>,
+    ) -> Result<Arc<Flight>, OperationError> {
+        self.register(context, true)
+    }
+
+    fn register(
+        &self,
+        context: Option<OperationContext>,
+        close: bool,
+    ) -> Result<Arc<Flight>, OperationError> {
         let mut state = self.state.lock().unwrap();
-        Self::check(&state, context.as_ref()).map_err(classify_before_dispatch)?;
+        let admission = Self::check(&state, context.as_ref());
+        if close {
+            state.closed = true;
+            self.interrupted.notify_waiters();
+        }
+        admission.map_err(classify_before_dispatch)?;
         let flight = Flight::new(context.unwrap_or_else(|| OperationContext {
             turn_id: String::new(),
             operation_id: uuid::Uuid::new_v4().to_string(),
@@ -184,6 +205,27 @@ impl CommandControl {
             .flights
             .insert(flight.tag.clone(), (flight.clone(), FlightState::Running));
         Ok(flight)
+    }
+
+    /// Retire a stopped operation with a missing result. No caller may
+    /// observe the old registration gone before cleanup owns its place.
+    pub(crate) fn handoff_to_final_cleanup(&self, flight: &Flight) -> Option<Arc<Flight>> {
+        let mut state = self.state.lock().unwrap();
+        let (_, status) = state.flights.remove(&flight.tag)?;
+        let allowed = !flight.is_stopping()
+            && status == FlightState::Running
+            && Self::available(&state).is_ok();
+        state.closed = true;
+        self.interrupted.notify_waiters();
+        self.changed.notify_waiters();
+        if !allowed {
+            return None;
+        }
+        let cleanup = Flight::new(flight.context.clone());
+        state
+            .flights
+            .insert(cleanup.tag.clone(), (cleanup.clone(), FlightState::Running));
+        Some(cleanup)
     }
 
     pub(crate) fn complete(&self, flight: &Flight, confirmed: bool) {

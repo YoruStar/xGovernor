@@ -499,3 +499,275 @@ fn plugin_orders_requests_across_abort_and_disconnect() {
         .unwrap();
     assert!(status.success());
 }
+
+#[tokio::test]
+async fn wrapper_forwards_blocked_before_prompt_completion() {
+    wrapper_prompt("blocked_first").await;
+}
+
+#[tokio::test]
+async fn wrapper_drains_blocked_when_callback_write_breaks() {
+    wrapper_prompt("exit_during_reply").await;
+    wrapper_prompt("blocked_during_reply").await;
+}
+
+#[tokio::test]
+async fn wrapper_holds_early_prompt_completion_until_tool_settlement() {
+    wrapper_prompt("result_first").await;
+    wrapper_prompt("exit_after_block").await;
+    wrapper_prompt("exit_without_end").await;
+    wrapper_prompt("success").await;
+}
+
+#[tokio::test]
+async fn wrapper_settles_registered_tools_on_invalid_child_frames() {
+    for order in ["partial_stdout", "bad_json", "blocked_then_partial"] {
+        wrapper_prompt(order).await;
+    }
+}
+
+#[tokio::test]
+async fn wrapper_does_not_wait_for_inherited_pipes_or_partial_sockets() {
+    wrapper_prompt("inherited").await;
+    wrapper_prompt("partial_socket_success").await;
+}
+
+#[tokio::test]
+async fn wrapper_checks_plugin_and_tool_ownership_before_dispatch() {
+    wrapper_prompt("replace").await;
+    wrapper_prompt("wrong_owner").await;
+}
+
+#[tokio::test]
+async fn wrapper_rejects_direct_mutations_but_allows_read_and_permission() {
+    wrapper_prompt("direct").await;
+}
+
+#[tokio::test]
+async fn wrapper_reports_incomplete_frame_after_clean_exit_with_inherited_stdout() {
+    wrapper_prompt("half_exit").await;
+}
+
+#[tokio::test]
+async fn wrapper_keeps_sanitized_held_model_error_on_block_and_disconnect() {
+    wrapper_prompt("model_block").await;
+    wrapper_prompt("model_exit").await;
+}
+
+async fn wrapper_prompt(order: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let executable = root.path().join("opencode");
+    std::fs::write(
+        &executable,
+        r#"#!/usr/bin/env python3
+import json, os, select, socket, subprocess, sys
+
+order = os.environ["ORDER"]
+owner = {}
+def plugin(method, *, identity=None, **params):
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.connect(os.environ["XG_OPENCODE_ACP_SOCKET"])
+        frame = dict(method=method, params=params, **(owner if identity is None else identity))
+        stream.sendall((json.dumps(frame) + "\n").encode())
+        if method == "blocked":
+            if order == "blocked_then_partial":
+                os.write(1, b'{')
+                os._exit(1)
+            if order in ("exit_after_block", "exit_during_reply"):
+                os._exit(1)
+        response = json.loads(stream.recv(4096))
+        if identity is not None:
+            assert "error" in response
+            return
+        return response["result"]
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {"protocolVersion": 1}
+    elif request["method"] == "session/new":
+        cwd = request["params"]["cwd"]
+        owner.update(plugin("ready", cwd=cwd))
+        result = {"sessionId": "fixture"}
+    elif request["method"] == "session/prompt":
+        if order == "wrong_owner":
+            old = owner.copy()
+            owner.update(plugin("ready", cwd=cwd))
+            plugin("tool/start", sessionId="fixture", identity=old)
+        owner.update(plugin("tool/start", sessionId="fixture"))
+        if order == "wrong_owner":
+            for invalid in [old | {"toolId":owner["toolId"]}, owner | {"toolId":"foreign"}, {}]:
+                plugin("terminal/create", identity=invalid, sessionId="fixture", command="true")
+                plugin("tool/end", identity=invalid, sessionId="fixture")
+        if order == "direct":
+            def direct(method, **params):
+                print(json.dumps(dict(jsonrpc="2.0", id=method, method=method,
+                                     params=dict(sessionId="fixture", **params))), flush=True)
+                response = json.loads(sys.stdin.readline())
+                assert response["id"] == method
+                return response
+            path = os.path.join(cwd, "original")
+            with open(path, "w") as f:
+                f.write("original")
+            for method, args in [
+                ("fs/write_text_file", dict(path=path, content="changed")),
+                ("terminal/create", dict(command="true", cwd=cwd)),
+                ("terminal/kill", dict(terminalId="0")),
+                ("terminal/release", dict(terminalId="0")),
+            ]:
+                assert "error" in direct(method, **args)
+            assert direct("fs/read_text_file", path=path)["result"]["content"] == "original"
+            assert "result" in direct("session/request_permission",
+                toolCall=dict(toolCallId="read", kind="read", title="read"),
+                options=[dict(optionId="ok", kind="allow_once", name="allow")])
+        if order == "half_exit":
+            # Retain stdout until the wrapper closes its pipe to the child.
+            subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"])
+            os.write(1, b'{')
+            os._exit(0)
+        if order == "replace":
+            plugin("ready", cwd=cwd)
+            raise AssertionError("new plugin admitted with an unsettled tool")
+        if order in ("inherited", "partial_socket_success"):
+            partial = socket.socket(socket.AF_UNIX)
+            partial.connect(os.environ["XG_OPENCODE_ACP_SOCKET"])
+            partial.sendall(b'{')
+            if order == "inherited":
+                subprocess.Popen(["sleep", "30"], pass_fds=(partial.fileno(),))
+                os._exit(1)
+        if order in ("partial_stdout", "bad_json"):
+            os.write(1, b'{' if order == "partial_stdout" else b'{bad}\n')
+            if order == "partial_stdout":
+                os._exit(1)
+            continue
+        if os.environ["ORDER"] in ("exit_during_reply", "blocked_during_reply"):
+            path = os.path.join(os.path.dirname(__file__), "large")
+            with open(path, "w") as f:
+                f.write("a" * (4 * 1024 * 1024))
+            print(json.dumps(dict(jsonrpc="2.0", id="read", method="fs/read_text_file",
+                                  params=dict(sessionId="fixture", path=path))), flush=True)
+            # Leave the pipe full while reporting the failed operation.
+            assert select.select([sys.stdin], [], [], 4)[0]
+        elif os.environ["ORDER"] != "blocked_first":
+            if order in ("model_block", "model_exit"):
+                error = dict(code=-32000, message="private-diagnostic", data=dict(
+                    statusCode=503, isRetryable=True, requestId="sk-private-diagnostic",
+                    responseHeaders={"authorization":"private-diagnostic"}))
+                print(json.dumps(dict(jsonrpc="2.0", id=request["id"], error=error)), flush=True)
+            else:
+                print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result={"stopReason":"end_turn"})), flush=True)
+            # Round-trip a callback on the same pipe to prove the wrapper has
+            # consumed the completion before the plugin sends its final message.
+            print(json.dumps(dict(jsonrpc="2.0", id="sync", method="_sync", params={})), flush=True)
+            assert json.loads(sys.stdin.readline())["id"] == "sync"
+            if order in ("exit_without_end", "model_exit"):
+                os._exit(0)
+            if order in ("success", "partial_socket_success", "wrong_owner", "direct"):
+                plugin("tool/end", sessionId="fixture")
+                continue
+        plugin("blocked", sessionId="fixture", operation="terminal/create",
+               stopConfirmed=False, cleanupConfirmed=False)
+        continue
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xg-opencode-acp"));
+    command
+        .env("OPENCODE_EXECUTABLE", executable)
+        .env("ORDER", order);
+    if order == "half_exit" {
+        use tokio::io::AsyncWriteExt;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (id, method, params) in [
+                (1, "initialize", json!({})),
+                (2, "session/new", json!({"cwd":root.path()})),
+                (3, "session/prompt", json!({"sessionId":"fixture"})),
+            ] {
+                let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+                input
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let response: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                if id == 3 {
+                    assert_eq!(response["method"], platform_agent_acp::ENVIRONMENT_BLOCKED);
+                    assert_eq!(response["params"]["operation"], "bridge");
+                } else {
+                    assert_eq!(response["id"], id);
+                }
+            }
+            let output = child.wait_with_output().await.unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete OpenCode frame"));
+        })
+        .await
+        .unwrap();
+        return;
+    }
+    let host = Arc::new(Host::default());
+    let mut client = Fixture::connect(&mut command, host.clone()).await;
+    let session = new_session(&mut client, root.path()).await;
+    let (send, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    client.on_notification(move |id, method, params| {
+        send.send((id.to_string(), method.to_string(), params.clone()))
+            .unwrap();
+    });
+    let prompt = PromptRequest::new(session, vec!["run".into()]);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.prompt(prompt, &CancellationToken::new(), |_| {}),
+    )
+    .await
+    .unwrap();
+    if order == "direct" {
+        assert_eq!(*host.files.lock().unwrap(), ["read"]);
+        assert_eq!(*host.kinds.lock().unwrap(), [ToolKind::Read]);
+        assert!(host.terminals.lock().unwrap().is_empty());
+        assert!(host.lifecycle.lock().unwrap().is_empty());
+    }
+    if matches!(
+        order,
+        "success" | "partial_socket_success" | "wrong_owner" | "direct"
+    ) {
+        assert_eq!(result.unwrap().stop_reason, StopReason::EndTurn);
+        assert!(notices.try_recv().is_err());
+        return;
+    }
+    assert!(result.is_err());
+    let (id, method, params) = notices.try_recv().unwrap();
+    assert_eq!(id, "fixture");
+    assert_eq!(method, platform_agent_acp::ENVIRONMENT_BLOCKED);
+    if matches!(order, "model_block" | "model_exit") {
+        assert_eq!(
+            params["promptError"],
+            json!({"rpcCode":-32000, "httpStatus":503,
+            "timedOut":false, "retryable":true})
+        );
+        assert!(!params.to_string().contains("private-diagnostic"));
+    }
+    let expected = if matches!(
+        order,
+        "model_exit" | "exit_without_end" | "bad_json" | "partial_stdout" | "inherited" | "replace"
+    ) {
+        "bridge"
+    } else {
+        "terminal/create"
+    };
+    assert_eq!(params["operation"], expected);
+    assert_eq!(params["stopConfirmed"], false);
+    assert_eq!(params["cleanupConfirmed"], false);
+    assert!(notices.try_recv().is_err());
+}

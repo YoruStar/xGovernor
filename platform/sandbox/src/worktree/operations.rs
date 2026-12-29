@@ -563,8 +563,11 @@ impl OperationFileSystem for WorktreeOperations {
         &self,
         mut request: WriteBytesRequest,
     ) -> Result<WriteBytesOutcome, OperationError> {
-        let _lease = self.write_lease(libc::LOCK_EX).await?;
-        request.path = self.path(&request.path)?;
+        let _lease = self
+            .write_lease(libc::LOCK_EX)
+            .await
+            .map_err(classify_before_dispatch)?;
+        request.path = self.path(&request.path).map_err(classify_before_dispatch)?;
         self.local.files().write_bytes(request).await
     }
 
@@ -727,6 +730,71 @@ impl OperationBackend for WorktreeOperations {
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_queued_write_never_dispatches_and_backend_remains_usable() {
+        use platform_contracts_operation::{capability::filesystem::WriteMode, OperationContext};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let backend = WorktreeOperations::new(root.clone(), root.clone(), None).unwrap();
+        let path = root.join("file");
+        std::fs::write(&path, b"old").unwrap();
+        let write = |turn: &str| {
+            OPERATION_CONTEXT.scope(
+                OperationContext {
+                    turn_id: turn.into(),
+                    operation_id: "write".into(),
+                },
+                backend.files().write_bytes(WriteBytesRequest {
+                    path: BackendPath(path.display().to_string()),
+                    content: b"new".to_vec(),
+                    mode: WriteMode::AtomicOverwrite,
+                }),
+            )
+        };
+        backend.begin_turn("first").await.unwrap();
+        let lease = backend.write_lease(libc::LOCK_EX).await.unwrap();
+        let queued = write("first");
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        backend.cancel_turn("first").await.unwrap();
+        assert!(matches!(
+            queued.await,
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::NotStarted,
+                ..
+            })
+        ));
+        drop(lease);
+        backend.finish_turn("first").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        backend.begin_turn("next").await.unwrap();
+        write("next").await.unwrap();
+        backend.finish_turn("next").await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn invalid_write_path_does_not_block_following_write() {
+        use platform_contracts_operation::capability::filesystem::WriteMode;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let backend = WorktreeOperations::new(root.clone(), root.clone(), None).unwrap();
+        let write = |name: &str| WriteBytesRequest {
+            path: BackendPath(root.join(name).display().to_string()),
+            content: vec![1],
+            mode: WriteMode::AtomicOverwrite,
+        };
+        for files in [backend.files(), backend.local.files()] {
+            let error = files
+                .write_bytes(write(&"x".repeat(256)))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, OperationError::InvalidPath { .. }));
+            files.write_bytes(write("ok")).await.unwrap();
+        }
+        assert_eq!(std::fs::read(root.join("ok")).unwrap(), [1]);
+    }
 
     #[tokio::test]
     async fn unknown_cleanup_fences_direct_workspace_access() {
