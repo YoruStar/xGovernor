@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-给 `xg-go` 一个编程任务，它可以让编程助手（Agent）同时试几种改法。它用自带的搜索算法（MCTS）比较各个方案的得分，把选中的补丁和运行记录交给你检查。
+给 `xg-go` 一个编程任务，它可以让编程助手（Agent）同时试几种改法。默认使用 MCTS。想让各路独立求解可以选 BoN，想让各路用彼此编写的测试交叉验证可以选 [CrossSolve](orchestration/algorithms/crosssolve/README.md)。运行结束后，可以对照运行记录检查选中的补丁。
 
 ## 快速开始
 

@@ -3,7 +3,8 @@
 [简体中文](README.zh-CN.md)
 
 `xg-go` can have coding agents try several approaches to the same task in parallel.
-It uses the bundled MCTS search algorithm to compare scores and pick a patch for you to review alongside the run record.
+It defaults to MCTS. Choose BoN for independent attempts or [CrossSolve](orchestration/algorithms/crosssolve/README.md) to test each candidate against checks written by the other solvers.
+Review the selected patch alongside the run record.
 
 ## Quick start
 

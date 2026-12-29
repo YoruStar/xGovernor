@@ -170,7 +170,7 @@ xg-go reap
 | 字段 | 默认值或要求 |
 | --- | --- |
 | `runs_dir` | 必填。安装目录下的 `runs`，存放运行记录和补丁。只允许自己访问。 |
-| `algorithm` | 默认用 `mcts`。可改为 `bon` 或其他已安装的算法名。 |
+| `algorithm` | 默认用 `mcts`。可改为 `bon`、`crosssolve` 或其他已安装的算法名。 |
 | `algorithms_dir` | 必填。安装目录下的 `algorithms`，每个算法的入口是 `<算法名>/__main__.py`。 |
 | `package_directory` | 注册插件时用。安装器填入包含 `plugins/` 和 `skills/` 的安装目录，省略时为空。 |
 | `python_executable` | 安装器写入自带虚拟环境的 Python 路径。省略时用 `python3`。 |
@@ -226,7 +226,7 @@ xg-go reap
 xg-go run "补充解析器边界测试" --repo . --prompt-profile strict
 ```
 
-未指定 Profile 时沿用 generic。MCTS 和 BoN 都可以选择 Profile。名称为 1 至 128 个字符，不含空白和控制字符。Profile 只改变提示词，和 MCTS 搜索档次 `--preset Custom` 相互独立。MCP 结构化请求使用 `"prompt_profile": "strict"`，也可在请求文件的 `config.algorithm.parameters.prompt_profile` 中指定名称。只选一种方式，不能内联模板。
+未指定 Profile 时沿用 generic。MCTS 和 BoN 都可以选择 Profile。CrossSolve 使用内置提示词，不接受 `--prompt-profile`。名称为 1 至 128 个字符，不含空白和控制字符。Profile 只改变提示词，和 MCTS 搜索档次 `--preset Custom` 相互独立。MCP 结构化请求使用 `"prompt_profile": "strict"`，也可在请求文件的 `config.algorithm.parameters.prompt_profile` 中指定名称。只选一种方式，不能内联模板。
 
 单文件最多 64 KiB，所有模板合计最多 256 KiB。请求和确认回执只记录名称、覆盖列表和 SHA-256 摘要。确认前修改模板需要重新确认。启动时将正文冻结到运行私有文件 `prompt-profile.json`，后续修改只影响新任务。最终提示词会发送给模型，请勿写入密钥。选择器的 `SELECTED: candidate_XX` 输出要求由框架追加。
 
@@ -266,9 +266,34 @@ BoN 的 `roles` 只允许设置 `author-init`、`solver-init` 和 `submission-se
 
 MCTS 可配置的角色有 `author-init`、`author-step`、`solver-init`、`solver-step`、`submission-selector`、`memory-merge` 和 `fork-judge`。选项不受支持时，该角色的回合会报错。角色配置优先。未单独配置的角色沿用同一助手发起任务时的消息模型和变体，包括从快照恢复后的回合。没有适用的消息选择时，使用助手默认设置。配置会随运行记录保存，请勿填写密钥。
 
+#### CrossSolve
+
+单次运行用 `xg-go run -a crosssolve -- "修复导入失败"`。若要设为默认算法，将以下字段合并到 `config.json`，其他算法的参数可以保留。
+
+```json
+{
+  "algorithm": "crosssolve",
+  "algorithm_parameters": {
+    "crosssolve": {
+      "max_concurrent": 3,
+      "fork_policy": "fixed",
+      "early_stop": "both"
+    }
+  }
+}
+```
+
+- `max_concurrent` 限制求解、恢复快照和交叉验证共用的并发数。默认值为 3。
+- `fork_policy=pre_write` 可复用首次写入前的阅读历史，最多多用一个 Agent 回合。默认的 `fixed` 让首轮三个节点各自开始。
+- `early_stop` 是字符串。默认 `both` 可在首轮没有明确修复目标或完整矩阵同分时停止。设为 `all_pass` 或 `all_equal` 只启用相应的严格条件。设为 `off` 关闭首轮早停，仍需要有效测试才能继续评分。
+- `max_matrix_runs` 可选，最小值 9，包含重试。若下一轮预算不足，返回最近一次完整排名。
+- 角色覆盖仅支持 `solver-init` 和 `solver-step`。CrossSolve 不接受 `--preset`。
+
+详见[加权评分与早停规则](../orchestration/algorithms/crosssolve/README.md)和[参数定义](../orchestration/algorithms/crosssolve/resources/run-config-v1.schema.json)。
+
 #### 产物路径
 
-MCTS 和 BoN 共用 `task.artifact_policy`。默认无需配置。要排除任务生成的临时目录，同时保留仓库忽略的交付文件，可在请求文件的 `algorithm_parameters` 或配置文件的 `algorithm_parameters.mcts`、`algorithm_parameters.bon` 中设置以下字段。
+MCTS、BoN 和 CrossSolve 共用 `task.artifact_policy`。默认无需配置。要排除任务生成的临时目录，同时保留仓库忽略的交付文件，可在请求文件的 `algorithm_parameters` 或配置文件的 `algorithm_parameters.mcts`、`algorithm_parameters.bon` 或 `algorithm_parameters.crosssolve` 中设置以下字段。
 
 ```json
 {
@@ -399,7 +424,7 @@ xg-go 仍会启用快照。`export_max_bytes` 是独立的顶层交付限制，�
 
 ### 任务与网络
 
-MCTS 和 BoN 只接受 `generic` 任务，默认允许联网。
+MCTS、BoN 和 CrossSolve 只接受 `generic` 任务，默认允许联网。
 
 **修改 tasks.generic 的默认网络策略**
 
@@ -425,7 +450,7 @@ MCTS 和 BoN 只接受 `generic` 任务，默认允许联网。
 | `git_clone_timeout_ms` | Git 克隆的时限。 |
 | `permission_timeout_ms` | 等待工具权限决定的时限。 |
 | `host_operation_timeout_ms` | 单次宿主操作的时限，Agent 回合和执行命令除外。 |
-| `evaluation_timeout_s` | BoN 和 MCTS 每次执行 `generic` 评分脚本的时限，默认不限。超时会记录 `evaluation_failed` 和错误码 `deadline_exceeded`，本次不计分。 |
+| `evaluation_timeout_s` | 每次执行 `generic` 评分脚本的时限，默认不限。宿主报告超时时记录 `evaluation_failed` 和错误码 `deadline_exceeded`，本次不计分。CrossSolve 对该格最多重试一次。 |
 | `task_operation_timeout_ms` | 任务读写文件和执行命令的时限。 |
 | `transient_retries` | 设为 `0` 只尝试一次。省略时使用 `XGOVERNOR_TRANSIENT_RETRIES`，默认重试 3 次。 |
 | `recording_max_bytes` | 单次任务的私有执行记录大小。 |

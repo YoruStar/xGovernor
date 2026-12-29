@@ -48,10 +48,10 @@
    xg-go algorithms
    ```
 
-   首次安装后应看到以下输出。
+   安装包含 CrossSolve 的版本后，应看到以下输出。
 
    ```text
-   ["bon","mcts"]
+   ["bon","crosssolve","mcts"]
    ```
 
 ## 第一次运行
@@ -192,6 +192,7 @@ xg-go setup
 /xg-go <目标>
 /mcts <目标>
 /bon <目标>
+/crosssolve <目标>
 ```
 
 - 本机任务通常会直接开始，进度显示在当前对话里。
@@ -199,15 +200,17 @@ xg-go setup
 
 ### 从源码安装算法
 
-在仓库根目录用 `python_executable` 指定的解释器安装开发包。以下示例同时安装两种算法。
+在仓库根目录用 `python_executable` 指定的解释器安装开发包。以下示例同时安装三种算法。
 
 ```bash
 python3 -m pip install -e orchestration/sdk -e orchestration/tasks \
   -e orchestration/algorithms/common -e orchestration/algorithms/mcts \
-  -e orchestration/algorithms/bon -e orchestration/viewer
+  -e orchestration/algorithms/bon -e orchestration/algorithms/crosssolve -e orchestration/viewer
 ```
 
-把 `algorithms_dir` 指向 `orchestration/algorithms` 的绝对路径。只安装一种算法时，在安装命令中省去另一种算法的包，并把已安装的算法设为[默认算法](configuration.md#算法默认参数)。
+把 `algorithms_dir` 指向 `orchestration/algorithms` 的绝对路径。只安装部分算法时，省去不使用的算法包，并把已安装的算法设为[默认算法](configuration.md#算法默认参数)。
+
+`xg-go` 编译时会嵌入算法注册表。如果旧版 `xg-go algorithms` 未列出 `crosssolve`，请使用同一版本的源码[重新构建](build.md)，并检查 `algorithms_dir` 和 `python_executable`。更新后重新注册插件，才能在对话中使用新命令。
 
 ## 升级与卸载
 

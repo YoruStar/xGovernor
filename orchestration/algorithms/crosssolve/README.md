@@ -4,15 +4,14 @@
 
 ## 运行
 
-使用 Python 3.11+，在仓库根目录将下面四个包安装到宿主配置的同一个 Python 环境。算法目录指向本仓库的 `orchestration/algorithms`。宿主编译时会嵌入算法注册表，已有的旧版二进制需要重新构建。执行环境需提供 Bash 和 Git。
+[安装](../../../docs/install.md)并配置 Agent 后，在目标仓库中运行以下命令。若 `xg-go algorithms` 未列出 `crosssolve`，请检查[源码安装和算法目录](../../../docs/install.md#从源码安装算法)。
 
 ```sh
-python3 -m pip install ./orchestration/sdk ./orchestration/tasks \
-  ./orchestration/algorithms/common ./orchestration/algorithms/crosssolve
-python3 -m unittest discover -s orchestration/algorithms/crosssolve/tests -v
-cargo build -p orchestration-cli --bin xg-go
-./target/debug/xg-go run -a crosssolve --param max_concurrent=3 -- "修复导入失败"
+xg-go algorithms
+xg-go run -a crosssolve --param max_concurrent=3 -- "修复导入失败"
 ```
+
+在已注册插件的 Agent 对话里也可以输入 `/crosssolve 修复导入失败`。若要设为默认算法，参考[配置示例](../../../docs/configuration.md#crosssolve)。只支持 `generic` 任务，使用内置提示词，角色可分别指定模型。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -45,10 +44,6 @@ cargo build -p orchestration-cli --bin xg-go
 协调器通过宿主的 `snapshot` 和 `fork` 恢复产品。首轮复用已去除验证资产的联合快照。后续节点使用 `<run_id>:<node_id>:product` 临时快照。恢复产品时设定 `inherit_history=False`，再用 `host.diff` 对照干净根核验产品差异。只有核验一致才以 `<run_id>:<node_id>:solution` 和对应的 `candidate_id` 绑定正式快照。交叉验证、X 和最终交付都使用正式快照。这样分支无需 `.git`，Git 对象格式和二进制补丁由宿主处理。
 
 `history_restored` 的 `state_ref` 指向联合快照，`product_state_ref` 指向同一父节点的正式候选。保存会话失败时记录 `history_export_failed`，再尝试保存临时产品快照。缺少会话或恢复失败的修复节点会记录 `history_fallback`，从父节点的正式候选和完整任务提示重新启动。产品快照保存、恢复或绑定失败时，候选不参与评分，已提取的有效脚本仍可参与交叉验证。
-
-运行 `cargo test -p orchestration-run-manager --lib crosssolve_` 可通过真实 worker 验证 R0、R1、X 分别凭新补丁获胜，以及 SHA-256 仓库二进制补丁的交付和自动写回。
-
-[OpenCode 集成测试](../../../platform/tests/compat/tests/fixtures/crosssolve_history.py)用本地模拟模型检查两种模式的实际请求。将编译好的 `xg-go`、`xg-opencode-acp` 和 OpenCode 放入 `PATH`，将 `XGOVERNOR_TEST_PYTHON` 指向安装上述四个包的解释器后运行该脚本。测试在临时仓库中使用 `worktree.isolation=none` 执行固定命令。
 
 ## 流水线和首轮早停
 
@@ -102,3 +97,18 @@ cargo build -p orchestration-cli --bin xg-go
 - 同一运行内复用旧格。互不重复且无重试时，累计执行数为 9、25、25 至 36。可在 `assets`、`matrix_cell`、`matrix_rank` 事件中查看来源、逐格检查点 ID 与结果、通过数和总数、绝对分与相对分、执行时间、权重、排除原因和删列后的赢家。脚本与补丁正文仅用于本次搜索，测试不会写入交付快照。
 
 generic 任务没有内置独立验收。交叉得分反映本次候选池里的表现，不能替代外部基准的解决率。
+
+## 验证实现
+
+在 xGovernor 源码根目录，使用已[安装开发包](../../../docs/install.md#从源码安装算法)的 Python 3.11+ 环境。验证脚本需要 Bash，仓库测试需要 Git。以下命令无需模型密钥。
+
+```sh
+python3 -m unittest discover -s orchestration/algorithms/crosssolve/tests -v
+XGOVERNOR_TEST_PYTHON="$(command -v python3)" cargo test --locked -p orchestration-run-manager --lib crosssolve_
+cargo test --locked -p orchestration-query --lib crosssolve_
+node --test orchestration/viewer/tests/test_replay.js
+```
+
+- [算法测试](tests/test_search.py)用模拟宿主验证首轮并发、读前缀复用、R0/R1 继承同一父节点的对话和工具结果、脚本隔离及异常清理。[评分测试](tests/test_matrix.py)覆盖加权、平局和排除列。
+- Run Manager 测试用脚本化 Agent 驱动真实 worker，验证 R0、R1、X 的新补丁可以获胜、SHA-256 仓库可交付二进制补丁，以及无有效测试时不会写回。
+- Follow 和 Viewer 测试核对当前分数、节点终态和早停原因。手动检查运行记录时，参照[回放指南](../../../docs/viewer.md#核对-crosssolve-结果)。
