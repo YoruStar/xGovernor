@@ -1,5 +1,6 @@
 //! Run-private Git worktrees with host-local operations.
 
+pub mod environment;
 mod git;
 mod isolation;
 mod ledger;
@@ -127,6 +128,7 @@ pub struct WorktreeConfig {
 pub struct SourceIndex {
     pub tracked: Vec<String>,
     pub repositories: Vec<String>,
+    pub environment_roots: environment::EnvironmentRoots,
 }
 
 #[derive(Clone)]
@@ -164,7 +166,7 @@ impl WorktreeProvider {
             let id = Id::new_v4();
             let index = provider.config.state_dir.join(format!("{id}.index"));
             repository.import(source, &head)?;
-            let commit = repository.commit(source, &index, &head, true);
+            let commit = repository.commit(source, &index, &head, git::SnapshotInput::Source);
             git::remove_index(&provider.config.state_dir, &id)?;
             let (commit, source_index) = commit?;
             repository.publish(SOURCE_REF, &commit)?;
@@ -515,9 +517,12 @@ impl WorktreeProvider {
                 .as_deref()
                 .ok_or_else(|| conflict("missing worktree commit"))?;
             let index = scratch.join(format!("{}.index", record.id));
-            let (commit, _) =
-                self.repository()
-                    .commit(&self.workspace(branch.id), &index, parent, false)?;
+            let (commit, _) = self.repository().commit(
+                &self.workspace(branch.id),
+                &index,
+                parent,
+                git::SnapshotInput::Candidate(None),
+            )?;
             git::remove_index(&scratch, &record.id)?;
             record.commit = Some(commit.clone());
             ledger.put(&record)?;

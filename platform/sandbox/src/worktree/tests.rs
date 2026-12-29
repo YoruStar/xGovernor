@@ -1,3 +1,5 @@
+mod admission;
+
 use super::*;
 use platform_contracts_operation::{
     capability::{

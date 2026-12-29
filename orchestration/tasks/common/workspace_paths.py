@@ -41,7 +41,8 @@ def sensitive_path(path):
         name == ".env" or name.startswith(".env.")
         or name in {"id_rsa", "id_ed25519", "credentials", "credentials.json",
                     "application_default_credentials.json"}
-        or name.rpartition(".")[2].lower() in {"pem", "key", "p12", "pfx"}
+        or name.lower() in {"pem", "key", "p12", "pfx"}
+        or name.lower().endswith((".pem", ".key", ".p12", ".pfx"))
         or any(part in {".ssh", ".aws", ".azure", ".gcloud"} for part in path.parts)
         or path.parts[:2] == (".config", "gcloud")
     )
@@ -103,18 +104,26 @@ def _matches(path, entries):
 
 
 class ArtifactPolicy:
-    def __init__(self, options=None, rules=None, protected=(), repositories=()):
+    def __init__(self, options=None, rules=None, protected=(), repositories=(), environment_roots=()):
         options = options or {}
         self.includes = frozenset(map(PurePosixPath, options.get("include_new_paths", ())))
         self.ignores = frozenset(map(PurePosixPath, options.get("ignore_new_paths", ())))
         self.rules = rules or {}
         self.repositories = frozenset(map(PurePosixPath, repositories))
         self.protected = frozenset(map(PurePosixPath, protected))
+        self._environment_roots = frozenset(map(PurePosixPath, environment_roots))
+
+    @property
+    def environment_roots(self):
+        return self._environment_roots
+
+    def in_environment(self, path):
+        return bool(self.environment_roots) and _matches(path, self.environment_roots)
 
     def keep(self, paths):
         kept, new = set(), set()
         for path in paths:
-            if private_path(path):
+            if private_path(path) or self.in_environment(path):
                 continue
             if path in self.protected:
                 kept.add(path)
@@ -127,7 +136,7 @@ class ArtifactPolicy:
         return kept | (new - _ignored(new, self.rules, self.repositories))
 
     def prune(self, directory):
-        if private_path(directory, directory=True):
+        if private_path(directory, directory=True) or self.in_environment(directory):
             return True
         if directory.name not in CACHE_DIRECTORIES:
             return False
@@ -151,21 +160,36 @@ def workspace_files(policy=None, *, repositories=None):
         if repositories is not None and root.parts and (".git" in dirs or ".git" in files):
             repositories.add(str(root))
         for name in dirs[:]:
-            if stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            directory = root / name
+            if policy and directory in policy.environment_roots:
+                dirs.remove(name)
+            elif stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
                 dirs.remove(name)
                 files.append(name)
-            elif (policy.prune(root / name) if policy else private_path(root / name, directory=True)):
+            # During freeze cache directories can still contain tracked files and ignore rules.
+            elif (policy.prune(directory) if policy and repositories is None
+                  else private_path(directory, directory=True)):
                 dirs.remove(name)
         for name in files:
             path = root / name
-            if not private_path(path):
+            if not private_path(path) and not (policy and policy.in_environment(path)):
                 yield path
 
 
-def freeze_policy(options, tracked=None, repositories=()):
+def freeze_policy(options, tracked=None, repositories=(), environment_roots=()):
     """Use the original index for identity and the actual input for ignore files."""
     repositories = set(repositories)
-    files = set(workspace_files(repositories=repositories))
+    policy = ArtifactPolicy(options, environment_roots=environment_roots)
+    roots = policy.environment_roots
+    if roots:
+        if (any(private_path(root, directory=True) or any(p in roots for p in root.parents)
+                for root in roots)
+                or any(policy.in_environment(PurePosixPath(p)) for p in repositories)):
+            raise ValueError("invalid environment roots")
+        if any(policy.in_environment(p) for p in policy.includes) or any(
+                _matches(root, policy.includes) for root in roots):
+            raise ValueError("environment roots conflict with include_new_paths")
+    files = set(workspace_files(policy, repositories=repositories))
     if tracked is None and os.path.lexists(".git"):
         tracked = []
         for root in [".", *sorted(repositories)]:
@@ -174,15 +198,18 @@ def freeze_policy(options, tracked=None, repositories=()):
             ])
             tracked.extend(PurePosixPath(root, p) for p in index.decode("utf-8").split("\0")[:-1])
     original = files if tracked is None else set(map(PurePosixPath, tracked))
+    if roots and (any(policy.in_environment(p) for p in original)
+                  or any(_matches(root, original) for root in roots)):
+        raise ValueError("environment roots conflict with tracked files")
     rules = {}
     for path in sorted(files):
         if path.name == ".gitignore" and stat.S_ISREG(os.lstat(path).st_mode):
             rules[str(path)] = base64.b64encode(Path(path).read_bytes()).decode("ascii")
     # Only exceptions to the immutable new-file decision need to cross exec boundaries.
-    policy = ArtifactPolicy(options, rules, repositories=repositories)
+    policy = ArtifactPolicy(options, rules, repositories=repositories, environment_roots=roots)
     protected = original - policy.keep(original)
     data = json.dumps(dict(options=options, rules=rules, protected=sorted(map(str, protected)),
-                           repositories=sorted(repositories)))
+                           repositories=sorted(repositories), environment_roots=sorted(map(str, roots))))
     return base64.b64encode(zlib.compress(data.encode())).decode("ascii")
 
 

@@ -9,8 +9,16 @@ build_opencode_wrapper() {
 
 case "${1:-}" in
     regular)
+        (
+            packages=$(mktemp -d)
+            trap 'unlink "$packages/xgovernor_tasks" && rmdir "$packages"' EXIT
+            ln -s "$PWD/orchestration/tasks" "$packages/xgovernor_tasks"
+            PYTHONPATH="$packages" python3 -B -m unittest discover \
+                -s orchestration/tasks/tests -p test_environment_paths.py
+        )
         build_opencode_wrapper
-        cargo test --locked -p platform-sandbox -p orchestration-backend-own \
+        cargo test --locked -p platform-workspace-paths -p orchestration-workspace-pack \
+            -p platform-sandbox -p orchestration-backend-own \
             -p orchestration-run-manager -p orchestration-cli -p orchestration-mcp \
             -p platform-compat
         ;;

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+platform-workspace-paths = { path = "../workspace-paths" }
 platform-deployment = { path = "../deployment" }
 platform-storage = { path = "../storage" }
 platform-contracts-agent = { path = "../contracts/agent" }
@@ -31,6 +32,8 @@ tempfile.workspace = true
 rusqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+memchr = "2"
+rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 
 [dev-dependencies]

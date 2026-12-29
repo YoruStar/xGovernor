@@ -95,6 +95,8 @@ def filter_workspace_patch(
     for section, end, (path, _, binary) in zip(sections, ends, files):
         if private_path(path) or path == oracle_path or (oracle_is_directory and oracle_path in path.parents):
             continue
+        if policy and policy.in_environment(path):
+            continue
         if not prefiltered and path not in existing:
             continue
         content = patch[section.start():end]

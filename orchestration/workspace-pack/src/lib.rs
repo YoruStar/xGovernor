@@ -1,6 +1,7 @@
 //! Bounded, confirmation-bound snapshots of a Git working tree on Unix.
 
 use anyhow::{bail, ensure, Context, Result};
+use platform_workspace_paths::{sensitive, sensitive_directory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -433,34 +434,6 @@ fn safe_path(path: &str) -> bool {
             .all(|p| !["", ".", "..", ".git"].contains(&p))
 }
 
-fn sensitive(path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    let name = *parts.last().unwrap_or(&"");
-    name == ".env"
-        || name.starts_with(".env.")
-        || [
-            "id_rsa",
-            "id_ed25519",
-            "credentials",
-            "credentials.json",
-            "application_default_credentials.json",
-        ]
-        .contains(&name)
-        || ["pem", "key", "p12", "pfx"].contains(
-            &name
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-        )
-        || parts
-            .iter()
-            .any(|p| [".ssh", ".aws", ".azure", ".gcloud"].contains(p))
-        || path == ".config/gcloud"
-        || path.starts_with(".config/gcloud/")
-}
-
 #[derive(Debug)]
 struct Blocked(Reason);
 impl std::fmt::Display for Blocked {
@@ -597,7 +570,7 @@ pub fn validate_with_limits(
         manifest
             .repository_roots
             .iter()
-            .all(|path| safe_path(path) && !sensitive(path)),
+            .all(|path| safe_path(path) && !sensitive_directory(path)),
         "unsafe repository root"
     );
     let expected: BTreeMap<_, _> = manifest
