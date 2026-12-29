@@ -65,7 +65,7 @@ class CrossSolve(RunExecutor):
                          algorithm_name="CrossSolve")
         self.products = {}
         self.patches = {}
-        self.cold_products = set()
+        self.histories = {}
         self.scripts = {}
         self.cells = {}
         self.guards = {}
@@ -73,7 +73,7 @@ class CrossSolve(RunExecutor):
         self.ranking = None
         self.revision = 0
         self.matrix_runs = 0
-        self.failure = None
+        self.failures = {}
         self.prefix_state = None
         self.first_result = None
         self.stop_reason = "node_budget"
@@ -138,7 +138,7 @@ class CrossSolve(RunExecutor):
                 else:
                     # A backend may finish without requesting a file edit.
                     # Retain a completed solution as A, never as shared history.
-                    assets = collect(self, reader, candidate_id="A")
+                    assets = collect(self, reader, history_owner="A")
                     if assets.patch:
                         completed = (job_field(turn, "output", "") or "", assets)
                         reason = "completed_as_A"
@@ -161,7 +161,7 @@ class CrossSolve(RunExecutor):
             return assets
         resume = parent is self.root and self.prefix_state is not None
         repair = node.node_id in ROUNDS[1]
-        history = repair and parent.node_id not in self.cold_products
+        history = self.histories.get(parent.node_id) if repair else None
         with ExitStack() as stack:
             if resume:
                 try:
@@ -173,22 +173,21 @@ class CrossSolve(RunExecutor):
             elif history:
                 try:
                     node.branch_id = stack.enter_context(workspace(
-                        self, parent.state_id, f"{key}:continue",
-                        inherit_history=True))
+                        self, history, f"{key}:continue", inherit_history=True))
                 except ExpansionFailed as exc:
                     self.extension("history_fallback", node_id=node.node_id,
                                    parent_id=parent.node_id, reason=str(exc))
-                    history = False
+                    history = None
                 else:
                     self.extension("history_restored", node_id=node.node_id,
-                                   parent_id=parent.node_id, state_ref=parent.state_id)
+                                   parent_id=parent.node_id, state_ref=history, product_state_ref=parent.state_id)
             elif repair:
                 self.extension("history_fallback", node_id=node.node_id,
                                parent_id=parent.node_id, reason="missing solver snapshot")
             if not resume and not history:
                 node.branch_id = stack.enter_context(workspace(self, parent.state_id, key))
             role = "solver-init" if parent is self.root else "solver-step"
-            text = prompt(self, node, resume=resume, continuing=history)
+            text = prompt(self, node, resume=resume, continuing=bool(history))
             receipt = self.strategy.start_solver(self, node, self.host, text, role)
             try:
                 turn = self.wait_job(receipt)
@@ -203,7 +202,7 @@ class CrossSolve(RunExecutor):
             if node.stop_reason:
                 self.extension("product_rejected", node_id=node.node_id, reason=node.stop_reason)
             return collect(self, node, tests_only=bool(node.stop_reason),
-                           candidate_id=node.node_id if parent is self.root else None)
+                           history_owner=node.node_id if parent is self.root else None)
 
     def solve(self, parent, node):
         self.check()
@@ -217,7 +216,7 @@ class CrossSolve(RunExecutor):
             # Release the agent branch before using its slot for clean replay.
             if assets.patch and assets.patch not in self.patches.values():
                 try:
-                    node.state_id = replay(self, node, assets)
+                    node.state_id = replay(self, node, assets.patch)
                 except ExpansionFailed as exc:
                     node.failed, node.feedback = True, str(exc)
                     self.extension("product_rejected", node_id=node.node_id, reason=node.feedback)
@@ -241,10 +240,10 @@ class CrossSolve(RunExecutor):
             if product == name:
                 self.products[name] = node
                 self.patches[name] = assets.patch
-                if parent is self.root and not assets.state_id:
-                    self.cold_products.add(name)
-        if node.failed and not self.failure:
-            self.failure = name, ExpansionFailed(node.feedback)
+                if assets.history_ref:
+                    self.histories[name] = assets.history_ref
+        if node.failed:
+            self.failures[name] = ExpansionFailed(node.feedback)
         self.extension("assets", node_id=name, product=product, test_id=test,
                        patch_sha256=digest(assets.patch.encode()) if assets.patch else None,
                        script_sha256=digest(assets.script) if assets.script else None)
@@ -436,8 +435,9 @@ class CrossSolve(RunExecutor):
                 parent = self.products[self.ranking.winner]
 
     def finish_search(self):
+        first_failure = next(iter(self.failures.items()), None)
         if self.ranking is None:
-            return SearchOutcome([], None, "no_candidates", self.failure)
+            return SearchOutcome([], None, "no_candidates", first_failure)
         winner = self.ranking.winner
         limitations = []
         if not self.ranking.columns:
@@ -449,6 +449,7 @@ class CrossSolve(RunExecutor):
             limitations.append("Selected product failed checks: " + ", ".join(failures))
         if self.stop_reason == "matrix_budget":
             limitations.append("Matrix budget exhausted. Using the last complete ranking.")
+        limitations.extend(f"Failed node {name}: {error}" for name, error in self.failures.items())
         return SearchOutcome([self.products[k] for k in self.ranking.scores], self.revision,
-                             self.stop_reason, self.failure, {"matrix_runs": self.matrix_runs, **self.stop_details},
+                             self.stop_reason, first_failure, {"matrix_runs": self.matrix_runs, **self.stop_details},
                              selected_id=winner, limitations=tuple(limitations))

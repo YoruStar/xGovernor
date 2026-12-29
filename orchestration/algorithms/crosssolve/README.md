@@ -40,11 +40,13 @@ cargo build -p orchestration-cli --bin xg-go
 
 ## 第二轮恢复父节点会话
 
-在 `fixed` 和 `pre_write` 两种模式下，协调器先单独读取验证脚本并清理工作区中的 `.xgovernor/`，再调用上游的 `host.snapshot`。每个首轮候选只保存一个联合快照，包含工作区和求解会话。协调器还会在干净根的临时分支上重放产品补丁并核对差异。重放成功后，交叉测试、修复和交付使用同一个候选状态。产品差异采用上游的文件过滤规则，私有目录之外的运行缓存按宿主的快照语义保留。
+在 `fixed` 和 `pre_write` 两种模式下，首轮 Solver 先单独交出验证脚本，清理工作区中的 `.xgovernor/`，再用 `<run_id>:<node_id>:history` 保存工作区和求解会话的联合快照。此快照不绑定 `candidate_id`，仅供 R0、R1 通过 `inherit_history=True` 续接胜者的对话和工具结果。
 
-R0 和 R1 各自从胜者的 `state_id` 调用 `host.fork(..., inherit_history=True)`，独立继承对话、工具调用和工具结果，并接收相同的交叉验证证据和修复指令。交叉验证和 X 均关闭历史继承。R0、R1 和 X 的产品只需保存重放成功的快照。
+所有节点的产品补丁都在干净根上重放。核对差异后，协调器使用 `<run_id>:<node_id>:solution` 和对应的 `candidate_id` 保存正式候选快照。交叉验证、X 和最终交付都使用正式快照。重放或绑定失败时，候选不参与评分，失败原因写入 `product_rejected` 事件和最终结果的 `limitations`，已提取的有效脚本仍可参与交叉验证。
 
-`history_restored` 记录修复节点、父节点和快照引用。若联合快照创建失败，记录 `history_export_failed` 并尝试保留重放的产品。缺少历史或恢复失败的修复节点会记录 `history_fallback`，从父节点的产品和完整任务提示重新启动。
+`history_restored` 的 `state_ref` 指向联合快照，`product_state_ref` 指向同一父节点的正式候选。保存会话失败时记录 `history_export_failed`。缺少会话或恢复失败的修复节点会记录 `history_fallback`，从父节点的正式候选和完整任务提示重新启动。
+
+运行 `cargo test -p orchestration-run-manager --lib crosssolve_replayed_products` 可通过真实 worker 验证 R0、R1、X 分别凭新补丁获胜并交付 `selected.patch`。
 
 [OpenCode 集成测试](../../../platform/tests/compat/tests/fixtures/crosssolve_history.py)用本地模拟模型检查两种模式的实际请求。将编译好的 `xg-go`、`xg-opencode-acp` 和 OpenCode 放入 `PATH`，将 `XGOVERNOR_TEST_PYTHON` 指向安装上述四个包的解释器后运行该脚本。测试在临时仓库中使用 `worktree.isolation=none` 执行固定命令。
 

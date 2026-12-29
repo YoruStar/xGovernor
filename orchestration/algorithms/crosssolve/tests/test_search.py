@@ -43,6 +43,8 @@ class Host:
         self.inherited = {}
         self.reject_history = None
         self.reject_export = None
+        self.reject_solution = None
+        self.bindings = {}
         self.jobs = self
         self.results = {}
         self.turns = {}
@@ -89,8 +91,14 @@ class Host:
         root = self.branches[branch]
         return {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
 
-    def snapshot(self, branch, *, idempotency_key, **kwargs):
-        if idempotency_key == f"r:{self.reject_export}:solution":
+    def snapshot(self, branch, *, idempotency_key, candidate_id=None, **kwargs):
+        if candidate_id is not None:
+            if idempotency_key != f"r:{candidate_id}:solution" or candidate_id in self.bindings:
+                raise ProtocolError("invalid candidate binding", method="host.snapshot")
+            if candidate_id == self.reject_solution:
+                raise ProtocolError("solution rejected", method="host.snapshot")
+            self.bindings[candidate_id] = idempotency_key
+        if idempotency_key == f"r:{self.reject_export}:history":
             raise ProtocolError("export rejected", method="host.snapshot")
         self.history[idempotency_key] = self.history[branch]
         self.states[idempotency_key] = self.files(branch)
@@ -236,7 +244,7 @@ class SearchTests(unittest.TestCase):
                      if inherit and k != "r:task-root:fork"}
         expected = {f"r:{name}:resume:fork": "r:prefix:pre-write" for name in "ABC"}
         for name in ("R0", "R1"):
-            expected[f"r:{name}:continue:fork"] = "r:B:solution"
+            expected[f"r:{name}:continue:fork"] = "r:B:history"
             self.assertEqual([turn[0] for turn in self.host.inherited[name]], ["prefix", "B"])
         self.assertEqual(inherited, expected)
         info, = self.extensions("read_prefix")
@@ -244,18 +252,23 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(self.extensions("search_stopped")[0]["tokens"], 46)
         self.assertNotIn("prefix", self.extensions("matrix_rank")[0]["scores"])
 
-    def test_joint_snapshot_is_shared_without_leaking_verification_assets(self):
+    def test_history_is_separate_from_bound_products_and_verification_assets(self):
         self.host.prefix_action = "private"
         self.execute(fork_policy="pre_write", early_stop="off")
+        self.assertEqual(set(self.host.bindings), {"A", "B", "C", "R0", "R1"})
+        for name, state in self.host.bindings.items():
+            self.assertEqual(state, f"r:{name}:solution")
+            self.assertEqual(self.host.states[state], {"answer": self.host.updates[name]})
+            self.assertFalse(self.host.history[state])
         for name in "ABC":
-            states = [key for key in self.host.states if key.startswith(f"r:{name}:")]
-            self.assertEqual(states, [f"r:{name}:solution"])
-            self.assertEqual(self.host.states[states[0]], {"answer": self.host.updates[name]})
+            history = f"r:{name}:history"
+            self.assertEqual(self.host.states[history], {"answer": self.host.updates[name]})
+            self.assertEqual([turn[0] for turn in self.host.history[history]], ["prefix", name])
             self.assertEqual(self.host.turns[name][2], {"answer": b"000000 original\n"})
         self.assertEqual(self.host.forks["r:B:replay:fork"], ("r:task-root-clean", False))
         self.assertEqual(self.host.forks["r:matrix:B:A:1:fork"], ("r:B:solution", False))
         for name in ("R0", "R1"):
-            self.assertEqual(self.host.forks[f"r:{name}:continue:fork"], ("r:B:solution", True))
+            self.assertEqual(self.host.forks[f"r:{name}:continue:fork"], ("r:B:history", True))
             self.assertEqual(self.host.turns[name][2], {"answer": self.host.updates["B"]})
 
     def test_pre_write_refuses_changed_workspace(self):
@@ -321,11 +334,20 @@ class SearchTests(unittest.TestCase):
         self.execute(early_stop="off")
         self.assertEqual(self.extensions("matrix_rank")[0]["winner"], "B")
         self.assertEqual(self.extensions("history_export_failed")[0]["node_id"], "B")
+        self.assertEqual(self.host.bindings["B"], "r:B:solution")
         self.assertEqual({e["node_id"] for e in self.extensions("history_fallback")}, {"R0", "R1"})
         for name in ("R0", "R1"):
             self.assertFalse(self.host.inherited[name])
             self.assertIn("fix all bits", self.host.turns[name][1])
             self.assertEqual(self.host.turns[name][2], {"answer": self.host.updates["B"]})
+
+    def test_rejected_solution_is_reported_and_its_script_can_still_score(self):
+        self.host.reject_solution = "R0"
+        result = self.execute(early_stop="off")
+        final = self.extensions("matrix_rank")[-1]
+        self.assertNotIn("R0", final["scores"])
+        self.assertIn("R0", final["columns"])
+        self.assertTrue(any("R0" in note and "solution rejected" in note for note in result["limitations"]))
 
     def test_pre_write_failed_turn_releases_branch_and_restores_permission(self):
         self.host.prefix_action = "fail"

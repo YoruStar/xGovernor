@@ -88,7 +88,10 @@ def verify(index):
         ]
         parent = next(e["data"]["state_ref"] for e in events if e.get("name") == "evaluation"
                       and e["data"]["node_id"] == "B")
-        assert {e["data"]["state_ref"] for e in events if e.get("name") == "history_restored"} == {parent}
+        continuations = [e["data"] for e in events if e.get("name") == "history_restored"]
+        assert {e["product_state_ref"] for e in continuations} == {parent}
+        history_refs = {e["state_ref"] for e in continuations}
+        assert len(history_refs) == 1 and parent not in history_refs
         assert len(repairs) == 2 and clean == [True, True], (len(repairs), clean)
         for history in repairs:
             assert any(m["role"] == "user" and "Change alpha.txt" in str(m) for m in history)

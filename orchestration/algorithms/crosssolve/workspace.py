@@ -24,7 +24,7 @@ from .matrix import Cell, Verdict
 class Assets:
     patch: str = ""
     script: bytes = b""
-    state_id: str | None = None
+    history_ref: str | None = None
 
 
 @contextmanager
@@ -50,7 +50,7 @@ def remove_checks(run, branch, key):
         raise ExpansionFailed("failed to remove private checks")
 
 
-def collect(run, node, *, tests_only=False, candidate_id=None):
+def collect(run, node, *, tests_only=False, history_owner=None):
     task = run.strategy.task
     script = b""
     try:
@@ -73,26 +73,26 @@ def collect(run, node, *, tests_only=False, candidate_id=None):
     except (RuntimeError, ValueError) as exc:
         run.extension("product_rejected", node_id=node.node_id, reason=str(exc))
         patch = ""
-    state_id = None
-    if candidate_id and patch:
+    history_ref = None
+    if history_owner and patch:
         # A joint snapshot must be taken here, while the solver's session is
         # still available. The checker was already captured independently.
-        key = f"{run.context.run_id}:{candidate_id}"
+        key = f"{run.context.run_id}:{history_owner}"
         try:
             with candidate_rpc("host.exec", "host.snapshot"):
                 remove_checks(run, node.branch_id, key)
-                state_id = run.host.snapshot(
-                    node.branch_id, timeout_ms=run.operation_timeout_ms(), candidate_id=candidate_id,
-                    idempotency_key=f"{key}:solution")["state_id"]
+                # Only a replay on the clean root can bind a candidate.
+                history_ref = run.host.snapshot(
+                    node.branch_id, timeout_ms=run.operation_timeout_ms(),
+                    idempotency_key=f"{key}:history")["state_id"]
         except ExpansionFailed as exc:
             # Clean replay below can still supply a product without a session.
-            run.extension("history_export_failed", node_id=candidate_id, reason=str(exc))
-    return Assets(patch, script, state_id)
+            run.extension("history_export_failed", node_id=history_owner, reason=str(exc))
+    return Assets(patch, script, history_ref)
 
 
-def replay(run, node, assets):
-    """Validate every product against the clean root. Keep at most one snapshot."""
-    patch = assets.patch
+def replay(run, node, patch):
+    """Bind the verified product using the built-in worker solution key."""
     key = f"{run.context.run_id}:{node.node_id}"
     paths = paths_for(run.strategy.task)
     base = run.strategy.search_root_state_id
@@ -109,10 +109,8 @@ def replay(run, node, assets):
             raise ExpansionFailed("patch replay failed: " + completed_output(job)[-500:])
         if run.host.diff(branch, base, timeout_ms=run.operation_timeout_ms()) != patch:
             raise ExpansionFailed("replayed product differs from filtered patch")
-        if assets.state_id:
-            return assets.state_id
         snapshot = run.host.snapshot(branch, timeout_ms=run.operation_timeout_ms(),
-                                     candidate_id=node.node_id, idempotency_key=f"{key}:replayed")
+                                     candidate_id=node.node_id, idempotency_key=f"{key}:solution")
     return snapshot["state_id"]
 
 
