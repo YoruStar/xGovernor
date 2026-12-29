@@ -3268,6 +3268,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     struct CrossSolveFixture {
+        binary: bool,
         winner: Option<&'static str>,
         checker: &'static str,
     }
@@ -3397,7 +3398,14 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
                     } else {
                         "partial"
                     };
-                    std::fs::write(root.join("answer.txt"), format!("{node} {value}\n")).unwrap();
+                    if case.binary {
+                        assert!(!root.join(".git").exists());
+                        std::fs::write(root.join("answer.bin"), [0, node.as_bytes()[0], 255])
+                            .unwrap();
+                    } else {
+                        std::fs::write(root.join("answer.txt"), format!("{node} {value}\n"))
+                            .unwrap();
+                    }
                     std::fs::create_dir_all(root.join(".xgovernor")).unwrap();
                     std::fs::write(root.join(".xgovernor/verify.sh"), case.checker).unwrap();
                     sender
@@ -3493,7 +3501,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
             ("max_iters".into(), json!(1)),
             ("branching".into(), json!(2)),
         ]);
-        run_worktree_algorithm(script, runtime, request, None).await
+        run_worktree_algorithm(script, runtime, request, None, "sha1").await
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3501,6 +3509,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
         case: CrossSolveFixture,
         expected_failure: Option<&str>,
     ) -> Result<(tempfile::TempDir, PathBuf)> {
+        let format = if case.binary { "sha256" } else { "sha1" };
         // The built-in namespace enables the worker's strict solution-key check.
         let mut request = test_request("crosssolve");
         let algorithm = &mut request.config.algorithm;
@@ -3518,6 +3527,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
                 scripted_agent(Some(case)),
                 request,
                 expected_failure,
+                format,
             ),
         )
         .await?
@@ -3532,6 +3542,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
         ] {
             let (directory, run) = run_crosssolve(
                 CrossSolveFixture {
+                    binary: false,
                     winner: None,
                     checker,
                 },
@@ -3543,6 +3554,28 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
                 assert!(!run.join(artifact).exists(), "{artifact}");
             }
         }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn crosssolve_sha256_binary_product_survives_snapshot_and_delivery() -> Result<()> {
+        let (directory, run) = run_crosssolve(
+            CrossSolveFixture {
+                binary: true,
+                winner: None,
+                checker: r#"if [[ -s answer.bin ]]; then echo PASS 'binary/内容'; else echo FAIL 'binary/内容' missing; exit 1; fi"#,
+            },
+            None,
+        )
+        .await?;
+        let patch = std::fs::read_to_string(run.join("selected.patch"))?;
+        assert!(patch.contains("GIT binary patch"));
+        assert!(!patch.contains(".xgovernor"));
+        assert_eq!(
+            std::fs::read(directory.path().join("source/answer.bin"))?,
+            [0, b'A', 255]
+        );
         Ok(())
     }
 
@@ -3561,6 +3594,7 @@ exit "$status"
         for winner in ["R0", "R1", "X"] {
             let (directory, run) = run_crosssolve(
                 CrossSolveFixture {
+                    binary: false,
                     winner: Some(winner),
                     checker: CHECKER,
                 },
@@ -3608,6 +3642,7 @@ exit "$status"
         runtime: Arc<dyn platform_contracts_agent::AgentRuntime>,
         mut request: StartRequest,
         expected_failure: Option<&str>,
+        object_format: &str,
     ) -> Result<(tempfile::TempDir, PathBuf)> {
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::{
@@ -3650,7 +3685,7 @@ exit "$status"
             );
             Ok(String::from_utf8(output.stdout)?.trim().into())
         };
-        git(&["init", "-q"])?;
+        git(&["init", "-q", &format!("--object-format={object_format}")])?;
         git(&[
             "-c",
             "user.email=test@example.invalid",

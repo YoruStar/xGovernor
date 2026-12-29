@@ -16,10 +16,11 @@ from xgovernor_algorithm_common.engine.strategy import (
     HostJobFailed, InvalidScoringBasis, _branch_message, _failure_output, digest,
 )
 from xgovernor_algorithm_common.engine.turn import job_field, turn_stop
+from xgovernor_sdk.protocol import RpcErrorCode
 
 from .matrix import Cell, Verdict, rank
 from .prompts import profiles, prompt, read_prompt
-from .workspace import Assets, collect, evaluate, remove_checks, replay, workspace
+from .workspace import Assets, bind_product, collect, evaluate, remove_checks, workspace
 
 SPEC = ALGORITHMS["crosssolve"]
 ROUNDS = (("A", "B", "C"), ("R0", "R1"), ("X",))
@@ -260,10 +261,10 @@ class CrossSolve(RunExecutor):
         self.event("node", node_id=node.node_id, parents=[parent.node_id], role="solver", status="running")
         try:
             assets = self.solve_turn(parent, node, key)
-            # Release the agent branch before using its slot for clean replay.
-            if assets.patch and assets.patch not in self.patches.values():
+            # Release the agent branch before using its slot to restore the product.
+            if assets.product_ref:
                 try:
-                    node.state_id = replay(self, node, assets.patch)
+                    node.state_id = bind_product(self, node, assets)
                 except ExpansionFailed as exc:
                     node.failed, node.feedback = True, str(exc)
                     self.extension("product_rejected", node_id=node.node_id, reason=node.feedback)
@@ -310,7 +311,7 @@ class CrossSolve(RunExecutor):
             failure = getattr(exc, "failure", None) or {}
             code = failure.get("code", "")
             timeout = (code in {"deadline_exceeded", "timeout", "timed_out"} or
-                       not code and any(s in str(exc).lower() for s in ("timeout", "timed out", "deadline exceeded")))
+                       getattr(exc.__cause__, "code", None) == RpcErrorCode.DEADLINE_EXCEEDED)
             cell = Cell.error(Verdict.TIMEOUT if timeout else Verdict.INFRA_ERROR, str(exc))
         return cell, (time.monotonic_ns() - start) // 1_000_000
 
@@ -320,7 +321,7 @@ class CrossSolve(RunExecutor):
         return self.guards[script].submit(pool, self, node, test, script, attempt)
 
     def pipeline(self, pool, parent, nodes):
-        # Each prompt sees the same previous round. Solvers, replay and tests
+        # Each prompt sees the same previous round. Solvers, restores and tests
         # share a single pool, and no worker waits for another worker.
         jobs = {self.submit(pool, self.solve, parent, node): node for node in nodes}
         rows = {patch: self.products[name] for name, patch in self.patches.items()}

@@ -1,9 +1,9 @@
-"""Collect a turn's independent assets and replay them on disposable branches."""
+"""Collect independent assets and verify products restored from host snapshots."""
 from __future__ import annotations
 
-import re
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 
 from xgovernor_algorithm_common.engine.branch_release import release_branch
@@ -16,6 +16,7 @@ from xgovernor_tasks.common.benchmark_util import VerificationError, completed_e
 from xgovernor_tasks.common.patch_export import filter_workspace_patch
 from xgovernor_tasks.common.paths import paths_for
 from xgovernor_tasks.common.workspace_paths import ORACLE_DIRECTORY
+from xgovernor_tasks.generic.scorer import NoChecks
 
 from .matrix import Cell, Verdict
 
@@ -24,6 +25,7 @@ from .matrix import Cell, Verdict
 class Assets:
     patch: str = ""
     script: bytes = b""
+    product_ref: str | None = None
     history_ref: str | None = None
 
 
@@ -91,77 +93,49 @@ def collect(run, node, *, tests_only=False, history_owner=None):
     except (RuntimeError, ValueError) as exc:
         run.extension("product_rejected", node_id=node.node_id, reason=str(exc))
         return Assets(script=script)
-    history_ref = None
-    if history_owner and patch:
-        # A joint snapshot must be taken here, while the solver's session is
-        # still available. The checker was already captured independently.
-        key = f"{run.context.run_id}:{history_owner}"
-        try:
-            with candidate_rpc("host.exec", "host.snapshot"):
-                remove_checks(run, node, key)
-                # Only a replay on the clean root can bind a candidate.
-                history_ref = run.host.snapshot(
-                    node.branch_id, timeout_ms=run.operation_timeout_ms(),
-                    idempotency_key=f"{key}:history")["state_id"]
-        except ExpansionFailed as exc:
-            # Clean replay below can still supply a product without a session.
-            run.extension("history_export_failed", node_id=history_owner, reason=str(exc))
-    return Assets(patch, script, history_ref)
+    if not patch or patch in run.patches.values():
+        return Assets(patch, script)
 
+    # Only the host knows the source Git object format. Capture the files before
+    # releasing the solver, then restore them without its conversation for scoring.
+    owner = history_owner or node.node_id
+    key = f"{run.context.run_id}:{owner}"
 
-def replay(run, node, patch):
-    """Bind the verified product using the built-in worker solution key."""
-    key = f"{run.context.run_id}:{node.node_id}"
-    paths = paths_for(run.strategy.task)
-    base = run.strategy.search_root_state_id
-    with workspace(run, base, f"{key}:replay") as branch:
-        path = paths.repo_file(".xgovernor/solution.patch")
-        run.host.file_write(branch, path, patch.encode(), timeout_ms=run.operation_timeout_ms(),
-                            idempotency_key=f"{key}:write")
-        command = ["env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc", "-c",
-                   "git apply --whitespace=nowarn -- .xgovernor/solution.patch && "
-                   "rm -- .xgovernor/solution.patch && rmdir .xgovernor"]
+    def capture(suffix):
         run.check()
-        receipt = run.host.exec(branch, command, cwd=paths.repository, timeout_ms=limits.evaluation_ms(),
-                                idempotency_key=f"{key}:apply")
-        job = run.wait_turn(receipt, node)
-        if completed_exit_code(job) != 0:
-            raise ExpansionFailed("patch replay failed: " + completed_output(job)[-500:])
-        if run.host.diff(branch, base, timeout_ms=run.operation_timeout_ms()) != patch:
-            raise ExpansionFailed("replayed product differs from filtered patch")
+        with candidate_rpc("host.snapshot"):
+            return run.host.snapshot(
+                node.branch_id, timeout_ms=run.operation_timeout_ms(),
+                idempotency_key=f"{key}:{suffix}")["state_id"]
+
+    try:
+        with candidate_rpc("host.exec"):
+            remove_checks(run, node, key)
+        if history_owner:
+            try:
+                history = capture("history")
+            except ExpansionFailed as exc:
+                run.extension("history_export_failed", node_id=owner, reason=str(exc))
+            else:
+                return Assets(patch, script, product_ref=history, history_ref=history)
+        source = capture("product")
+    except ExpansionFailed as exc:
+        node.failed, node.feedback = True, str(exc)
+        run.extension("product_rejected", node_id=owner, reason=str(exc))
+        return Assets(script=script)
+    return Assets(patch, script, product_ref=source)
+
+
+def bind_product(run, node, assets):
+    """Verify the restored product against the clean root before binding it."""
+    key = f"{run.context.run_id}:{node.node_id}"
+    base = run.strategy.search_root_state_id
+    with workspace(run, assets.product_ref, f"{key}:restore", inherit_history=False) as branch:
+        if run.host.diff(branch, base, timeout_ms=run.operation_timeout_ms()) != assets.patch:
+            raise ExpansionFailed("restored product differs from filtered patch")
         snapshot = run.host.snapshot(branch, timeout_ms=run.operation_timeout_ms(),
                                      candidate_id=node.node_id, idempotency_key=f"{key}:solution")
     return snapshot["state_id"]
-
-
-def parse_cell(output, exit_code):
-    """Collect stable IDs before truncating human-readable feedback."""
-    if exit_code == 124:
-        return Cell.error(Verdict.TIMEOUT, output or "verification timed out", exit_code=exit_code)
-    if exit_code in (126, 127):
-        return Cell.error(Verdict.INFRA_ERROR, output or "command unavailable", exit_code=exit_code)
-    if exit_code == 2:
-        # The CrossSolve script contract reserves 2 for a broken harness.
-        return Cell.error(Verdict.INVALID_TEST, "Test harness exited 2: " + output, exit_code=exit_code)
-    if exit_code not in (0, 1):
-        return Cell.error(Verdict.UNKNOWN, f"Abnormal exit {exit_code}: " + output, exit_code=exit_code)
-    checks = {}
-    for line in output.splitlines():
-        line = line.strip()
-        if not re.match(r"^(?:PASS|FAIL)\b", line):
-            continue
-        match = re.fullmatch(r"(PASS|FAIL)\s+([A-Za-z0-9_.-]+)(?:\s+.*)?", line)
-        if not match or match[2] in checks:
-            return Cell.error(Verdict.INVALID_TEST, "Invalid or duplicate check ID: " + line,
-                              exit_code=exit_code)
-        checks[match[2]] = match[1] == "PASS"
-    if not checks:
-        # A failed command without markers may have aborted in the product.
-        status = Verdict.INVALID_TEST if exit_code == 0 else Verdict.UNKNOWN
-        return Cell.error(status, "Missing checks: " + output, exit_code=exit_code)
-    if exit_code != (0 if all(checks.values()) else 1):
-        return Cell.error(Verdict.INVALID_TEST, "Inconsistent exit code: " + output, exit_code=exit_code)
-    return Cell(checks, output[-1500:])
 
 
 def evaluate(run, node, script, key, test, attempt):
@@ -186,7 +160,9 @@ def evaluate(run, node, script, key, test, attempt):
             return job
 
         try:
-            result = interface.evaluate(task, run.host, branch, script, wait_job=wait)
+            checks = {}
+            scorer = partial(task.spec.scorer_fn(), on_checks=checks.update)
+            result = interface.evaluate(task, run.host, branch, script, wait_job=wait, scorer=scorer)
         except VerificationError as exc:
             # The generic checker validates framing, exit code and stdout. Keep
             # distinct diagnostics separate even when it only reports a line number.
@@ -199,10 +175,9 @@ def evaluate(run, node, script, key, test, attempt):
                 status = Verdict.TIMEOUT
             elif exc.kind == "execution_error":
                 status = Verdict.INFRA_ERROR
-            elif exit_code not in (0, 1, 2) or (exit_code == 1 and (
-                    str(exc).endswith("malformed check on line 1") or str(exc).endswith("no named checks"))):
+            elif exit_code not in (0, 1, 2) or (exit_code == 1 and isinstance(exc, NoChecks)):
                 status = Verdict.UNKNOWN
             else:
                 status = Verdict.INVALID_TEST
             return Cell.error(status, detail, exit_code=exit_code)
-        return parse_cell(result.evidence, exit_code)
+        return Cell(checks, result.evidence[-1500:])

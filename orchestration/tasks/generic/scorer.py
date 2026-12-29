@@ -42,9 +42,12 @@ exit "${status[0]}"
 """
 
 
-def checks(output: str) -> list[dict]:
-    results = []
-    names = set()
+class NoChecks(VerificationError):
+    """Empty output or a diagnostic before the first named check."""
+
+
+def _named_checks(output: str) -> dict[str, dict]:
+    results = {}
     for number, raw in enumerate(output.replace("\r\n", "\n").split("\n"), 1):
         if _INVALID_SEPARATOR.search(raw):
             raise VerificationError("invalid_checker", f"invalid separator on line {number}")
@@ -54,25 +57,32 @@ def checks(output: str) -> list[dict]:
         fields = line.split(maxsplit=2)
         if not ((fields[0] == "PASS" and len(fields) == 2) or
                 (fields[0] == "FAIL" and len(fields) == 3)):
-            raise VerificationError("invalid_checker", f"malformed check on line {number}")
-        if fields[1] in names:
+            error = NoChecks if not results and fields[0] not in ("PASS", "FAIL") else VerificationError
+            raise error("invalid_checker", f"malformed check on line {number}")
+        if fields[1] in results:
             raise VerificationError("invalid_checker", f"duplicate check name on line {number}")
-        names.add(fields[1])
-        results.append({"result": fields[0].lower(), "line": line})
+        results[fields[1]] = {"result": fields[0].lower(), "line": line}
     if not results:
-        raise VerificationError("invalid_checker", "no named checks")
+        raise NoChecks("invalid_checker", "no named checks")
     return results
 
 
-def verdict(output: str, exit_code: int | None) -> Evaluation:
+def checks(output: str) -> list[dict]:
+    return list(_named_checks(output).values())
+
+
+def verdict(output: str, exit_code: int | None, *,
+            on_checks: Callable[[dict[str, bool]], None] | None = None) -> Evaluation:
     if exit_code is None or exit_code < 0 or exit_code >= 126:
         raise VerificationError("execution_error", f"exit={exit_code}")
-    results = checks(output)
-    passes = sum(item["result"] == "pass" for item in results)
+    results = _named_checks(output)
+    passes = sum(item["result"] == "pass" for item in results.values())
     fails = len(results) - passes
     if exit_code != int(bool(fails)):
         counts = f"exit={exit_code}, PASS={passes}, FAIL={fails}"
         raise VerificationError("invalid_checker", f"inconsistent check results ({counts})")
+    if on_checks is not None:
+        on_checks({name: item["result"] == "pass" for name, item in results.items()})
     return Evaluation(passes / len(results), output, not fails)
 
 
@@ -84,6 +94,7 @@ def generic_test(
     oracle: Any = None,
     *,
     wait_job: Callable[[Any], Any],
+    on_checks: Callable[[dict[str, bool]], None] | None = None,
 ) -> Evaluation:
     """Run the Author's verification script in the branch."""
     paths = paths_for(task)
@@ -110,7 +121,7 @@ def generic_test(
                                 partial_output=output) from exc
     stdout = raw.decode("utf-8", errors="replace")
     try:
-        return verdict(stdout, exit_code)
+        return verdict(stdout, exit_code, on_checks=on_checks)
     except VerificationError as exc:
         if stderr or exc.kind == "execution_error":
             exc.partial_output = "\n".join(

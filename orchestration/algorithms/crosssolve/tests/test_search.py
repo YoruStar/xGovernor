@@ -1,5 +1,6 @@
-"""Exercise the managed executor, actual patch replay, and Bash checks in temporary trees."""
+"""Exercise the managed executor, snapshot restoration, and Bash checks in temporary trees."""
 import difflib
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -11,10 +12,10 @@ from pathlib import Path
 import jsonschema
 
 from xgovernor_algorithm_common.catalog import check_runtime
+from xgovernor_algorithm_common.engine.candidate import Candidate
 from xgovernor_algorithm_common.engine.strategy import BenchmarkStrategy
 from xgovernor_crosssolve.managed import CrossSolve, normalize_parameters, runtime
 from xgovernor_crosssolve.matrix import Verdict
-from xgovernor_crosssolve.workspace import parse_cell
 from xgovernor_sdk.job_registry import JobState
 from xgovernor_sdk.protocol import CAPABILITIES, ProtocolError
 from xgovernor_tasks.common.mode import MODES
@@ -45,6 +46,7 @@ class Host:
         self.reject_history = None
         self.reject_export = None
         self.reject_solution = None
+        self.reject_product = None
         self.bindings = {}
         self.jobs = self
         self.results = {}
@@ -56,7 +58,7 @@ class Host:
         self.checks = []
         self.updates = {k: f"{v} {k}\n".encode() for k, v in PRODUCTS.items() if k != "X"}
         self.scripts = {k: script(i) for i, k in enumerate(PRODUCTS)}
-        self.bad_replay = set()
+        self.bad_restore = set()
         self.barrier = None
         self.wait_for_cells = {}
         self.completed_cells = set()
@@ -79,6 +81,8 @@ class Host:
         self.peak_branches = max(self.peak_branches, len(self.branches))
         for name, data in self.states[state].items():
             self.file_write(idempotency_key, name, data)
+        if ":restore:" in idempotency_key and idempotency_key.split(":")[1] in self.bad_restore:
+            self.file_write(idempotency_key, "answer", b"corrupt snapshot")
         return {"branch_id": idempotency_key}
 
     def release(self, branch, **kwargs):
@@ -99,6 +103,8 @@ class Host:
             if candidate_id == self.reject_solution:
                 raise ProtocolError("solution rejected", method="host.snapshot")
             self.bindings[candidate_id] = idempotency_key
+        if idempotency_key == f"r:{self.reject_product}:product":
+            raise ProtocolError("product capture rejected", method="host.snapshot")
         if idempotency_key == f"r:{self.reject_export}:history":
             raise ProtocolError("export rejected", method="host.snapshot")
         self.history[idempotency_key] = self.history[branch]
@@ -177,8 +183,6 @@ class Host:
                 return self.job(idempotency_key, status="failed", failure=failure, partial_output="checker log")
             if self.fail_once and ":A:B:1:" in branch:
                 return self.job(idempotency_key, status="failed", failure={"message": "timeout"})
-        if branch.split(":")[1] in self.bad_replay and ":replay:" in branch:
-            return self.job(idempotency_key, exit_code=1, output="bad patch")
         result = subprocess.run(argv, cwd=self.branches[branch] / cwd, timeout=5,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return self.job(idempotency_key, output=result.stdout + result.stderr, exit_code=result.returncode)
@@ -201,7 +205,7 @@ class SearchTests(unittest.TestCase):
         return [p["data"] for _, data in self.events
                 if (p := data.get("event", {}).get("payload", {})).get("name") == name]
 
-    def execute(self, terminal="plugin.completed", **options):
+    def executor(self, **options):
         spec = MODES.get("generic")
         task = spec.loader()(spec, task_id="bits", goal="fix all bits")
         run = CrossSolve(dict(plugin_id="crosssolve", run_id="r", root_state_id="input",
@@ -210,6 +214,10 @@ class SearchTests(unittest.TestCase):
                          managed_parameters=normalize_parameters([options]))
         self.host.peer = run.host.peer
         run.host = self.host
+        return run
+
+    def execute(self, terminal="plugin.completed", **options):
+        run = self.executor(**options)
         run.run()
         self.assertEqual(self.events[-1][0], terminal, self.events[-1])
         self.assertFalse(self.host.branches)
@@ -389,7 +397,7 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(self.host.states[history], {"answer": self.host.updates[name]})
             self.assertEqual([turn[0] for turn in self.host.history[history]], ["prefix", name])
             self.assertEqual(self.host.turns[name][2], {"answer": b"000000 original\n"})
-        self.assertEqual(self.host.forks["r:B:replay:fork"], ("r:task-root-clean", False))
+        self.assertEqual(self.host.forks["r:B:restore:fork"], ("r:B:history", False))
         self.assertEqual(self.host.forks["r:matrix:B:A:1:fork"], ("r:B:solution", False))
         for name in ("R0", "R1"):
             self.assertEqual(self.host.forks[f"r:{name}:continue:fork"], ("r:B:history", True))
@@ -464,6 +472,15 @@ class SearchTests(unittest.TestCase):
             self.assertFalse(self.host.inherited[name])
             self.assertIn("fix all bits", self.host.turns[name][1])
             self.assertEqual(self.host.turns[name][2], {"answer": self.host.updates["B"]})
+
+    def test_failed_product_capture_preserves_only_the_script(self):
+        self.host.reject_product = "R0"
+        result = self.execute(early_stop="off")
+        final = self.extensions("matrix_rank")[-1]
+        self.assertNotIn("R0", self.host.bindings)
+        self.assertNotIn("R0", final["scores"])
+        self.assertIn("R0", final["columns"])
+        self.assertTrue(any("product capture rejected" in note for note in result["limitations"]))
 
     def test_rejected_solution_is_reported_and_its_script_can_still_score(self):
         self.host.reject_solution = "R0"
@@ -677,9 +694,17 @@ exit 1
                              if e["node_id"] == "X"))
         self.assertFalse(result["limitations"])
 
+    def measure_output(self, output, code):
+        # Exercise the same framing, public scorer and cell mapping as a real run.
+        source = f"printf '%s' {shlex.quote(output)}; exit {code}".encode()
+        node = Candidate("A", state_id="input")
+        cell, _ = self.executor().measure(node, f"case{len(self.host.forks)}", source, 1)
+        return cell
+
     def test_deterministic_test_errors_and_unknown_fingerprints(self):
         for output, code, status in [
-            ("PASS x", 0, Verdict.PASS), ("FAIL x", 1, Verdict.FAIL),
+            ("PASS x", 0, Verdict.PASS), ("FAIL x mismatch", 1, Verdict.FAIL),
+            ("FAIL x", 1, Verdict.INVALID_TEST), ("PASS x extra", 0, Verdict.INVALID_TEST),
             ("PASS x\nPASS x", 0, Verdict.INVALID_TEST), ("PASS", 0, Verdict.INVALID_TEST),
             ("PASS x", 1, Verdict.INVALID_TEST), ("FAIL x", 0, Verdict.INVALID_TEST),
             ("harness broken", 2, Verdict.INVALID_TEST), ("", 0, Verdict.INVALID_TEST),
@@ -687,12 +712,12 @@ exit 1
             ("product crashed", 1, Verdict.UNKNOWN), ("", 42, Verdict.UNKNOWN),
         ]:
             with self.subTest(output=output, code=code):
-                cell = parse_cell(output, code)
+                cell = self.measure_output(output, code)
                 self.assertEqual(cell.status, status)
                 self.assertEqual(bool(cell.error_fingerprint), not bool(cell.checks))
         tail = "a" * 2000
-        self.assertNotEqual(parse_cell("x" + tail, 1).error_fingerprint,
-                            parse_cell("y" + tail, 1).error_fingerprint)
+        self.assertNotEqual(self.measure_output("x" + tail, 1).error_fingerprint,
+                            self.measure_output("y" + tail, 1).error_fingerprint)
 
     def test_quarantine_cancels_queued_cells_and_preserves_valid_failure(self):
         self.host.scripts["C"] = b"echo FAIL remaining missing; exit 1"
@@ -767,7 +792,7 @@ echo PASS same
     def test_timeout_and_infra_recover_without_repeating_checks(self):
         self.host.exec_errors = {
             ("A", "B", "1"): {"code": "deadline_exceeded", "message": "expired"},
-            ("B", "A", "1"): {"code": "execution_failed", "message": "sandbox unavailable"},
+            ("B", "A", "1"): {"message": "timeout settings unavailable"},
         }
         self.execute(early_stop="off")
         cells = {(c["node_id"], c["test_id"], c["attempt"]): c["status"]
@@ -792,7 +817,7 @@ echo PASS same
         self.assertEqual(ranking["excluded"], {"A": "invalid_test"})
 
     def test_product_and_test_admission_are_independent(self):
-        self.host.bad_replay.add("A")
+        self.host.bad_restore.add("A")
         self.host.scripts["B"] = b"if then"
         self.host.scripts["C"] = b"echo missing-verdict"
         self.host.updates["R1"] = self.host.updates["B"]
@@ -861,10 +886,17 @@ echo PASS same
         self.execute(terminal="plugin.failed")
         self.assertEqual(self.events[-1][1]["failure"]["code"], "NoCandidates")
 
+    def test_generic_check_names_and_diagnostics_survive_scoring(self):
+        cell = self.measure_output("PASS api/登录:ok\r\nFAIL pkg::test[3] mismatch\n", 1)
+        self.assertEqual(cell.checks, {"api/登录:ok": True, "pkg::test[3]": False})
+        self.assertEqual(cell.score, 0.5)
+        self.assertEqual(self.measure_output("\ncommand crashed", 1).status, Verdict.UNKNOWN)
+        self.assertEqual(self.measure_output("PASS ok\ncommand crashed", 1).status, Verdict.INVALID_TEST)
+
     def test_full_check_ids_survive_feedback_truncation(self):
         output = "FAIL first expected 1 actual 0\n" + "".join(
-            f"PASS check-{i} {'x' * 55}\n" for i in range(96))
-        cell = parse_cell(output, 1)
+            f"PASS check/{i}:{'x' * 55}\n" for i in range(96))
+        cell = self.measure_output(output, 1)
         self.assertNotIn("first", cell.feedback)
         self.assertFalse(cell.checks["first"])
         self.assertFalse(cell.verdict)
@@ -872,7 +904,7 @@ echo PASS same
         for output, code in [("PASS x\nFAIL x", 1), ("PASS", 0), ("PASS x", 1),
                              ("FAIL x", 0), ("", 0), ("FAIL x", 2)]:
             with self.subTest(output=output, code=code):
-                self.assertIsNone(parse_cell(output, code).verdict)
+                self.assertIsNone(self.measure_output(output, code).verdict)
 
     def test_check_ids_must_match_across_products(self):
         self.host.scripts["B"] = b"""read -r bits name < answer
