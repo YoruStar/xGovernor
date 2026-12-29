@@ -1,7 +1,7 @@
 import unittest
 
 from xgovernor_tasks.common.benchmark_util import VerificationError, oracle_identity, versioned_testcases
-from xgovernor_tasks.generic.scorer import verdict
+from xgovernor_tasks.generic.scorer import NoChecks, checks, verdict
 
 
 class VerificationTests(unittest.TestCase):
@@ -28,6 +28,20 @@ class VerificationTests(unittest.TestCase):
                     verdict(output, 1)
                 self.assertEqual(error.exception.kind, "invalid_checker")
         self.assertEqual(verdict("PASS a\r\nFAIL b mismatch\n", 1).score, 0.5)
+
+    def test_named_checks_are_published_only_after_validation(self):
+        output = "PASS api/登录\r\nFAIL pkg::test[3] mismatch\n"
+        received = []
+        self.assertEqual(verdict(output, 1, on_checks=received.append), (0.5, output, False))
+        self.assertEqual(checks(output), [
+            {"result": "pass", "line": "PASS api/登录"},
+            {"result": "fail", "line": "FAIL pkg::test[3] mismatch"},
+        ])
+        with self.assertRaises(VerificationError):
+            verdict(output, 0, on_checks=received.append)
+        with self.assertRaises(NoChecks):
+            verdict("command crashed", 1, on_checks=received.append)
+        self.assertEqual(received, [{"api/登录": True, "pkg::test[3]": False}])
 
     def test_invalid_checks_do_not_score(self):
         for output, code in (

@@ -4,7 +4,7 @@
 
 使用 `xg_go_command` 发起运行，在 `command` 中传入目标描述与选项。启动请求还接受 `start_key`、`content`、`code_source`、`config`、`algorithm_parameters`、`prompt_profile` 和 `source_session`。
 
-`tools/list` 的命令说明列出当前默认算法和已发现的算法能力。用 `command` 中的 `--algorithm` 指定算法。只有支持 `preset` 的算法才询问档次。BoN 与 MCTS 都默认跟随进度。
+`tools/list` 的命令说明列出当前默认算法和已发现的算法能力。用 `command` 中的 `--algorithm` 指定算法。只有支持 `preset` 的算法才询问档次。BoN、MCTS 和 [CrossSolve](../algorithms/crosssolve/README.md) 都默认跟随进度。使用 CrossSolve 时可传 `"command": "--algorithm crosssolve -- 修复导入失败"`，省略 `preset` 和 `prompt_profile`。
 
 ```json
 {

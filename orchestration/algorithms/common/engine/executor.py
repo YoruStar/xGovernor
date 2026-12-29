@@ -31,9 +31,15 @@ class SearchOutcome:
     first_failure: tuple[str, Exception] | None = None
     stop_details: dict = field(default_factory=dict)
     discarded: dict[str, Candidate] = field(default_factory=dict)
+    # A scheduler that has already ranked the candidates can settle selection
+    # without asking a second model to review them.
+    selected_id: str | None = None
+    limitations: tuple[str, ...] = ()
 
 
 class RunExecutor(ABC):
+    uses_author = True
+
     @abstractmethod
     def create_scheduler(self, base_state_id):
         """Return the scheduling function to run alongside the initial Author."""
@@ -333,19 +339,20 @@ class RunExecutor(ABC):
             self.event("node", node_id="root", parents=[], role="root", status="prepared")
             schedule = self.create_scheduler(base_state_id)
             fixed = getattr(strategy, "initial_policy", None) is not None
-            author_thread.start()
-            if fixed:
+            if self.uses_author:
+                author_thread.start()
+            if self.uses_author and fixed:
                 author_thread.join()
                 if strategy.author_error:
                     raise strategy.author_error
             try:
                 schedule()
             except Exception:
-                if self.search_error() is not None and not self.context.cancelled:
+                if self.uses_author and self.search_error() is not None and not self.context.cancelled:
                     # The initial Author also observes the search abort in wait_job.
                     author_thread.join()
                 raise
-            if self._initial_author_failure is not None and not self.context.cancelled:
+            if self.uses_author and self._initial_author_failure is not None and not self.context.cancelled:
                 author_thread.join()
             while author_thread.is_alive():
                 self.check()
@@ -417,7 +424,14 @@ class RunExecutor(ABC):
             selection_reason = "highest score; stable tie-break"
             review = dict(method="rank", shortlisted=0, repair=False)
             try:
-                if task is not None:
+                if outcome.selected_id is not None:
+                    selected = next((n for n in nodes if n.node_id == outcome.selected_id), None)
+                    if selected is None or best_score - selected.score > 1e-12:
+                        raise ValueError("scheduler selected an ineligible or lower-scoring candidate")
+                    decisions[selected.node_id].update(reason="selected", eligible=True)
+                    selection_reason = "highest score; scheduler tie-break"
+                    review.update(method="scheduler", shortlisted=len(tied))
+                elif task is not None:
                     selector_parent_state_id = getattr(strategy, "author_state_id", None) or base_state_id
                     selected = select_node(
                         tied, task, fallback, base_state_id=base_state_id,
@@ -467,7 +481,7 @@ class RunExecutor(ABC):
                     "content": f"status={getattr(strategy.task, 'official_status', None) or ('passed' if official_result[0] else 'failed')}; {getattr(strategy.task, 'official_reason', '')}",
                 })
             candidates = [{"candidate_id": n.node_id, "state_id": n.state_id, "score": n.score, "evaluation_version": f"{version}:oracle-v{n.oracle_version}" if n.oracle_version is not None else version, "summary": n.feedback, "evidence_refs": [n.node_id], **({"stop_reason": n.stop_reason} if n.stop_reason else {})} for n in result_nodes]
-            limitations = list(selection_notes)
+            limitations = [*selection_notes, *outcome.limitations]
             for node in outcome.candidates:
                 if node.failed:
                     limitations.append(f"Failed node {node.node_id}: {node.feedback}")

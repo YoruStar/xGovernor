@@ -26,13 +26,15 @@
 
 ## 评分与选择
 
-[实时跟随显示](../contract/query/src/follow.rs)与[回放前端](static/replay.js)使用 [MCTS](../algorithms/mcts/resources/events-v1.schema.json) 和 [BoN](../algorithms/bon/resources/events-v1.schema.json) 上报的整数评分版本 `revision`。发布新版本或收到更高版本的测量时，当前分数会清空，迟到的旧版本事件只保留在历史记录中。
+[实时跟随显示](../contract/query/src/follow.rs)与[回放前端](static/replay.js)使用 [MCTS](../algorithms/mcts/resources/events-v1.schema.json)、[BoN](../algorithms/bon/resources/events-v1.schema.json) 和 [CrossSolve](../algorithms/crosssolve/resources/events-v1.schema.json) 上报的整数评分版本 `revision`。发布新版本或收到更高版本的测量时，当前分数会清空，迟到的旧版本事件只保留在历史记录中。
 
 | 事件 | 对节点当前评分的影响 |
 | --- | --- |
 | `evaluation`、`selection_decision` | 当前版本的测量有效（`valid`）且具备终选资格（`eligible`）时展示分数，否则清除该节点的当前分数。没有整数版本的记录不更新评分。 |
-| `evaluation_failed` | 清除该节点在当前版本的分数。 |
+| `evaluation_failed` | 清除该节点在当前版本的分数。CrossSolve 带 `test_id` 的事件只表示单个验证格执行失败，不会清除上一轮完整排名。 |
 | `score` | 保留原始指标和版本标签，供查看历史事件。 |
+
+CrossSolve 的 `revision` 对应交叉验证轮次。首轮早停原因见[算法说明](../algorithms/crosssolve/README.md#流水线和首轮早停)。旧记录的 `reason` 为 `early_stop_satisfied` 时，使用 `condition` 区分停止原因。
 
 摘要显示当前合格候选的最高分。同分时摘要显示节点 ID 最小的候选，最终选中结果以 `selection` 事件为准。
 

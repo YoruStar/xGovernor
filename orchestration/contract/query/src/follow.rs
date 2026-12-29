@@ -149,7 +149,22 @@ pub fn first_line(text: &str) -> String {
     line
 }
 
-fn extension(name: &str, data: &Value) -> Option<String> {
+fn stop_reason<'a>(namespace: &str, data: &'a Value) -> &'a str {
+    let reason = data["reason"].as_str().unwrap_or("unknown reason");
+    if namespace != "crosssolve" || reason != "early_stop_satisfied" {
+        return reason;
+    }
+    // Legacy CrossSolve records stored the actual reason in condition.
+    match data["condition"].as_str() {
+        Some(
+            condition @ ("all_pass" | "all_equal" | "leader_pass" | "no_repair_target"
+            | "no_valid_tests"),
+        ) => condition,
+        _ => "CrossSolve stopped early",
+    }
+}
+
+fn extension(namespace: &str, name: &str, data: &Value) -> Option<String> {
     let node = data["node_id"].as_str().unwrap_or("—");
     let parent = data["parent_id"].as_str().unwrap_or("—");
     Some(match name {
@@ -244,7 +259,13 @@ fn extension(name: &str, data: &Value) -> Option<String> {
             first_line(data["reason"].as_str().unwrap_or(""))
         ),
         "search_stopped" => {
-            let reason = match data["reason"].as_str().unwrap_or("unknown reason") {
+            let reason = match stop_reason(namespace, data) {
+                "all_pass" => "all candidates passed all checks".into(),
+                "leader_pass" => "the leader passed all checks".into(),
+                "all_equal" => "all candidates have equal weighted scores".into(),
+                "no_repair_target" => "no failing valid checks for the leader".into(),
+                "no_valid_tests" => "no valid tests".into(),
+                "matrix_budget" => "insufficient cross-validation budget".into(),
                 "node_budget" => "expansion budget exhausted".into(),
                 "no_expandable_nodes" => "no expandable nodes".into(),
                 "user_cancelled" => "cancelled by user".into(),
@@ -514,7 +535,12 @@ impl Follow {
                 }
                 let node = data["node_id"].as_str().unwrap_or("");
                 self.tree_event(&name, node, &data);
-                if name == "search_stopped" && data["reason"] == "invalid_scoring_basis" {
+                if name == "search_stopped"
+                    && matches!(
+                        stop_reason(&namespace, &data),
+                        "invalid_scoring_basis" | "no_valid_tests"
+                    )
+                {
                     self.invalid_scoring_basis = true;
                     self.scores.clear();
                 } else if name == "oracle" && node == "author" {
@@ -550,10 +576,24 @@ impl Follow {
                 } else if matches!(
                     name.as_str(),
                     "evaluation" | "evaluation_failed" | "selection_decision"
-                ) {
+                ) && !(namespace == "crosssolve"
+                    && name == "evaluation_failed"
+                    && data.get("test_id").is_some())
+                {
+                    // Old CrossSolve runs did not close pending_score after evaluation.
+                    if namespace == "crosssolve"
+                        && name == "evaluation"
+                        && self
+                            .nodes
+                            .get(node)
+                            .is_some_and(|n| n.status == "pending_score")
+                    {
+                        self.node(node).status = "completed".into();
+                        self.active.remove(node);
+                    }
                     self.update_score(node, &data);
                 }
-                extension(&name, &data)?
+                extension(&namespace, &name, &data)?
             }
             EventPayload::Extension {
                 namespace,
@@ -1133,6 +1173,7 @@ fn label(status: &str) -> &str {
         "forking" => "分叉中",
         "solving" => "解题中",
         "pending_score" => "待评分",
+        "stopped" => "已停止",
         "scoring" => "评分中",
         "completed" => "完成",
         "cancelled" => "已取消",
@@ -1203,6 +1244,10 @@ fn finish(page: &StatusResponse, selected: &[String]) -> String {
 fn search_stop_reasons_distinguish_budget_frontier_and_failures() {
     for (reason, label) in [
         ("node_budget", "expansion budget exhausted"),
+        (
+            "early_stop_satisfied",
+            "full-score threshold met and author idle",
+        ),
         ("no_expandable_nodes", "no expandable nodes"),
         ("no_candidates", "no eligible candidates"),
         ("user_cancelled", "cancelled by user"),
@@ -1210,9 +1255,44 @@ fn search_stop_reasons_distinguish_budget_frontier_and_failures() {
     ] {
         let data = serde_json::json!({"reason": reason});
         assert_eq!(
-            extension("search_stopped", &data),
+            extension("mcts", "search_stopped", &data),
             Some(format!("Search stopped: {label}"))
         );
+    }
+}
+
+#[test]
+fn crosssolve_scores_are_live_and_stops_do_not_assume_an_author() {
+    let events: Vec<RunEvent> =
+        serde_json::from_str(include_str!("../../../viewer/tests/crosssolve-events.json")).unwrap();
+    let mut legacy = Follow::default();
+    legacy.consume(events[0].clone());
+    legacy.consume(events[2].clone());
+    assert_eq!(legacy.nodes["A"].status, "completed");
+    assert!(legacy.active.is_empty());
+    let mut follow = Follow::default();
+    for event in events {
+        follow.consume(event);
+    }
+    assert_eq!(follow.best_score(), Some(("A", 0.0)));
+    assert_eq!(follow.nodes["A"].status, "completed");
+    assert!(follow.active.is_empty());
+    for (reason, label) in [
+        ("all_equal", "all candidates have equal weighted scores"),
+        ("all_pass", "all candidates passed all checks"),
+        ("leader_pass", "the leader passed all checks"),
+        ("no_repair_target", "no failing valid checks for the leader"),
+        ("no_valid_tests", "no valid tests"),
+    ] {
+        for data in [
+            serde_json::json!({"reason":reason}),
+            serde_json::json!({"reason":"early_stop_satisfied","condition":reason}),
+        ] {
+            assert_eq!(
+                extension("crosssolve", "search_stopped", &data),
+                Some(format!("Search stopped: {label}"))
+            );
+        }
     }
 }
 

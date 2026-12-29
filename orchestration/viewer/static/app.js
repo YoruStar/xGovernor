@@ -851,11 +851,12 @@
     const parts = [];
     if (!atEnd) parts.push(el("p", { class: "muted", text: "回放尚未到结尾；以下是运行的最终结果。" }));
     const result = record.result;
+    const stop = R.resultStop(record, state);
     const run = record.run || {};
     parts.push(el("h2", { text: "结果" }), fields([
       ["状态", value(R.STATUS_TEXT[run.status] || run.status)],
       ["摘要", value(result ? result.summary : run.summary)],
-      ["停止原因", result && result.stop_reason ? (R.STOP_TEXT[result.stop_reason] || result.stop_reason) : none()],
+      ["停止原因", stop ? (R.STOP_TEXT[stop] || stop) : none()],
       ["选中", value(result && result.selected_candidate_id)],
       ["限制", result && result.limitations && result.limitations.length ? el("span", { class: "prose", text: result.limitations.join("\n") }) : none("无")],
     ]));

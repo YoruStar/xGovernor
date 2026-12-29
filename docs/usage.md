@@ -40,16 +40,25 @@ Linux 默认启用 [worktree 命令隔离](configuration.md#worktree-命令隔�
 
 ### 选择求解算法
 
-希望各路从同一份代码独立尝试、使用同一份脚本评分时，选 BoN（Best-of-N）。希望根据上一轮结果继续改进时，选 MCTS。用 `xg-go algorithms` 列出已安装的算法。
+用 `xg-go algorithms` 查看已安装的算法。初次安装默认使用 MCTS，可在[部署配置](configuration.md#算法默认参数)中修改。
+
+| 算法 | 适用场景 |
+| --- | --- |
+| MCTS | 根据已有分数选择要继续改进的分支，可用搜索档次控制预算。 |
+| BoN（Best-of-N） | 从同一份代码独立尝试多次，用同一份脚本评分。 |
+| [CrossSolve](../orchestration/algorithms/crosssolve/README.md) | 各路分别提交补丁和测试，让不同实现接受彼此的检查。 |
 
 ```bash
 xg-go run -a bon --param n=6 --param max_concurrent=3 -- "修复导入失败"
 xg-go run -a mcts --preset Low -- "修复导入失败"
+xg-go run -a crosssolve --param max_concurrent=3 -- "修复导入失败"
 ```
 
 BoN 默认独立尝试 6 次，同时最多处理 3 个候选。单路失败消耗一次机会，提前得到满分也会继续。相同补丁会在终选时去重。所有实测都得零分时仍会选出一个结果，请查看验证报告再决定是否采用。没有可用实测时，运行失败。
 
-两种算法都默认跟随进度。回放时，BoN 的候选在根节点下并列展示。未指定算法时，使用[部署默认值](configuration.md#算法默认参数)，初次安装为 MCTS。
+CrossSolve 首轮由 A、B、C 独立求解。默认在领先候选通过所有有效检查，或完整矩阵中所有候选同分时早停。否则 R0、R1 从领先候选继续修复，最后由 X 尝试找出反例。无有效测试时运行失败，不会自动写回。加权得分反映候选间的相对表现，检查是否全部通过要看 [运行记录中的 `evaluation.passed`](viewer.md#核对-crosssolve-结果)。
+
+三种算法都默认跟随进度。回放时，BoN 的候选在根节点下并列展示。
 
 ### 使用外置输入和工具链
 
@@ -119,7 +128,7 @@ rpmbuild --define "_tmppath $TMPDIR" --define "_topdir $HOME/build" -bp package.
    /xg-go 修复读取空文件时的解析错误，并补一个回归用例
    ```
 
-   也可以用 `/bon` 或 `/mcts` 指定算法。仅 MCTS 需要选择[搜索档次](#搜索档次)。任务开始后，对话里会显示运行编号和进度。
+   也可以用 `/bon`、`/crosssolve` 或 `/mcts` 指定算法。仅 MCTS 需要选择[搜索档次](#搜索档次)。任务开始后，对话里会显示运行编号和进度。
 
 2. 中途停止查看后，在对话里用原编号查当前进度。
 
@@ -167,7 +176,7 @@ OpenCode 在工具进度区更新搜索树。xiaoO 按页追加事件，支持 M
 
 ### 取回单个候选
 
-如果 MCTS 或 BoN 通用任务在评分前结束，可从运行记录中找到 `stage` 为 `pending_score` 的 `node_stage` 事件，复制其中的 `data.node_id`。下面的命令取回节点 `root/c1` 的补丁，供人工检查。
+如果 MCTS、BoN 或 CrossSolve 通用任务在评分前结束，可从运行记录中找到 `stage` 为 `pending_score` 的 `node_stage` 事件，复制其中的 `data.node_id`。下面的命令取回节点 `root/c1` 的补丁，供人工检查。
 
 ```sh
 xg-go export RUN_ID --pending root/c1 --output candidate.json
@@ -187,9 +196,9 @@ xg-go export RUN_ID --candidate root/c1 --output reviewed.json
 
 ### 核对搜索过程
 
-- 按运行内 `sequence` 查看事件。用 `dispatch_index` 串起每次预留、提交和结束或丢弃。实际分支创建从 `node_stage.forking` 开始。
+- 按运行内 `sequence` 查看事件。用 `dispatch_index` 串起每次预留、提交和结束或丢弃。MCTS 和 BoN 用 `node_stage.forking` 标记开始分叉。
 - `candidate_artifact` 使用任务准备后的干净根。查看器按同一运行、基准和完整差异摘要归组，区分最先待评分的节点、最浅深度、送审代表与赢家。空补丁、无法解析的补丁和二进制摘要不计为已核实的产品。交付相对原始输入，`selected_artifact.comparable` 为假时请分别检查两份差异。
-- 评分看 `evaluation` 的脚本 SHA-256、评分器版本、候选快照和实测结果。相同版本号可能对应不同脚本。失败的复测见 `evaluation_failed`。终选逐节点依据见 `selection_decision`，实际入围数、修复和回退见 `selection_review`。
+- 评分看 `evaluation` 的评分器版本、候选快照和实测结果。MCTS 和 BoN 的脚本摘要见 `oracle_sha256`。CrossSolve 每轮可用多份脚本，按 `assets.test_id` 和 `script_sha256` 核对各列。相同版本号可能对应不同脚本。失败的复测见 `evaluation_failed`。终选逐节点依据见 `selection_decision`，实际入围数、修复和回退见 `selection_review`。
 - 首次可评分指首个节点进入评分阶段，首次通过要求存在完整补丁且对应快照实测通过。用时从受理算至终态。按 `job_id` 关联 `turn_binding`、`agent.job_started` 和 `agent.job_usage`。总量取 `usage`，请勿累加进度快照。标为不完整时，已观察到的 token 数仅为下界。缺失费用和缓存量无法推算。
 
 ### 开发测试用的同题对照
@@ -247,7 +256,7 @@ Uninitialized submodules:
 
 用 `--agent opencode` 或 `--agent xiaoo` 选择本次任务的 Agent，也可以和 `--request` 一起用。
 
-在 OpenCode 中，先切换模型和变体，再提交 `/bon <目标>`、`/mcts <目标>` 或 `/xg-go <目标>`。插件会把提交消息实际使用的提供商、模型和可选变体保存到本次运行中。为[角色指定模型](configuration.md#算法默认参数)时，该角色的设置优先。运行中切换模型只影响下次提交。xg-go 在执行机器上按提供商读取凭据，启动请求只携带模型标识。直接使用 CLI 且未指定模型时，仍沿用 OpenCode 的默认模型。
+在 OpenCode 中，先切换模型和变体，再提交 `/bon <目标>`、`/crosssolve <目标>`、`/mcts <目标>` 或 `/xg-go <目标>`。插件会把提交消息实际使用的提供商、模型和可选变体保存到本次运行中。为[角色指定模型](configuration.md#算法默认参数)时，该角色的设置优先。运行中切换模型只影响下次提交。xg-go 在执行机器上按提供商读取凭据，启动请求只携带模型标识。直接使用 CLI 且未指定模型时，仍沿用 OpenCode 的默认模型。
 
 用 `--repo PATH` 指定另一个仓库。
 

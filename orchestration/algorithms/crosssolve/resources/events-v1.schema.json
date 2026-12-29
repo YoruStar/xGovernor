@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:xgovernor:crosssolve:events:1",
+  "type": "object",
+  "required": ["type", "payload"],
+  "properties": {
+    "type": {"enum": ["node", "score", "selection", "artifact", "extension"]},
+    "payload": {"type": "object"}
+  },
+  "if": {"properties": {"type": {"const": "extension"}}},
+  "then": {"properties": {"payload": {
+    "required": ["namespace", "version", "schema", "name", "data"],
+    "properties": {
+      "namespace": {"const": "crosssolve"}, "version": {"const": "1"},
+      "schema": {"const": "urn:xgovernor:crosssolve:events:1"},
+      "name": {"type": "string"}, "data": {"type": "object"}
+    },
+    "allOf": [
+      {
+        "if": {"properties": {"name": {"const": "dispatch"}}},
+        "then": {"properties": {"data": {
+          "required": ["action","node_id","parent_id","depth","dispatch_index"],
+          "properties": {"action": {"enum":["reserved","submitted","discarded","finished"]},
+                         "dispatch_index": {"type":"integer","minimum":1}}
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "selection_decision"}}},
+        "then": {"properties": {"data": {
+          "required":["node_id","revision","valid","eligible","score","reason","submitted_chars","group","representative","label"],
+          "properties": {"revision":{"type":["integer","null"]},"eligible":{"type":"boolean"}},
+          "oneOf": [
+            {"properties":{"revision":{"type":"integer"},"valid":{"const":true},"score":{"type":"number"}}},
+            {"properties":{"valid":{"const":false},"eligible":{"const":false},"score":{"type":"null"}}}
+          ]
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "read_prefix"}}},
+        "then": {"properties": {"data": {
+          "required": ["node_id", "reason", "state_ref", "tokens", "elapsed_ms", "job_id"],
+          "properties": {
+            "node_id": {"const": "prefix"}, "reason": {"type": "string"},
+            "state_ref": {"type": ["string", "null"]}, "job_id": {"type": ["string", "null"]},
+            "tokens": {"type": "integer", "minimum": 0}, "elapsed_ms": {"type": "integer", "minimum": 0}
+          }
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "evaluation"}}},
+        "then": {"properties": {"data": {
+          "required": ["node_id","state_ref","purpose","revision","score","passed","valid","eligible","scorer_version","oracle_sha256","elapsed_ms"],
+          "properties": {
+            "revision": {"type":"integer","minimum":1}, "purpose": {"enum":["solver","retest"]},
+            "score": {"type":"number"}, "passed": {"type":"boolean"},
+            "valid": {"const":true}, "eligible": {"type":"boolean"}, "elapsed_ms": {"type":"integer","minimum":0}
+          }
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "evaluation_failed"}}},
+        "then": {"properties": {"data": {
+          "required": ["node_id","revision","purpose","reason","valid","eligible"],
+          "properties": {"valid":{"const":false},"eligible":{"const":false}}
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "search_stopped"}}},
+        "then": {"properties": {"data": {
+          "required": ["reason"],
+          "properties": {"reason":{"enum":["all_pass","leader_pass","no_repair_target","all_equal",
+            "node_budget","matrix_budget","no_candidates","invalid_scoring_basis","execution_error","user_cancelled"]}}
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "matrix_cell"}}},
+        "then": {"properties": {"data": {
+          "required": ["node_id", "test_id", "revision", "attempt", "elapsed_ms", "verdict", "feedback"],
+          "properties": {
+            "verdict": {"type": ["boolean", "null"]}, "attempt": {"enum": [1, 2]},
+            "status": {"enum": ["pass", "fail", "invalid_test", "infra_error", "timeout", "unknown"]},
+            "error_fingerprint": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"}
+          }
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "test_quarantined"}}},
+        "then": {"properties": {"data": {
+          "required": ["test_id", "revision", "status", "error_fingerprint", "skipped"],
+          "properties": {
+            "status": {"const": "invalid_test"},
+            "error_fingerprint": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "skipped": {"type": "integer", "minimum": 0}
+          }
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "matrix_rank"}}},
+        "then": {"properties": {"data": {
+          "required": ["revision", "winner", "scores", "columns", "excluded", "weighting", "entropy_weight", "matrix_runs"]
+        }}}
+      }
+    ]
+  }}}
+}
