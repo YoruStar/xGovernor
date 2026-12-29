@@ -30,7 +30,47 @@ pub struct EnvironmentLimits {
 #[serde(transparent)]
 pub struct EnvironmentRoots(BTreeSet<PathBuf>);
 
+#[derive(Default)]
+pub(super) struct CapturePolicy<'a> {
+    pub protected: &'a [PathBuf],
+    pub secrets: &'a [String],
+}
+
+struct ProtectedFiles(BTreeSet<(u64, u64)>);
+
+impl ProtectedFiles {
+    fn check(&self, stat: &rustix::fs::Stat) -> Result<()> {
+        if self.0.contains(&(stat.st_dev as u64, stat.st_ino)) {
+            return Err(invalid("environment aliases a protected host path"));
+        }
+        Ok(())
+    }
+}
+
 impl EnvironmentRoots {
+    // The provider uses canonical workspace roots. Check both names of a
+    // configured symlink and retain file identities to catch hard links.
+    fn protected_files(&self, workspace: &Path, paths: &[PathBuf]) -> Result<ProtectedFiles> {
+        let mut identities = BTreeSet::new();
+        for path in paths {
+            let resolved = super::isolation::protected_directory(path)?;
+            for root in &self.0 {
+                let root = workspace.join(root);
+                if super::overlaps(&root, path) || super::overlaps(&root, &resolved) {
+                    return Err(invalid("environment overlaps a protected host path"));
+                }
+            }
+            match path.metadata() {
+                Ok(meta) => {
+                    identities.insert((meta.dev(), meta.ino()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io(error)),
+            }
+        }
+        Ok(ProtectedFiles(identities))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -163,7 +203,8 @@ fn check_path(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_roots(paths: &[String]) -> Result<EnvironmentRoots> {
+/// Check the host selection without opening a checkout or walking its contents.
+pub fn validate_roots(paths: &[String]) -> Result<EnvironmentRoots> {
     let mut roots = BTreeSet::new();
     for path in paths {
         let path = path.strip_suffix('/').unwrap_or(path);

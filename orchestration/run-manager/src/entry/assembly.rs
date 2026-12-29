@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use super::solver;
 use crate::{config::*, Result, RunManager};
-use orchestration_backend_own::OwnBackend;
+use orchestration_backend_own::{OwnBackend, WorktreeEnvironment};
 use orchestration_contract::{
     execution::*,
     run::{BackendKind, RunError, RunErrorCode},
@@ -132,7 +132,7 @@ pub(super) async fn assemble(
                     source_repository: source.into(),
                 },
                 mode,
-                &config.worktree_protected_paths(mode),
+                &config.worktree_protected_paths(),
                 descriptor.read_only_paths(),
             )
             .map_err(|e| {
@@ -161,6 +161,14 @@ pub(super) async fn assemble(
             Default::default(),
             provider,
             source.to_str().ok_or("worktree path must be UTF-8")?.into(),
+            WorktreeEnvironment {
+                paths: descriptor.environment_paths().to_vec(),
+                known_secrets: if resolve_files && !descriptor.environment_paths().is_empty() {
+                    crate::worker::configured_secrets(config)
+                } else {
+                    Vec::new()
+                },
+            },
         )?;
         (own, manager)
     } else {

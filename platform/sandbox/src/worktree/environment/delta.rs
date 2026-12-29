@@ -4,7 +4,8 @@
 use super::baseline::{create_file, descend, duplicate, reflink, Entry, Kind};
 use super::{
     check_path, check_repository_boundary, content::Scanner, directory, locate_root, open_file,
-    Baseline, Budget, EnvironmentLimits, EnvironmentRoots, RootLocation,
+    Baseline, Budget, CapturePolicy, EnvironmentLimits, EnvironmentRoots, ProtectedFiles,
+    RootLocation,
 };
 use crate::worktree::{
     ensure_directory, invalid, io, is_directory, remove_directory, repository, Id, Result,
@@ -44,8 +45,10 @@ impl Baseline {
         id: Id,
         commit: &str,
         limits: EnvironmentLimits,
-        secrets: &[String],
+        policy: CapturePolicy<'_>,
     ) -> Result<Option<Id>> {
+        let CapturePolicy { protected, secrets } = policy;
+        let protected = self.roots.protected_files(workspace, protected)?;
         let mut remaining: BTreeMap<PathBuf, Entry> =
             serde_json::from_reader(self.manifest).map_err(io)?;
         let mut delta = Delta::default();
@@ -59,6 +62,7 @@ impl Baseline {
                 parent,
                 path,
                 remaining.remove(path),
+                &protected,
                 &mut budget,
                 &mut links,
             )
@@ -129,6 +133,7 @@ impl Baseline {
             if let Change::File { bytes, sha256, .. } = change {
                 let parent = descend(&anchor, path.parent().unwrap(), false)?;
                 let source = open_file(parent, Path::new(path.file_name().unwrap()))?;
+                protected.check(&rustix::fs::fstat(&source).map_err(io)?)?;
                 copy_verified(
                     &source,
                     &stage,
@@ -179,11 +184,13 @@ impl Delta {
         parent: &File,
         path: &Path,
         old: Option<Entry>,
+        protected: &ProtectedFiles,
         budget: &mut Budget,
         links: &mut Vec<PathBuf>,
     ) -> Result<bool> {
         let name = Path::new(path.file_name().unwrap());
         let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+        protected.check(&stat)?;
         let mode = stat.st_mode as u32 & 0o777;
         let kind = FileType::from_raw_mode(stat.st_mode);
         check_path(path, kind.is_dir())?;

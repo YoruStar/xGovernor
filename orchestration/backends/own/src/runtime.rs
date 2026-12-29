@@ -1157,6 +1157,7 @@ pub(crate) mod tests {
             Default::default(),
             provider.clone(),
             "https://example.invalid/fixture.git".into(),
+            Default::default(),
         )
         .unwrap();
         let start = || {

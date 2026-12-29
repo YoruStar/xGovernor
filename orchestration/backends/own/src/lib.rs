@@ -173,7 +173,15 @@ impl Environment {
     }
 }
 
+/// Host-selected assets for a local checkout. Only the paths enter the run ledger.
+#[derive(Default)]
+pub struct WorktreeEnvironment {
+    pub paths: Vec<String>,
+    pub known_secrets: Vec<String>,
+}
+
 struct WorktreeSource {
+    environment: WorktreeEnvironment,
     provider: Arc<WorktreeProvider>,
     repository: String,
     _execution_lock: RunLock,
@@ -321,6 +329,7 @@ impl OwnBackend {
         bootstrap: RuntimeExtensions,
         provider: Arc<WorktreeProvider>,
         repository: String,
+        environment: WorktreeEnvironment,
     ) -> BackendResult<Self> {
         if policy == NetworkPolicy::Offline {
             return Err(error(
@@ -357,6 +366,7 @@ impl OwnBackend {
             Some(WorktreeSource {
                 provider,
                 repository,
+                environment,
                 _execution_lock: execution_lock,
             }),
         )?;
@@ -401,6 +411,7 @@ impl OwnBackend {
         if let Some(source) = &worktree {
             admission["worktree"] = serde_json::json!({
                 "repository": source.repository,
+                "environment_paths": source.environment.paths,
             });
         }
         if let Some(old) = store.get::<serde_json::Value>("admission", "run")? {

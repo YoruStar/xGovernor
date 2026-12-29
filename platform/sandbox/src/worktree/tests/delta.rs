@@ -316,6 +316,26 @@ async fn unchanged_link_cannot_escape_after_an_intermediate_directory_is_replace
 }
 
 #[tokio::test]
+async fn protected_host_file_cannot_be_linked_into_an_environment_delta() {
+    let fixture = checkout();
+    let protected = fixture._root.path().join("approval");
+    fs::write(&protected, [0xff; 32]).unwrap();
+    let provider = WorktreeProvider::open(
+        fixture.config.clone(),
+        WorktreeIsolation::None,
+        std::slice::from_ref(&protected),
+    )
+    .unwrap();
+    let request = freeze(&fixture, &provider).await;
+    let branch = provider.create(request).await.unwrap();
+    let alias = workspace(&branch).join(ROOT).join("data");
+    fs::hard_link(&protected, &alias).unwrap();
+    assert!(provider.checkpoint(checkpoint(&branch)).await.is_err());
+    fs::remove_file(alias).unwrap();
+    make_snapshot(&provider, &branch).await;
+}
+
+#[tokio::test]
 async fn sensitive_candidate_assets_are_rejected_before_publication() {
     let fixture = checkout();
     let provider = fixture.provider();

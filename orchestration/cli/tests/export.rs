@@ -40,6 +40,50 @@ fn start(runs: &std::path::Path) -> orchestration_run_manager::Result<(RunManage
 }
 
 #[test]
+fn invalid_environment_paths_do_not_block_existing_runs() -> orchestration_run_manager::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (_manager, id) = start(&root.path().join("runs"))?;
+    let config = root.path().join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "runs_dir":"runs", "algorithms_dir":"unused",
+            "backends":[{"kind":"worktree","driver":"own",
+                "worktree":{"isolation":"none","environment_paths":["../deps"]}}]
+        }))?,
+    )?;
+    let check = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+        .arg("--config")
+        .arg(&config)
+        .arg("check")
+        .output()?;
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stderr).contains("environment_paths"));
+    let cli = |args: &[&str]| -> orchestration_run_manager::Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_xg-go"))
+            .current_dir(root.path())
+            .arg("--config")
+            .arg(&config)
+            .arg("--json")
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        if output.stdout.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    assert_eq!(cli(&["status", &id])?["run"]["status"], "running");
+    assert_eq!(cli(&["cancel", &id])?["status"], "cancelling");
+    assert_eq!(cli(&["status", &id])?["run"]["status"], "cancelling");
+    assert_eq!(cli(&["result", &id])?["run"]["status"], "cancelling");
+    assert_eq!(cli(&["list"])?["runs"][0]["run_id"], id);
+    cli(&["export", &id, "--output", "record.json"])?;
+    assert!(root.path().join("record.json").is_file());
+    Ok(())
+}
+
+#[test]
 fn truncated_patch_is_damaged() -> orchestration_run_manager::Result<()> {
     let root = tempfile::tempdir()?;
     let (manager, id) = start(root.path())?;

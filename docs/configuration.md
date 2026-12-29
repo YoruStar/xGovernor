@@ -282,7 +282,7 @@ MCTS 和 BoN 共用 `task.artifact_policy`。默认无需配置。要排除任�
 }
 ```
 
-两个列表都可省略。路径相对于仓库根目录，按文件名或目录及其子路径匹配，不展开通配符。配置只作用于新增文件。显式包含优先于任务忽略、仓库忽略和默认缓存规则，不能放行平台、任务私有路径或新增的敏感文件。
+两个列表都可省略。路径相对于仓库根目录，按文件名或目录及其子路径匹配，不展开通配符。配置只作用于新增文件。显式包含优先于任务忽略、仓库忽略和默认缓存规则，不能放行平台、任务私有路径或新增的敏感文件。`include_new_paths` 不得与 [Worktree 预装依赖](#worktree-预装依赖)的目录重叠。
 
 任务启动时冻结仓库各级 `.gitignore`，包括输入中尚未跟踪的规则文件，按 Git 语义处理 `!`。子模块和嵌套仓库使用各自的规则。候选修改的 `.gitignore` 可以交付，其规则留到下次运行生效。导入和交付均不读取个人全局忽略配置。原仓库的 `.git/info/exclude` 只参与输入导入。已有产品文件的修改、删除及权限和类型变化会保留。`build/`、`dist/` 和 `target/` 默认按普通目录处理。新增的 `.hypothesis/`、`venv/`、`__pycache__/` 等运行缓存默认排除，普通文件 `fixtures/.hypothesis` 仍可交付。
 
@@ -312,7 +312,7 @@ MCTS 和 BoN 共用 `task.artifact_policy`。默认无需配置。要排除任�
 
 | `kind` | 同一项里还要填什么 | 使用条件 |
 | --- | --- | --- |
-| `worktree` | 可选 `worktree.isolation`、`worktree.read_only_paths` | Linux 默认 `bwrap`，macOS 仅支持 `none`。共享网络，拒绝离线或强于 `workspace` 的隔离要求。 |
+| `worktree` | 可选 `worktree.isolation`、`worktree.read_only_paths`、`worktree.environment_paths` | Linux 默认 `bwrap`，macOS 仅支持 `none`。共享网络，拒绝离线或强于 `workspace` 的隔离要求。 |
 | `e2b` | `e2b` 对象，见[示例](#添加-e2b)和[字段表](#e2b-配置) | 只有 E2B 支持[上传本机仓库](#本机工作区上传)，使用 `base` 模板。 |
 | `docker` | `docker.image` 填本机已有的镜像，`docker.socket` 默认 `/var/run/docker.sock` | 支持 `--task generic` 任务引用，不支持上传本机仓库。 |
 
@@ -346,6 +346,26 @@ Linux 上省略 `worktree` 或 `isolation` 时，默认值为 `bwrap`。在 `con
 **关闭隔离会允许命令以你的权限读写和删除工作树外的宿主文件。** 只在完全信任代码且能接受该风险时，将上例的 `"bwrap"` 改为 `"none"`，并保持 `read_only_paths` 为空。macOS 默认且仅支持 `none`。
 
 使用 `none` 时，命令行会在受理任务时向标准错误输出告警。`--json` 的标准输出仍是 JSON。stdio MCP 在文本和 `structuredContent.result.warning` 中返回告警，OpenCode 和 xiaoO 插件沿用该结果。
+
+#### Worktree 预装依赖
+
+本机仓库已安装的 Node.js 依赖可以直接带进工作树。`worktree.environment_paths` 默认为 `[]`，不复制被 Git 忽略的依赖。要启用它，在 `config.json` 的 `backends` 中修改 Worktree 条目。下面的示例同时选中前后端依赖。
+
+```json
+{
+  "kind": "worktree",
+  "driver": "own",
+  "worktree": {
+    "environment_paths": ["backend/node_modules", "frontend/node_modules"]
+  }
+}
+```
+
+只列出仓库根目录下已存在、被 Git 忽略且不含跟踪文件的目录。使用相对路径，不能包含 `..`、通配符，也不能重复或互相包含。任务受理时锁定列表，记录在 `state.json` 的 `worktree_environment_paths` 中。运行请求、Agent 和算法插件都不能更改它。
+
+后台进程准备工作树时才复制依赖。只选择可信目录，事先移除凭据和私钥。检测到敏感文件或越界链接会报错。每个分支使用独立副本，续跑保留该分支的修改，独立评分使用初始副本。这些目录及其改动均不进入补丁或 `workspace.tar`。
+
+Python `.venv` 中的脚本常在首行写死解释器的绝对路径，建议使用[外置只读工具链](usage.md#使用外置输入和工具链)。构建缓存换路径后也可能失效。
 
 #### Docker generic 任务
 

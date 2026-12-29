@@ -18,7 +18,7 @@ use platform_contracts_sandbox::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use self::environment::{Baseline, EnvironmentLimits};
+use self::environment::{Baseline, CapturePolicy, EnvironmentLimits};
 use self::git::Repository;
 use self::ledger::{Ledger, Phase, Record, Resource};
 use crate::OperationAttach;
@@ -138,6 +138,7 @@ pub struct WorktreeProvider {
     config: Arc<WorktreeConfig>,
     bwrap: Option<Arc<isolation::Bwrap>>,
     recovery_only: bool,
+    protected: Arc<[PathBuf]>,
     delta_limits: EnvironmentLimits,
     environment_secrets: Arc<Mutex<(String, Vec<String>)>>,
     operations: Arc<Mutex<HashMap<Id, Weak<operations::WorktreeOperations>>>>,
@@ -221,7 +222,16 @@ impl WorktreeProvider {
                     remove_directory(&env)?;
                 }
             }
-            let baseline = Baseline::stage(state, source, &paths, limits, &known_secrets)?;
+            let baseline = Baseline::stage(
+                state,
+                source,
+                &paths,
+                limits,
+                CapturePolicy {
+                    protected: &provider.protected,
+                    secrets: &known_secrets,
+                },
+            )?;
             let roots = baseline
                 .as_ref()
                 .map(|pending| pending.roots.clone())
@@ -312,6 +322,7 @@ impl WorktreeProvider {
         }
         let mut provider = Self::from_config(config);
         provider.bwrap = bwrap;
+        provider.protected = protected.into();
         provider.recovery_only = false;
         provider
             .repository()
@@ -325,6 +336,7 @@ impl WorktreeProvider {
             config: Arc::new(config),
             bwrap: None,
             recovery_only: true,
+            protected: Default::default(),
             delta_limits: EnvironmentLimits::default(),
             environment_secrets: Default::default(),
             operations: Default::default(),
@@ -676,7 +688,10 @@ impl WorktreeProvider {
                     record.id,
                     &commit,
                     self.delta_limits,
-                    values,
+                    CapturePolicy {
+                        protected: &self.protected,
+                        secrets: values,
+                    },
                 )?;
             }
             record.commit = Some(commit.clone());
