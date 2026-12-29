@@ -4,12 +4,13 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use orchestration_contract::run::{PatchView, RunResult};
+use orchestration_contract::run::{ArtifactRef, PatchView, RunResult};
 use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, CWD};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::application::{inspect, IncompletePatch, INCOMPLETE_PATCH};
 use crate::Result;
 
 pub(crate) enum PendingCapture {
@@ -29,15 +30,11 @@ impl PendingCapture {
         if crate::redaction::text(text.to_owned(), secrets) != text {
             return Self::Omitted("sensitive");
         }
-        if text.lines().any(|line| line.starts_with("Binary files ")) {
-            return Self::Omitted("binary_summary");
-        }
-        let parsed = tempfile::NamedTempFile::new().ok().and_then(|mut file| {
-            file.write_all(&patch).ok()?;
-            crate::application::statistics(file.path())
-        });
-        if parsed.is_none_or(|files| files.is_empty()) {
-            return Self::Omitted("unparseable");
+        if let Err(error) = inspect(text) {
+            return Self::Omitted(match error {
+                IncompletePatch::BinarySummary => "binary_summary",
+                IncompletePatch::Unparseable => "unparseable",
+            });
         }
         let hash = format!("{:x}", Sha256::digest(&patch));
         if limit.is_some_and(|max| patch.len() as u64 > max) {
@@ -232,37 +229,59 @@ pub(crate) struct Omitted {
     reason: &'static str,
 }
 
+pub(crate) fn file_digest(mut file: File) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 pub(crate) fn selected_patch(
     directory: &Path,
     result: Option<&RunResult>,
+    expected: Option<&str>,
     limit: Option<u64>,
+    include_body: bool,
 ) -> (PatchView, Option<String>) {
     let (view, file) = patch_file(directory, result, limit);
-    let (PatchView::Delivered { bytes }, Some(file)) = (&view, file) else {
+    let Some(file) = file else {
         return (view, None);
+    };
+    let Some(expected) = expected else {
+        return (PatchView::Damaged, None);
+    };
+    // Hash the actual response buffer. For metadata and size-limited views
+    // stream the file instead of allocating a potentially unbounded body.
+    let (true, PatchView::Delivered { bytes }) = (include_body, &view) else {
+        return if file_digest(file).is_ok_and(|digest| digest == expected) {
+            (view, None)
+        } else {
+            (PatchView::Damaged, None)
+        };
     };
     let mut buffer = Vec::new();
     let read = file.take(bytes.saturating_add(1)).read_to_end(&mut buffer);
-    if read.is_err() || buffer.len() as u64 != *bytes {
+    if read.is_err()
+        || buffer.len() as u64 != *bytes
+        || format!("{:x}", Sha256::digest(&buffer)) != expected
+    {
         return (PatchView::Damaged, None);
     }
     match String::from_utf8(buffer) {
-        Ok(mut text) => {
-            if text.starts_with('\u{feff}') {
-                text.replace_range(..'\u{feff}'.len_utf8(), "");
-            }
-            (view, Some(text))
-        }
+        Ok(text) => (view, Some(text)),
         Err(_) => (PatchView::Damaged, None),
     }
 }
 
-pub(crate) fn selected_patch_metadata(
-    directory: &Path,
-    result: Option<&RunResult>,
-    limit: Option<u64>,
-) -> PatchView {
-    patch_file(directory, result, limit).0
+pub(crate) fn selected_artifact(result: Option<&RunResult>) -> Option<&ArtifactRef> {
+    result?.artifacts.iter().find(|artifact| {
+        artifact.artifact_id == "selected.patch"
+            && matches!(artifact.kind.as_str(), "patch" | INCOMPLETE_PATCH)
+            && artifact.media_type == "text/x-diff"
+    })
+}
+
+pub(crate) fn open_patch(path: &Path) -> io::Result<Option<(File, Metadata)>> {
+    open_regular_at(CWD, path)
 }
 
 fn patch_file(
@@ -270,19 +289,16 @@ fn patch_file(
     result: Option<&RunResult>,
     limit: Option<u64>,
 ) -> (PatchView, Option<File>) {
-    if !result.is_some_and(|record| {
-        record.artifacts.iter().any(|artifact| {
-            artifact.artifact_id == "selected.patch"
-                && artifact.kind == "patch"
-                && artifact.media_type == "text/x-diff"
-        })
-    }) {
+    let Some(selected) = selected_artifact(result) else {
         return (PatchView::Unregistered, None);
+    };
+    if selected.kind == INCOMPLETE_PATCH {
+        return (PatchView::Damaged, None);
     }
     if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
         return (PatchView::Damaged, None);
     }
-    let Ok(Some((file, metadata))) = open_regular_at(CWD, &directory.join("selected.patch")) else {
+    let Ok(Some((file, metadata))) = open_patch(&directory.join("selected.patch")) else {
         return (PatchView::Damaged, None);
     };
     let bytes = metadata.len();
@@ -301,7 +317,7 @@ fn patch_file(
         _ => {}
     }
     if limit.is_some_and(|limit| bytes > limit) {
-        (PatchView::Omitted { bytes }, None)
+        (PatchView::Omitted { bytes }, Some(file))
     } else {
         (PatchView::Delivered { bytes }, Some(file))
     }

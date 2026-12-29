@@ -103,9 +103,9 @@ impl Worker<'_> {
             let patch = self
                 .product_patch(self.backend.as_ref(), &branch_id, &self.root, None)
                 .await?;
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(&patch));
             if let Some(node) = result.selected_candidate_id.as_ref() {
-                use sha2::{Digest, Sha256};
-                let digest = format!("{:x}", Sha256::digest(&patch));
                 let comparable = self.candidates.get(node).is_some_and(|c| {
                     Some(c.state.as_str()) == state && c.digest.as_ref() == Some(&digest)
                 });
@@ -118,23 +118,28 @@ impl Worker<'_> {
                 .await?;
             }
             let path = self.directory.join("selected.patch");
-            let (changed_files, patch_complete) = self
-                .blocking(move || {
+            let inspected = self
+                .ledger(move |manager, id| {
                     let text = std::str::from_utf8(&patch)?;
+                    let inspected = crate::application::inspect(text).map(|(_, files)| files);
                     atomic_write(&path, &patch)?;
-                    let files = crate::application::statistics(&path);
-                    // Git numstat can silently skip a standalone Own Backend binary
-                    // summary in a mixed diff. Hunk content always has a prefix.
-                    let complete = text.is_empty()
-                        || (files.as_ref().is_some_and(|files| !files.is_empty())
-                            && !text.lines().any(|line| line.starts_with("Binary files ")));
-                    Ok((files, complete))
+                    manager.bind_patch(id, digest)?;
+                    Ok(inspected)
                 })
                 .await?;
-            result.changed_files = changed_files;
+            let (kind, incomplete) = match inspected {
+                Ok(files) => {
+                    result.changed_files = Some(files);
+                    ("patch", None)
+                }
+                Err(error) => (
+                    crate::application::INCOMPLETE_PATCH,
+                    Some(format!("selected.patch is incomplete: {}", error.reason())),
+                ),
+            };
             result
                 .artifacts
-                .push(artifact("selected.patch", "patch", "text/x-diff"));
+                .push(artifact("selected.patch", kind, "text/x-diff"));
             let source = WorkspaceRef::Branch(branch_id);
             let request = ExportWorkspaceRequest {
                 context: self.mutation("export"),
@@ -153,24 +158,29 @@ impl Worker<'_> {
                     backend.export_workspace(request),
                 )
                 .await;
-            match exported {
-                Ok(summary) => {
+            match (exported, incomplete) {
+                (Ok(summary), incomplete) => {
                     self.write_json("workspace-summary.json", summary).await?;
                     result.artifacts.push(artifact(
                         "workspace.tar",
                         "workspace",
                         "application/x-tar",
                     ));
-                }
-                Err(error) if export_too_large(error.as_ref()) => {
-                    if !patch_complete {
-                        return Err("workspace archive exceeds export_max_bytes and selected.patch cannot be verified as complete (binary summary or unparseable patch)".into());
+                    if let Some(reason) = incomplete {
+                        result
+                            .limitations
+                            .push(format!("{reason}. Use workspace.tar instead."));
                     }
+                }
+                (Err(error), Some(reason)) => {
+                    return Err(format!("{reason}. workspace.tar export failed: {error}").into());
+                }
+                (Err(error), None) if export_too_large(error.as_ref()) => {
                     result
                         .limitations
                         .push("workspace archive omitted: it exceeds export_max_bytes".into());
                 }
-                Err(error) => return Err(error),
+                (Err(error), None) => return Err(error),
             }
         }
         Ok(())

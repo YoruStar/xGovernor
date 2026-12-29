@@ -1,10 +1,92 @@
 use crate::Result;
 use orchestration_contract::run::{FileStat, PatchApplication};
-use std::{path::Path, process::Command};
+use std::{io::Write, path::Path, process::Command};
+use tempfile::NamedTempFile;
 
-pub(crate) fn apply(root: &Path, patch: &Path, secrets: &[String]) -> Option<PatchApplication> {
+pub(crate) const INCOMPLETE_PATCH: &str = "incomplete_patch";
+
+#[derive(Debug)]
+pub(crate) enum IncompletePatch {
+    BinarySummary,
+    Unparseable,
+}
+
+impl IncompletePatch {
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::BinarySummary => "binary summary without file contents",
+            Self::Unparseable => "missing or invalid patch data",
+        }
+    }
+}
+
+fn full_index(line: &str) -> bool {
+    let Some((old, new)) = line
+        .strip_prefix("index ")
+        .and_then(|index| index.split_whitespace().next())
+        .and_then(|ids| ids.split_once(".."))
+    else {
+        return false;
+    };
+    matches!(old.len(), 40 | 64)
+        && old.len() == new.len()
+        && old
+            .bytes()
+            .chain(new.bytes())
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn inspect(
+    text: &str,
+) -> std::result::Result<(NamedTempFile, Vec<FileStat>), IncompletePatch> {
+    use IncompletePatch::Unparseable;
+    // Git can skip a corrupt binary section while successfully parsing text.
+    // Each binary header must account for one binary numstat row.
+    let mut binaries = 0;
+    let mut header = false;
+    let mut indexed = false;
+    for line in text.lines() {
+        if line.starts_with("Binary files ")
+            || line.starts_with("Files ") && line.ends_with(" differ")
+        {
+            return Err(IncompletePatch::BinarySummary);
+        }
+        if line.starts_with("diff --git ") {
+            header = true;
+            indexed = false;
+        } else if line.starts_with("--- ") || line.starts_with("@@ ") {
+            header = false;
+        } else if header && line.starts_with("index ") {
+            indexed = full_index(line);
+        } else if line == "GIT binary patch" {
+            if !header || !indexed {
+                return Err(Unparseable);
+            }
+            binaries += 1;
+            header = false;
+        }
+    }
+    let mut file = NamedTempFile::new().map_err(|_| Unparseable)?;
+    file.write_all(text.as_bytes()).map_err(|_| Unparseable)?;
+    if text.is_empty() {
+        return Ok((file, vec![]));
+    }
+    let files = statistics(file.path()).ok_or(Unparseable)?;
+    let parsed = files.iter().filter(|f| f.added.is_none()).count();
+    if files.is_empty() || parsed != binaries {
+        return Err(Unparseable);
+    }
+    Ok((file, files))
+}
+
+pub(crate) fn apply(
+    root: &Path,
+    patch: &Path,
+    text: &str,
+    secrets: &[String],
+) -> Option<PatchApplication> {
     let redact = |path: &Path| crate::redaction::text(path.display().to_string(), secrets);
-    match apply_patch(root, patch) {
+    match apply_patch(root, text) {
         Ok(true) => Some(PatchApplication::Applied {
             repository: redact(root),
         }),
@@ -26,10 +108,7 @@ fn git() -> Command {
     git
 }
 
-pub(crate) fn statistics(patch: &Path) -> Option<Vec<FileStat>> {
-    if patch.metadata().ok()?.len() == 0 {
-        return Some(vec![]);
-    }
+fn statistics(patch: &Path) -> Option<Vec<FileStat>> {
     let output = git()
         .current_dir(patch.parent()?)
         .env("GIT_CEILING_DIRECTORIES", patch.parent()?.parent()?)
@@ -45,8 +124,10 @@ pub(crate) fn statistics(patch: &Path) -> Option<Vec<FileStat>> {
         .split_terminator('\0')
         .map(|row| {
             let mut fields = row.splitn(3, '\t');
-            let added = fields.next()?.parse().ok();
-            let deleted = fields.next()?.parse().ok();
+            let (added, deleted) = match (fields.next()?, fields.next()?) {
+                ("-", "-") => (None, None),
+                (a, d) => (Some(a.parse().ok()?), Some(d.parse().ok()?)),
+            };
             Some(FileStat {
                 path: fields.next()?.into(),
                 added,
@@ -64,10 +145,13 @@ pub(crate) fn check_checkout_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
-    if patch.metadata()?.len() == 0 {
+fn apply_patch(root: &Path, text: &str) -> Result<bool> {
+    if text.is_empty() {
         return Ok(false);
     }
+    // Preflight and apply the same verified bytes, never reopen selected.patch.
+    let (snapshot, _) = inspect(text)
+        .map_err(|error| format!("selected.patch is incomplete: {}", error.reason()))?;
     check_checkout_root(root)?;
     for options in [&["--check"][..], &[]] {
         let output = git()
@@ -76,7 +160,7 @@ fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
             .arg("apply")
             .args(options)
             .arg("--")
-            .arg(patch)
+            .arg(snapshot.path())
             .output()?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr)
@@ -91,6 +175,26 @@ fn apply_patch(root: &Path, patch: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_patch_requires_contents_before_any_file_is_applied() -> Result<()> {
+        let fixture = checkout()?;
+        let root = fixture.path();
+        let patch = root.join("selected.patch");
+        let text = "--- /dev/null\n+++ b/created\n@@ -0,0 +1 @@\n+applied\n";
+        let binary = "Binary files /dev/null and b/image.bin differ\n";
+        let image = root.join("image.bin");
+        let created = root.join("created");
+        for prefix in ["", text] {
+            let diff = format!("{prefix}{binary}");
+            assert!(matches!(
+                apply(root, &patch, &diff, &[]),
+                Some(PatchApplication::Failed { reason, .. }) if !reason.is_empty()
+            ));
+            assert!(!created.exists() && !image.exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn applies_root_and_submodule_changes_without_committing() -> Result<()> {
@@ -135,7 +239,6 @@ mod tests {
         let root_head = git(&root, &["rev-parse", "HEAD"])?;
         let module_head = git(&module, &["rev-parse", "HEAD"])?;
         let gitlink = git(&root, &["ls-files", "--stage", "module"])?;
-        let patch = fixture.path().join("selected.patch");
         for (edit_root, edit_module) in [(true, false), (false, true), (true, true)] {
             std::fs::write(root.join("file.txt"), "original\n")?;
             std::fs::write(module.join("file.txt"), "user edit\n")?;
@@ -150,8 +253,7 @@ mod tests {
                     ));
                 }
             }
-            std::fs::write(&patch, content)?;
-            assert!(apply_patch(&root, &patch)?);
+            assert!(apply_patch(&root, &content)?);
             assert_eq!(
                 std::fs::read_to_string(root.join("file.txt"))?,
                 if edit_root { "updated\n" } else { "original\n" }
@@ -171,8 +273,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn records_conflict_without_partial_changes_then_applies_after_resolution() -> Result<()> {
+    fn checkout() -> Result<tempfile::TempDir> {
         let root = tempfile::tempdir()?;
         let git = |args: &[&str]| -> Result<()> {
             let status = Command::new("git")
@@ -190,6 +291,12 @@ mod tests {
         };
         git(&["init", "--quiet"])?;
         git(&["commit", "--quiet", "--allow-empty", "-m", "baseline"])?;
+        Ok(root)
+    }
+
+    #[test]
+    fn records_conflict_without_partial_changes_then_applies_after_resolution() -> Result<()> {
+        let root = checkout()?;
         std::fs::write(root.path().join("a"), "before\n")?;
         std::fs::write(root.path().join("b"), "conflict\n")?;
         let patch = root.path().join("selected.patch");
@@ -211,7 +318,8 @@ diff --git a/b b/b
 ",
         )?;
         use PatchApplication::{Applied, Failed};
-        let attempt = || apply(root.path(), &patch, &[]);
+        let text = std::fs::read_to_string(&patch)?;
+        let attempt = || apply(root.path(), &patch, &text, &[]);
         assert!(
             matches!(attempt(), Some(Failed { reason, patch: saved }) if !reason.is_empty() && Path::new(&saved) == patch)
         );

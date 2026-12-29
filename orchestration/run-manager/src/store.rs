@@ -144,6 +144,7 @@ impl ProcessIdentity {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record {
+    patch_sha256: Option<String>,
     candidate_archive_max_bytes: Option<u64>,
     auto_apply: bool,
     request: StartRequest,
@@ -593,6 +594,7 @@ impl RunManager {
             summary = crate::redaction::text(summary, &self.secrets);
         }
         let record = Record {
+            patch_sha256: None,
             candidate_archive_max_bytes: self.candidate_archive_max_bytes,
             auto_apply,
             summary: RunSummary {
@@ -773,6 +775,16 @@ impl RunManager {
         Ok(status)
     }
 
+    pub(crate) fn bind_patch(&self, id: &str, digest: String) -> Result<()> {
+        self.update(id, |_, record| {
+            require_owner(record)?;
+            if !terminal(record.summary.status) && record.patch_sha256.is_none() {
+                record.patch_sha256 = Some(digest);
+            }
+            Ok(())
+        })
+    }
+
     /// Worker only: record a terminal after execution has stopped, with an honest
     /// cleanup result. Completion cannot overwrite a previously recorded terminal.
     pub fn finish(
@@ -784,6 +796,14 @@ impl RunManager {
     ) -> Result<()> {
         if !terminal(status) || status == RunStatus::Interrupted {
             return Err("invalid worker terminal".into());
+        }
+        // Direct worker submissions register their artifact here. The execution
+        // worker binds the filtered bytes before archive export and cleanup.
+        if export::selected_artifact(result.as_ref()).is_some() {
+            let path = self.run_directory(run_id)?.join("selected.patch");
+            if let Ok(Some((file, _))) = export::open_patch(&path) {
+                self.bind_patch(run_id, export::file_digest(file)?)?;
+            }
         }
         self.commit_terminal(run_id, status, cleanup, result, None, None)
     }
@@ -840,12 +860,8 @@ impl RunManager {
         recording: Option<&RecordingBackend>,
     ) -> Result<()> {
         let _transition = self.transition_lock(run_id)?;
-        let selected = result.as_ref().is_some_and(|result| {
-            result
-                .artifacts
-                .iter()
-                .any(|artifact| artifact.artifact_id == "selected.patch")
-        });
+        let selected = export::selected_artifact(result.as_ref());
+
         // The worker owns the transition until the receipt and terminal event
         // commit together. A lost worker leaves the existing unknown outcome.
         let (owner_exited, cancelling, repository) = self.read(run_id, |_, record| {
@@ -853,13 +869,13 @@ impl RunManager {
             let exited = record.stdio_owner_exited();
             let repository = match &record.request.code_source {
                 CodeSource::LocalRepository { path }
-                    if selected
+                    if selected.is_some()
                         && record.auto_apply
                         && status == RunStatus::Completed
                         && record.summary.status == RunStatus::Running
                         && !exited =>
                 {
-                    Some(path.clone())
+                    Some((path.clone(), record.patch_sha256.clone()))
                 }
                 _ => None,
             };
@@ -869,15 +885,30 @@ impl RunManager {
                 repository,
             ))
         })?;
-        let application = if let Some(path) = repository {
-            // Preserve serialization of check/apply across runs sharing the
-            // store, without excluding unrelated ledger writes.
-            let deliveries = File::open(&self.root)?;
-            deliveries.lock()?;
-            let patch = self.root.join(run_id).join("selected.patch");
-            crate::application::apply(&path, &patch, &self.secrets)
+        let application = if let Some((path, digest)) = repository {
+            let directory = self.root.join(run_id);
+            let patch = directory.join("selected.patch");
+            let (_, text) =
+                export::selected_patch(&directory, result.as_ref(), digest.as_deref(), None, true);
+            if let Some(text) = text {
+                // Serialize check/apply without excluding unrelated ledger writes.
+                let deliveries = File::open(&self.root)?;
+                deliveries.lock()?;
+                crate::application::apply(&path, &patch, &text, &self.secrets)
+            } else {
+                let reason =
+                    if selected.is_some_and(|a| a.kind == crate::application::INCOMPLETE_PATCH) {
+                        "Incomplete patch (missing binary contents or invalid diff)"
+                    } else {
+                        "Selected patch is unavailable or differs from the delivered content"
+                    };
+                Some(PatchApplication::Failed {
+                    reason: reason.into(),
+                    patch: crate::redaction::text(patch.display().to_string(), &self.secrets),
+                })
+            }
         } else {
-            selected.then_some(PatchApplication::NotAttempted)
+            selected.map(|_| PatchApplication::NotAttempted)
         };
         // The transition lock excludes cancellation while sealing. Keep sync_data
         // outside the SQLite write transaction shared by all runs.
@@ -914,11 +945,17 @@ impl RunManager {
                 record.failure = None;
             }
             let result = result.map(|mut result| {
-                if let Some(
-                    outcome @ (PatchApplication::Applied { .. } | PatchApplication::Failed { .. }),
-                ) = &application
-                {
-                    projection::append_application(&mut result.summary, outcome);
+                // Manual application advice depends on the current patch view.
+                match &application {
+                    Some(PatchApplication::Failed { reason, .. }) => {
+                        result
+                            .summary
+                            .push_str(&format!("\nPatch not applied: {reason}"));
+                    }
+                    Some(outcome @ PatchApplication::Applied { .. }) => {
+                        projection::append_application(&mut result.summary, outcome);
+                    }
+                    _ => {}
                 }
                 record.summary.patch_application = application;
                 crate::redaction::result_fields(&mut result, &self.secrets);
@@ -960,19 +997,28 @@ impl RunManager {
     }
 
     fn patch(&self, record: &Record, limit: Option<u64>) -> (PatchView, Option<String>) {
-        export::selected_patch(
+        let (view, mut body) = export::selected_patch(
             &self.root.join(&record.summary.run_id),
             record.result.as_ref(),
+            record.patch_sha256.as_deref(),
             limit,
-        )
+            true,
+        );
+        if let Some(text) = body.as_mut().filter(|s| s.starts_with('\u{feff}')) {
+            text.remove(0);
+        }
+        (view, body)
     }
 
     fn patch_metadata(&self, record: &Record, limit: Option<u64>) -> PatchView {
-        export::selected_patch_metadata(
+        export::selected_patch(
             &self.root.join(&record.summary.run_id),
             record.result.as_ref(),
+            record.patch_sha256.as_deref(),
             limit,
+            false,
         )
+        .0
     }
 
     fn response(
@@ -1971,6 +2017,7 @@ mod tests {
                 None,
             )?;
             let record = Record {
+                patch_sha256: None,
                 candidate_archive_max_bytes: None,
                 auto_apply: false,
                 summary: RunSummary {
