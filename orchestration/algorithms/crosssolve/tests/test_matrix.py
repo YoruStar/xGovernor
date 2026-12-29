@@ -42,8 +42,16 @@ class MatrixTests(unittest.TestCase):
         cells = {(row, col): Cell({"v": row == col}, "") for row in scripts for col in scripts}
         result = rank(["b", "a"], scripts, cells)
         self.assertEqual(set(result.excluded), set(scripts))
-        self.assertEqual(result.winner, "b")
-        self.assertEqual(result.scores, {"a": 0, "b": 0})
+        self.assertIsNone(result.winner)
+        self.assertEqual(result.scores, {})
+
+    def test_no_usable_columns_never_breaks_a_tie_by_dispatch_order(self):
+        for result in (replay([[], []]), replay([[None], [None]])):
+            self.assertIsNone(result.winner)
+            self.assertEqual(result.scores, {})
+        only = replay([[0], [0]]).columns["A"]
+        self.assertIsNone(only["winner_without"])
+        self.assertFalse(only["changes_winner"])
 
     def test_partial_checks_relative_scoring_and_reranking(self):
         scripts = {"suite": b"checks"}

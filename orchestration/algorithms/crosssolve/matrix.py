@@ -52,7 +52,7 @@ class Cell:
 
 @dataclass(frozen=True)
 class Ranking:
-    winner: str
+    winner: str | None
     scores: dict[str, float]
     columns: dict[str, dict]
     excluded: dict[str, str]
@@ -125,6 +125,9 @@ def rank(rows: list[str], scripts: dict[str, bytes], cells: dict[tuple[str, str]
 
     def select(skip=None):
         weights = {key: info["weight"] for key, info in columns.items() if key != skip}
+        if not weights:
+            # No evidence, including when removing the only usable column.
+            return None, {}
         total = fsum(weights.values())
         scores = {row: fsum(w * columns[key]["relative"][row] for key, w in weights.items()) / total
                   if total else 0.0 for row in rows}
@@ -134,7 +137,7 @@ def rank(rows: list[str], scripts: dict[str, bytes], cells: dict[tuple[str, str]
     winner, scores = select()
     for key, info in columns.items():
         info["winner_without"] = select(key)[0]
-        info["changes_winner"] = info["winner_without"] != winner
+        info["changes_winner"] = info["winner_without"] is not None and info["winner_without"] != winner
         info["unique_pairs"] = [
             [a, b] for i, a in enumerate(rows) for b in rows[i + 1:]
             if [k for k in columns if columns[k]["relative"][a] != columns[k]["relative"][b]] == [key]

@@ -11,7 +11,7 @@ from xgovernor_algorithm_common.bridge import launch_spec
 from xgovernor_algorithm_common.catalog import ALGORITHMS
 from xgovernor_algorithm_common.engine.candidate import Candidate, ExpansionFailed
 from xgovernor_algorithm_common.engine.executor import RunExecutor, SearchOutcome
-from xgovernor_algorithm_common.engine.strategy import HostJobFailed, _branch_message, digest
+from xgovernor_algorithm_common.engine.strategy import HostJobFailed, InvalidScoringBasis, _branch_message, digest
 from xgovernor_algorithm_common.engine.turn import job_field, turn_stop
 
 from .matrix import Cell, Verdict, rank
@@ -357,8 +357,6 @@ class CrossSolve(RunExecutor):
         if mode == "off":
             return None
         ranking = self.ranking
-        if not ranking.columns:
-            return "no_valid_tests" if mode == "both" else None
 
         # Keep all_pass and all_equal strict, including in single-rule experiments.
         complete = not ranking.excluded and all(a.patch and a.script for a in batch.values())
@@ -379,9 +377,18 @@ class CrossSolve(RunExecutor):
     def publish(self):
         self.revision += 1
         ranking = rank(list(self.products), self.scripts, self.cells, **self.options)
-        self.ranking = ranking
         self.extension("matrix_rank", revision=self.revision, matrix_runs=self.matrix_runs,
                        **self.options, **asdict(ranking))
+        # This is a scoring precondition in every round, independent of early_stop.
+        # Named FAIL checks are valid evidence, even if no candidate passed any.
+        if ranking.winner is None:
+            errors = sorted({cell.status.value for cell in self.cells.values() if cell.status.retryable})
+            detail = ranking.excluded or "no verification scripts admitted"
+            message = f"No usable verification columns at round {self.revision}: {detail}"
+            if errors:
+                raise ExpansionFailed(f"{message} ({', '.join(errors)})")
+            raise InvalidScoringBasis(message)
+        self.ranking = ranking
         for name, score in ranking.scores.items():
             node = self.products[name]
             failures = [key for key in ranking.columns if not self.cells[name, key].verdict]
@@ -389,8 +396,7 @@ class CrossSolve(RunExecutor):
                 f"{key}: {sum(cell.checks.values())}/{len(cell.checks)} passed\n{cell.feedback}"
                 for key in ranking.columns if (cell := self.cells[name, key]).checks
             )
-            feedback = feedback or "Insufficient evidence: no usable verification columns"
-            passed = bool(ranking.columns) and not failures
+            passed = not failures
             first = not node.evaluations
             node.record_evaluation(self.revision, score, feedback, passed)
             self.extension("evaluation", node_id=name, state_ref=node.state_id,
@@ -440,8 +446,6 @@ class CrossSolve(RunExecutor):
             return SearchOutcome([], None, "no_candidates", first_failure)
         winner = self.ranking.winner
         limitations = []
-        if not self.ranking.columns:
-            limitations.append("No usable tests. Selected by dispatch order.")
         if self.ranking.excluded:
             limitations.append(f"Excluded tests: {self.ranking.excluded}")
         failures = [test for test in self.ranking.columns if not self.cells[winner, test].verdict]

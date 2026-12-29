@@ -384,14 +384,53 @@ class SearchTests(unittest.TestCase):
         self.assertFalse(self.extensions("history_restored"))
         self.assertEqual(self.host.states[result["apply_plan"]["state_id"]], {"answer": self.host.updates["B"]})
 
-    def test_all_excluded_is_insufficient_evidence_even_after_retries(self):
+    def assert_unscorable(self, code, reason, **options):
+        self.assertIsNone(self.execute(terminal="plugin.failed", **options))
+        self.assertEqual(self.events[-1][1]["failure"]["code"], code)
+        self.assertEqual(self.extensions("search_stopped")[0]["reason"], reason)
+        self.assertFalse(self.extensions("selection_review"))
+        self.assertFalse(any(data.get("event", {}).get("type") == "selection" for _, data in self.events))
+        last = self.extensions("matrix_rank")[-1]
+        self.assertIsNone(last["winner"])
+        self.assertEqual(last["scores"], {})
+        self.assertFalse(any(e["revision"] == last["revision"] for e in self.extensions("evaluation")))
+        return last
+
+    def test_all_excluded_after_retries_fails_without_selection(self):
         self.host.scripts = {"A": b"exit 124", "B": b"echo PASS", "C": b"exit 1"}
-        result = self.execute()
-        self.assert_first_round_stop(result, "no_valid_tests")
-        self.assertIn("No usable tests", result["limitations"][0])
-        self.assertFalse(any(e["passed"] for e in self.extensions("evaluation")))
-        self.assertEqual(len(self.extensions("matrix_rank")[0]["excluded"]), 3)
+        last = self.assert_unscorable("ExpansionFailed", "execution_error")
+        self.assertEqual(len(last["excluded"]), 3)
         self.assertEqual(sum(c["attempt"] == 2 for c in self.extensions("matrix_cell")), 6)
+
+    def test_all_invalid_scripts_fail_before_scoring(self):
+        self.host.scripts = {k: b"if then" for k in "ABC"}
+        self.assert_unscorable("InvalidScoringBasis", "invalid_scoring_basis")
+        self.assertEqual(len(self.extensions("test_rejected")), 3)
+        self.assertFalse(self.host.checks)
+        self.assertEqual(set(self.host.turns), set("ABC"))
+
+    def test_all_quarantined_fails_without_scores(self):
+        self.host.scripts = {"A": b"echo PASS"}
+        self.assert_unscorable("InvalidScoringBasis", "invalid_scoring_basis", max_concurrent=1)
+        self.assertEqual(len(self.host.checks), 2)
+        self.assertEqual(len(self.extensions("test_quarantined")), 1)
+
+    def test_all_timeouts_fail_even_when_only_all_pass_can_stop_early(self):
+        self.host.scripts = {"A": b"exit 124"}
+        self.assert_unscorable("ExpansionFailed", "execution_error", early_stop="all_pass")
+        self.assertEqual(len(self.host.checks), 6)
+        self.assertIn("timeout", self.events[-1][1]["failure"]["message"])
+
+    def test_losing_last_valid_column_does_not_deliver_previous_leader(self):
+        self.host.scripts = {"A": b"""read -r bits name < answer
+if [[ $name == R0 ]]; then exit 2; fi
+echo FAIL remaining missing
+exit 1
+"""}
+        last = self.assert_unscorable("InvalidScoringBasis", "invalid_scoring_basis", early_stop="off")
+        self.assertEqual(last["revision"], 2)
+        self.assertIsNotNone(self.extensions("matrix_rank")[0]["winner"])
+        self.assertNotIn("X", self.host.turns)
 
     def test_only_explicit_all_pass_still_requires_complete_matrix(self):
         self.host.scripts["A"] = b"echo PASS"
@@ -403,14 +442,11 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(set(self.host.turns), {"prefix", "A", "B", "C"})
         self.assertEqual(self.extensions("search_stopped")[0]["condition"], "leader_pass")
 
-    def test_disabled_early_stop_can_seek_evidence_from_followups(self):
+    def test_disabled_early_stop_still_requires_a_scoring_basis(self):
         for name in "ABC":
             del self.host.scripts[name]
-        self.execute(early_stop="off")
-        self.assertEqual(len(self.host.turns), 6)
-        first, second, _ = self.extensions("matrix_rank")
-        self.assertFalse(first["columns"])
-        self.assertEqual(set(second["columns"]), {"R0", "R1"})
+        self.assert_unscorable("InvalidScoringBasis", "invalid_scoring_basis", early_stop="off")
+        self.assertEqual(set(self.host.turns), set("ABC"))
 
     def test_all_pass_has_priority(self):
         for name in "ABC":
@@ -428,7 +464,11 @@ class SearchTests(unittest.TestCase):
     def test_equal_zero_is_valid_when_every_script_reports_failure(self):
         for name in "ABC":
             self.host.updates[name] = f"000111 {name}\n".encode()
-        self.assert_first_round_stop(self.execute(early_stop="all_equal"), "all_equal")
+        result = self.execute(early_stop="all_equal")
+        self.assert_first_round_stop(result, "all_equal")
+        self.assertEqual(result["apply_plan"]["state_id"], "r:A:solution")
+        self.assertEqual(len(self.extensions("evaluation")), 3)
+        self.assertTrue(all(not e["passed"] for e in self.extensions("evaluation")))
 
     def test_all_pass_only_continues_on_equal_nonperfect_scores(self):
         self.host.updates["B"] = b"110110 B\n"
@@ -686,9 +726,7 @@ echo PASS same
     def test_no_evidence_and_failed_solver(self):
         self.host.failed_turns.add("A")
         self.host.scripts.clear()
-        result = self.execute()
-        self.assert_first_round_stop(result, "no_valid_tests", "B", tokens=14)
-        self.assertIn("No usable tests", result["limitations"][0])
+        self.assert_unscorable("InvalidScoringBasis", "invalid_scoring_basis")
 
     def test_no_product(self):
         self.host.updates.clear()

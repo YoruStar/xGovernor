@@ -3267,15 +3267,21 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn scripted_agent(
+    struct CrossSolveFixture {
         winner: Option<&'static str>,
+        checker: &'static str,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn scripted_agent(
+        crosssolve: Option<CrossSolveFixture>,
     ) -> Arc<dyn platform_contracts_agent::AgentRuntime> {
         use platform_contracts_agent::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Default)]
         struct FixtureAgent {
-            winner: Option<&'static str>,
+            crosssolve: Option<CrossSolveFixture>,
             turns: AtomicUsize,
             workspaces: Mutex<BTreeMap<String, PathBuf>>,
         }
@@ -3382,26 +3388,18 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
                 } else {
                     self.turns.fetch_add(1, Ordering::SeqCst)
                 };
-                if let Some(winner) = self.winner {
+                if let Some(case) = &self.crosssolve {
                     // The test serializes dispatch, including the two identical repair prompts.
                     let node = ["A", "B", "C", "R0", "R1", "X"][turn];
                     let root = self.workspaces.lock().unwrap()[&request.runtime_id].clone();
-                    let value = if node == winner { "fixed" } else { "partial" };
+                    let value = if Some(node) == case.winner {
+                        "fixed"
+                    } else {
+                        "partial"
+                    };
                     std::fs::write(root.join("answer.txt"), format!("{node} {value}\n")).unwrap();
                     std::fs::create_dir_all(root.join(".xgovernor")).unwrap();
-                    std::fs::write(
-                        root.join(".xgovernor/verify.sh"),
-                        r#"read -r node value < answer.txt
-status=0
-case "$node" in
-    A|C) echo FAIL basic missing; status=1 ;;
-    *) echo PASS basic ;;
-esac
-if [[ $value == fixed ]]; then echo PASS remaining; else echo FAIL remaining missing; status=1; fi
-exit "$status"
-"#,
-                    )
-                    .unwrap();
+                    std::fs::write(root.join(".xgovernor/verify.sh"), case.checker).unwrap();
                     sender
                         .try_send(RuntimeEvent::Completed {
                             outcome: RuntimeTurnOutcome::Complete,
@@ -3480,7 +3478,7 @@ exit "$status"
         }
 
         Arc::new(FixtureAgent {
-            winner,
+            crosssolve,
             ..Default::default()
         })
     }
@@ -3495,32 +3493,84 @@ exit "$status"
             ("max_iters".into(), json!(1)),
             ("branching".into(), json!(2)),
         ]);
-        run_worktree_algorithm(script, runtime, request).await
+        run_worktree_algorithm(script, runtime, request, None).await
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn run_crosssolve(
+        case: CrossSolveFixture,
+        expected_failure: Option<&str>,
+    ) -> Result<(tempfile::TempDir, PathBuf)> {
+        // The built-in namespace enables the worker's strict solution-key check.
+        let mut request = test_request("crosssolve");
+        let algorithm = &mut request.config.algorithm;
+        algorithm.schema = orchestration_contract::algorithm("crosssolve")
+            .unwrap()
+            .schema
+            .clone();
+        algorithm
+            .parameters
+            .insert("max_concurrent".into(), json!(1));
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            run_worktree_algorithm(
+                include_str!("../../algorithms/crosssolve/__main__.py"),
+                scripted_agent(Some(case)),
+                request,
+                expected_failure,
+            ),
+        )
+        .await?
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn crosssolve_without_usable_checks_never_applies_a_patch() -> Result<()> {
+        for (checker, code) in [
+            ("if then", "InvalidScoringBasis"),
+            ("exit 124", "ExpansionFailed"),
+        ] {
+            let (directory, run) = run_crosssolve(
+                CrossSolveFixture {
+                    winner: None,
+                    checker,
+                },
+                Some(code),
+            )
+            .await?;
+            assert!(!directory.path().join("source/answer.txt").exists());
+            for artifact in ["selection.json", "selected.patch", "workspace.tar"] {
+                assert!(!run.join(artifact).exists(), "{artifact}");
+            }
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn crosssolve_replayed_products_can_win_and_be_delivered() -> Result<()> {
-        // The built-in namespace enables the worker's strict solution-key check.
+        const CHECKER: &str = r#"read -r node value < answer.txt
+status=0
+case "$node" in
+    A|C) echo FAIL basic missing; status=1 ;;
+    *) echo PASS basic ;;
+esac
+if [[ $value == fixed ]]; then echo PASS remaining; else echo FAIL remaining missing; status=1; fi
+exit "$status"
+"#;
         for winner in ["R0", "R1", "X"] {
-            let mut request = test_request("crosssolve");
-            let algorithm = &mut request.config.algorithm;
-            algorithm.schema = orchestration_contract::algorithm("crosssolve")
-                .unwrap()
-                .schema
-                .clone();
-            algorithm
-                .parameters
-                .insert("max_concurrent".into(), json!(1));
-            let (_directory, run) = tokio::time::timeout(
-                Duration::from_secs(90),
-                run_worktree_algorithm(
-                    include_str!("../../algorithms/crosssolve/__main__.py"),
-                    scripted_agent(Some(winner)),
-                    request,
-                ),
+            let (directory, run) = run_crosssolve(
+                CrossSolveFixture {
+                    winner: Some(winner),
+                    checker: CHECKER,
+                },
+                None,
             )
-            .await??;
+            .await?;
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("source/answer.txt"))?,
+                format!("{winner} fixed\n")
+            );
             let selection: Value =
                 serde_json::from_slice(&std::fs::read(run.join("selection.json"))?)?;
             assert_eq!(selection["selected_candidate_id"], winner, "{selection}");
@@ -3557,6 +3607,7 @@ exit "$status"
         script: &str,
         runtime: Arc<dyn platform_contracts_agent::AgentRuntime>,
         mut request: StartRequest,
+        expected_failure: Option<&str>,
     ) -> Result<(tempfile::TempDir, PathBuf)> {
         use platform_contracts_sandbox::ProviderKind;
         use platform_sandbox::{
@@ -3656,7 +3707,16 @@ exit "$status"
             }],
         )?;
         request.config.network_policy = NetworkPolicy::AllowInternet;
-        let id = manager.start_run(request)?.run_id;
+        let id = if namespace == "crosssolve" {
+            // Exercise real automatic application against the disposable source.
+            request.code_source = CodeSource::LocalRepository {
+                path: source.clone(),
+            };
+            request.config.backend = BackendSelection::Explicit(BackendKind::Worktree);
+            manager.start_repository(request, &[], true)?.run_id
+        } else {
+            manager.start_run(request)?.run_id
+        };
         let repository = "https://example.invalid/fixture.git";
         let own = orchestration_backend_own::OwnBackend::open_worktree(
             &state.join("backend.sqlite"),
@@ -3691,12 +3751,19 @@ exit "$status"
         };
         execute_claimed(&manager, &config, Arc::new(own), &id, request, Some(root)).await?;
         let result = manager.result_run(ResultRequest { run_id: id.clone() })?;
-        assert_eq!(
-            result.run.status,
-            RunStatus::Completed,
-            "{:?}",
-            result.failure
-        );
+        if let Some(code) = expected_failure {
+            assert_eq!(result.run.status, RunStatus::Failed);
+            assert_eq!(result.failure.unwrap().code, code);
+            assert!(result.result.is_none());
+            assert!(result.run.patch_application.is_none());
+        } else {
+            assert_eq!(
+                result.run.status,
+                RunStatus::Completed,
+                "{:?}",
+                result.failure
+            );
+        }
         assert_eq!(result.run.cleanup, CleanupStatus::Complete);
         Ok((directory, manager.run_directory(&id)?))
     }
