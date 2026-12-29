@@ -1,6 +1,7 @@
 """Selection and tree values across published scoring revisions."""
 from __future__ import annotations
 
+import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -10,10 +11,11 @@ from unittest.mock import patch
 from test_benchmark_strategy import ExecutorStub, ScriptedHost, Task
 from test_plugin_safety_gates import _params
 from xgovernor_algorithm_common.engine.candidate import Expansion
+from xgovernor_algorithm_common.engine.strategy import HostJobFailed
 from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible, collect_candidates
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, RunExecutor
 from xgovernor_mcts.engine.mcts_coordinator import Coordinator, ExpansionFailed, Node
-from xgovernor_tasks.common.benchmark_util import Evaluation
+from xgovernor_tasks.common.benchmark_util import Evaluation, VerificationError
 
 
 def make_coord(**overrides):
@@ -135,6 +137,117 @@ class SelectionRevisionTests(unittest.TestCase):
         self.enterContext(patch("xgovernor_algorithm_common.engine.submission_selector._read_artifact",
                                 return_value="patch"))
         return run, strategy, events
+
+    def _repairable_search(self, **options):
+        run, strategy, events = self._search(**options)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        strategy.task.oracle_host_path = Path(directory) / "testcases.py"
+        host = ExecutorStub(run.host)
+        run.wait_job = lambda receipt, **kwargs: host.wait_job(receipt)
+        return run, strategy, events
+
+    def test_late_defect_repairs_republished_content_before_delivery(self):
+        run, strategy, events = self._repairable_search(max_iters=0, max_concurrent=1)
+        scripts = iter([b"changed", strategy.oracle_bytes, b"repaired"])
+        wait_job = run.wait_job
+        slow_snapshot = None
+
+        def wait(receipt, **kwargs):
+            job = wait_job(receipt, **kwargs)
+            _, branch, _, role = run.host.job_data[receipt["job_id"]]
+            if role == "author-step":
+                run.host.files[branch, "/home/user/workspace/repo/testcases.py"] = next(scripts)
+            return job
+
+        def score(executor, host, state, scope, oracle, *, solver):
+            nonlocal slow_snapshot
+            if strategy.oracle_version == 0:
+                slow_snapshot = state
+                self.assertTrue(strategy._sync_author(executor, "review"))
+                self.assertTrue(strategy._sync_author(executor, "restore"))
+                raise VerificationError("invalid_checker", "no named checks")
+            if state == slow_snapshot:
+                raise HostJobFailed({"failure": {"code": "deadline_exceeded"}})
+            return Evaluation(1, "checked", True)
+
+        run.wait_job = wait
+        with patch.object(strategy, "_score_candidate", side_effect=score):
+            run.run()
+        self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+        winner, = events[-1][1]["result"]["candidates"]
+        self.assertEqual(winner["candidate_id"], "root/c1")
+        self.assertTrue(winner["evaluation_version"].endswith(":oracle-v3"), winner)
+        failures = [p["data"] for _, e in events
+                    if (p := e.get("event", {}).get("payload", {})).get("name") == "evaluation_failed"]
+        self.assertEqual([(d["revision"], d["error_kind"], d.get("error_code")) for d in failures],
+                         [(0, "invalid_checker", None), (3, "execution_error", "deadline_exceeded")])
+
+    def test_pipeline_waits_for_repair_and_rebuild_before_next_parent(self):
+        run, strategy, events = self._repairable_search()
+        entered = threading.Barrier(2)
+        repairing, scheduled = threading.Event(), threading.Event()
+        wait_job, emit = run.wait_job, run._emit
+
+        def wait(receipt, **kwargs):
+            if run.host.job_data[receipt["job_id"]][3] == "author-step":
+                repairing.set()
+                self.assertTrue(scheduled.wait(5))
+            return wait_job(receipt, **kwargs)
+
+        def observe(name, data):
+            emit(name, data)
+            payload = data.get("event", {}).get("payload", {})
+            if repairing.is_set() and (payload.get("name") == "parent_choice" or
+                                       payload.get("name") == "scheduler" and payload["data"]["running"] == 1):
+                scheduled.set()
+
+        def score(executor, host, state, scope, oracle, *, solver):
+            if strategy.oracle_version == 0:
+                entered.wait(5)
+                if solver.node_id == "root/c0":
+                    raise VerificationError("invalid_checker", "no named checks")
+                self.assertTrue(repairing.wait(5))
+                return Evaluation(1, "old", True)
+            return Evaluation(0.5 if solver else 0, "repaired", False)
+
+        run.wait_job, run._emit = wait, observe
+        with patch.object(strategy, "_score_candidate", side_effect=score):
+            run.run()
+        self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+        payloads = [e["event"]["payload"] for _, e in events if "event" in e]
+        rebuilt = next(i for i, p in enumerate(payloads) if p.get("name") == "epoch" and p["data"]["revision"] == 1)
+        for i, p in enumerate(payloads):
+            if ((p.get("name") == "parent_choice" and p["data"]["node_id"] != "root")
+                    or (p.get("name") == "dispatch" and p["data"]["depth"] > 1)):
+                self.assertGreater(i, rebuilt)
+        self.assertEqual(run.coordinator.expansion_count, 3)
+
+    def test_final_repair_revokes_early_stop_and_spends_only_remaining_budget(self):
+        run, strategy, events = self._repairable_search(early_stop=True, early_stop_patience=1,
+                                                        scheduling_policy="batch")
+
+        def step(executor, parent, child, host):
+            if child.node_id == "root/c0":
+                return Expansion(0, "old", oracle_version=0)
+            if child.node_id == "root/c1":
+                strategy._published_oracle = (1, b"changed", "state-root")
+                strategy.note_revision(1)
+                return Expansion(1, "obsolete", oracle_version=1)
+            return Expansion(0, "current", oracle_version=strategy.oracle_version)
+
+        def score(*args, **kwargs):
+            if strategy.oracle_version == 1:
+                raise VerificationError("invalid_checker", "no named checks")
+            return Evaluation(0, "current", False)
+
+        strategy.expand = step
+        with patch.object(strategy, "_score_candidate", side_effect=score):
+            run.run()
+        self.assertEqual(events[-1][0], "plugin.completed", events[-1])
+        stopped, = [p["data"] for _, e in events
+                    if (p := e.get("event", {}).get("payload", {})).get("name") == "search_stopped"]
+        self.assertEqual((stopped["reason"], stopped["oracle_version"], stopped["expansion_count"],
+                          stopped["submitted_count"]), ("node_budget", 2, 3, 6))
 
     def test_publication_after_challenge_alignment_prevents_stale_success(self):
         for policy in ("default", "versioned"):

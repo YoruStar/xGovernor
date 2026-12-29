@@ -11,9 +11,13 @@ from unittest.mock import patch
 from test_benchmark_strategy import ExecutorStub, ScriptedHost
 from xgovernor_mcts.bridge.event_validator import load_validator
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, ExpansionStopped, RunExecutor
-from xgovernor_algorithm_common.engine.strategy import HostJobFailed, InvalidChecker, RunCancelled, SearchAborted
+from xgovernor_algorithm_common.engine.strategy import (
+    AuthorRevisionFailed, HostJobFailed, InvalidChecker, InvalidScoringBasis, RunCancelled, SearchAborted,
+)
+from xgovernor_mcts.engine.mcts_coordinator import Node
 from xgovernor_algorithm_common.roles.task_prompts import prompts_for
 from xgovernor_sdk.protocol import ProtocolError, RpcErrorCode
+from xgovernor_tasks.common.benchmark_util import Evaluation, VerificationError
 from xgovernor_tasks.common.mode import MODES
 from xgovernor_tasks.common.paths import WORKTREE_PATHS
 from xgovernor_tasks.generic.task import GenericTask, ORACLE_PATH
@@ -40,7 +44,6 @@ class InitialOracleTests(unittest.TestCase):
         self.host = ScriptedHost()
         self.executor = ExecutorStub(self.host)
         self.strategy = BenchmarkStrategy(self.task)
-        self.strategy.rescue_attempts = 1
         self.addCleanup(self.strategy.stop_author_worker, self.executor)
 
     def test_instructions_are_quoted_as_one_specification(self):
@@ -86,6 +89,14 @@ class InitialOracleTests(unittest.TestCase):
             if data["stage"] != "baseline_checked":
                 stages.append((data["attempt"], data["stage"]))
         return stages
+
+    def test_killed_syntax_check_is_an_execution_failure_without_repair(self):
+        with patch("xgovernor_tasks.common.interface.subprocess.run") as check:
+            check.return_value.returncode = -9
+            self.author(VALID, outcome=None)
+        self.assertEqual(self.strategy.author_error.kind, "execution_error")
+        self.assertFalse(self.repair_prompts())
+        self.assertIsNone(self.strategy.author_state_id)
 
     def test_checker_contract_failure_reaches_author_before_publication(self):
         self.author(b"echo PASS wrong; exit 1", VALID, baseline=iter([
@@ -134,6 +145,153 @@ class InitialOracleTests(unittest.TestCase):
                 runs = [args for op, args in self.host.calls if op == "exec" and ORACLE_PATH in args["argv"]]
                 self.assertEqual(len(runs), len(scripts) - 1)
                 self.assertIsNone(self.strategy.author_state_id)
+
+    def scoring_jobs(self, scripts, outcomes):
+        scripts, outcomes = iter(scripts), iter(outcomes)
+
+        def complete(receipt):
+            kind, branch, _, role = self.host.job_data[receipt["job_id"]]
+            if role == "author-step":
+                self.host.files[branch, f"./{ORACLE_PATH}"] = next(scripts)
+            elif kind == "exec":
+                code, output = next(outcomes)
+                return {"exit_code": code, "output": checker_output(output)}
+            return {"output": "done"}
+
+        return patch.object(self.executor, "wait_job", side_effect=complete)
+
+    def test_distinct_repairs_recheck_one_snapshot_and_only_current_feedback_reaches_solver(self):
+        self.author(VALID, outcome=None)
+        root = Node("root", state_id=self.strategy.search_root_state_id)
+        branch = self.host.fork(root.state_id, timeout_ms=None, idempotency_key="solver")
+        child = Node("first", parent=root, branch_id=branch["branch_id"])
+        scripts = [VALID + f"# revision {i}\n".encode() for i in range(3)]
+        outcomes = [(1, "PASS broken"), (1, "FAIL baseline mismatch")] * len(scripts)
+        with self.scoring_jobs(scripts, outcomes + [(0, "PASS fixed")]):
+            result = self.strategy.expand(self.executor, root, child, self.host)
+        self.assertEqual((result.oracle_version, result.score), (3, 1))
+        repairs = [d["input"] for op, d in self.host.calls if op == "agent_turn" and d["profile"] == "author-step"]
+        self.assertEqual(len(repairs), 3)
+        self.assertIn("exit=1", repairs[0])
+        prompt = self.strategy.solver_prompt(child, initial=False)
+        self.assertIn("PASS fixed", prompt)
+        self.assertNotIn("exit=1", prompt)
+        measurements = [(name, d["revision"], d["state_ref"]) for name, d in self.executor.events
+                        if name in ("evaluation", "evaluation_failed")]
+        self.assertEqual(measurements, [("evaluation_failed", v, result.state_id) for v in range(3)]
+                         + [("evaluation", 3, result.state_id)])
+
+    def test_default_search_rebuilds_tree_before_choosing_a_parent_after_repair(self):
+        self.author(VALID, outcome=None)
+        params = dict(plugin_id="mcts", run_id="run", root_state_id="state-root",
+                      granted_capabilities=list(self.host.granted))
+        run = RunExecutor(params, None, lambda *_: None, strategy=self.strategy,
+                          managed_parameters={"max_iters": 1, "branching": 2, "max_concurrent": 1})
+        run.host = self.host
+        schedule = run.create_scheduler(self.strategy.search_root_state_id)
+        outcomes = [(0, "PASS old"), (1, "PASS broken"), (1, "FAIL baseline mismatch"),
+                    (1, "PASS a\nFAIL b mismatch"), (1, "FAIL old mismatch"),
+                    (0, "PASS child"), (0, "PASS child")]
+        with self.scoring_jobs([b"echo PASS revised"], outcomes):
+            run.wait_job = self.executor.wait_job
+            schedule()
+        first, second = run.coordinator.root.children
+        self.assertEqual((first.oracle_version, first.score, len(first.children)), (1, 0, 0))
+        self.assertEqual((second.oracle_version, second.score, len(second.children)), (1, 0.5, 2))
+
+    def test_alignment_restarts_and_records_execution_failure_only_at_repaired_revision(self):
+        self.author(VALID, outcome=None)
+        first, second = [Node(name, state_id="state-root") for name in ("first", "second")]
+        first.record_evaluation(0, 1, "old", True)
+        outcomes = [(1, "PASS broken"), (1, "FAIL baseline mismatch"),
+                    (1, "FAIL first mismatch"), (126, "")]
+        with self.scoring_jobs([b"echo PASS revised"], outcomes):
+            self.assertEqual(self.strategy.align_scores(self.executor, [first, second]), 1)
+        self.assertEqual((first.oracle_version, first.score), (1, 0))
+        self.assertEqual(list(second.retest_failures), [1])
+        self.assertIsNone(second.score)
+
+    def test_defective_parent_retest_follows_repair_before_solver_dispatch(self):
+        self.author(VALID, outcome=None)
+        self.assertTrue(self.revise("PASS v1"))
+        parent = Node("parent", parent=Node("root"), state_id="state-root")
+        parent.record_evaluation(0, 1, "stale", True)
+        outcomes = [(1, "PASS broken"), (1, "FAIL baseline mismatch"), (0, "PASS refreshed")]
+        with self.scoring_jobs([b"echo PASS revised"], outcomes), \
+             patch.object(self.strategy, "start_solver", side_effect=InterruptedError) as solver, \
+             self.assertRaises(InterruptedError):
+            self.strategy.expand(self.executor, parent, Node("child", parent=parent), self.host)
+        self.assertEqual(parent.oracle_version, 2)
+        self.assertIn("PASS refreshed", solver.call_args.args[3])
+
+    def test_late_parent_score_reenters_retest_after_another_candidate_repairs_the_checker(self):
+        self.author(VALID, outcome=None)
+        self.assertTrue(self.revise("PASS v1"))
+        parent = Node("parent", parent=Node("root"), state_id="state-root")
+        parent.record_evaluation(0, 0, "old", False)
+        other = Node("other", state_id="state-root")
+
+        def score(executor, host, state, scope, oracle, **kwargs):
+            if oracle == first:
+                if "parent" in scope:
+                    self.strategy.align_scores(executor, [other])
+                    return Evaluation(1, "PASS stale", True)
+                raise VerificationError("invalid_checker", "missing checks")
+            return Evaluation(0, "FAIL refreshed mismatch", False)
+
+        first = self.strategy.oracle_bytes
+        with self.scoring_jobs([b"echo PASS revised"], []), \
+             patch.object(self.strategy, "_score_candidate", side_effect=score), \
+             patch.object(self.strategy, "start_solver", side_effect=InterruptedError) as solver, \
+             self.assertRaises(InterruptedError):
+            self.strategy.expand(self.executor, parent, Node("child", parent=parent), self.host)
+        binding, = [data for name, data in self.executor.events if name == "solver_input"]
+        self.assertEqual(binding["parent_revision"], 2)
+        self.assertIn("FAIL refreshed", solver.call_args.args[3])
+
+    def test_late_checker_defect_blocks_republication_of_its_content(self):
+        self.author(VALID, outcome=None)
+        original = self.strategy.oracle_bytes
+
+        def score(executor, host, state, scope, oracle, **kwargs):
+            if oracle == original:
+                self.assertTrue(self.strategy._sync_author(executor, "review"))
+                raise VerificationError("invalid_checker", "missing checks")
+            return Evaluation(0, "FAIL refreshed mismatch", False)
+
+        with self.scoring_jobs([b"echo PASS revised", VALID], []), \
+             patch.object(self.strategy, "_score_candidate", side_effect=score):
+            node = Node("solution", state_id="state-root")
+            self.assertEqual(self.strategy.align_scores(self.executor, [node]), 1)
+            self.assertFalse(self.strategy._sync_author(self.executor, "review again"))
+        self.assertEqual(self.strategy.oracle_version, 1)
+
+    def test_repeated_defective_content_cannot_be_republished_under_a_new_revision(self):
+        self.author(VALID, outcome=None)
+        node = Node("candidate", state_id="state-root")
+        outcomes = [(1, "PASS broken"), (1, "FAIL baseline mismatch"), (1, "PASS broken")]
+        with self.scoring_jobs([b"echo PASS revised", VALID], outcomes), self.assertRaises(InvalidScoringBasis):
+            self.strategy.align_scores(self.executor, [node])
+        self.assertEqual(self.strategy.oracle_version, 1)
+        self.assertFalse(node.evaluations)
+
+    def test_frozen_defective_checker_cannot_be_revised(self):
+        self.author(VALID, outcome=None)
+        self.strategy.initial_policy = object()
+        with self.scoring_jobs([], [(1, "PASS broken")]), self.assertRaises(InvalidScoringBasis):
+            self.strategy.align_scores(self.executor, [Node("candidate", state_id="state-root")])
+        self.assertEqual(self.strategy.oracle_version, 0)
+        self.assertEqual(len(self.host.snapshots), 2)
+        self.assertEqual(sum(op == "agent_turn" for op, _ in self.host.calls), 1)
+
+    def test_read_failure_during_repair_stops_as_an_execution_failure(self):
+        self.author(VALID, outcome=None)
+        with self.scoring_jobs([b"echo PASS revised"], [(1, "PASS broken")]), \
+             patch.object(self.host, "file_read", side_effect=PermissionError()), \
+             self.assertRaisesRegex(AuthorRevisionFailed, "PermissionError"):
+            self.strategy.align_scores(self.executor, [Node("candidate", state_id="state-root")])
+        self.assertEqual(self.strategy.oracle_version, 0)
+        self.assertEqual(sum(op == "agent_turn" for op, _ in self.host.calls), 2)
 
     def test_baseline_records_counts_without_failure_text(self):
         output = "PASS a\nFAIL b private-" + "测" * 24000
@@ -362,8 +520,7 @@ class InitialOracleTests(unittest.TestCase):
         self.assertNotIn(self.task.issue_text(), repair)
 
     def test_repeated_limits_guide_creation_then_incremental_repair(self):
-        with patch.object(self.strategy, "rescue_attempts", 3):
-            self.author(None, b"", b"if true; then\n", VALID)
+        self.author(None, b"", b"if true; then\n", VALID)
         self.assertIsNone(self.strategy.author_error)
         create, empty, repair = self.repair_prompts()
         self.assertIn("create", create.lower())
@@ -376,8 +533,7 @@ class InitialOracleTests(unittest.TestCase):
             self.assertIn("small edits", prompt.lower())
 
     def test_ordinary_repairs_do_not_suggest_an_output_limit(self):
-        with patch.object(self.strategy, "rescue_attempts", 2):
-            self.author(None, b"if true; then\n", VALID, outcome=None)
+        self.author(None, b"if true; then\n", VALID, outcome=None)
         self.assertIsNone(self.strategy.author_error)
         missing, invalid = self.repair_prompts()
         for prompt in (missing, invalid):
@@ -405,7 +561,6 @@ class InitialOracleTests(unittest.TestCase):
 
     def test_failed_repair_stops_further_reads(self):
         self.strategy.prepare(self.executor)
-        self.strategy.rescue_attempts = 3
         failure = {"code": "execution_environment_unusable", "message": "terminal/kill"}
         error = HostJobFailed({"job_id": "repair-job", "failure": failure})
         with patch.object(self.executor, "wait_job", side_effect=[{}, error]), \
@@ -417,6 +572,7 @@ class InitialOracleTests(unittest.TestCase):
         self.assertIsNone(self.strategy.author_state_id)
 
     def test_invalid_script_exhausts_repairs_without_publication(self):
+        self.strategy.rescue_attempts = 1
         self.author(b"if true; then\n", b"if private-check; then\n")
         self.assertIsInstance(self.strategy.author_error, RuntimeError)
         self.assertIn(LIMIT, str(self.strategy.author_error))

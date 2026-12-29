@@ -1,10 +1,17 @@
 import unittest
 
-from xgovernor_tasks.common.benchmark_util import VerificationError
+from xgovernor_tasks.common.benchmark_util import VerificationError, oracle_identity, versioned_testcases
 from xgovernor_tasks.generic.scorer import verdict
 
 
 class VerificationTests(unittest.TestCase):
+    def test_revision_metadata_preserves_the_entire_checker_payload(self):
+        script = b"\ncat <<'END'\n# xiaoo-testcases-version: 4\nEND\n"
+        revised = versioned_testcases(versioned_testcases(script, 1), 2)
+        self.assertTrue(revised.endswith(script))
+        self.assertEqual(oracle_identity(revised), oracle_identity(script))
+        self.assertNotEqual(oracle_identity(revised), oracle_identity(script + b"# note\n"))
+
     def test_only_lf_and_crlf_separate_checks(self):
         for output in (
             "FAIL a diagnostic\x0bPASS b\n",

@@ -30,6 +30,7 @@ pub struct Follow {
     compact: bool,
     active: BTreeMap<String, String>,
     scores: BTreeMap<String, f64>,
+    invalid_scoring_basis: bool,
     revision: Option<i64>,
     selected: Vec<String>,
     nodes: BTreeMap<String, TreeNode>,
@@ -318,7 +319,7 @@ impl Follow {
         let Some(revision) = data["revision"].as_i64() else {
             return;
         };
-        if node.is_empty() || Some(revision) < self.revision {
+        if self.invalid_scoring_basis || node.is_empty() || Some(revision) < self.revision {
             return;
         }
         self.advance_revision(revision);
@@ -499,7 +500,10 @@ impl Follow {
                 }
                 let node = data["node_id"].as_str().unwrap_or("");
                 self.tree_event(&name, node, &data);
-                if name == "oracle" && node == "author" {
+                if name == "search_stopped" && data["reason"] == "invalid_scoring_basis" {
+                    self.invalid_scoring_basis = true;
+                    self.scores.clear();
+                } else if name == "oracle" && node == "author" {
                     if let Some(revision) = data["revision"].as_i64() {
                         self.advance_revision(revision);
                     }
@@ -1223,4 +1227,28 @@ fn only_eligible_scores_at_the_latest_revision_survive_late_results() {
         follow.consume(event);
     }
     assert_eq!(follow.best_score(), None);
+}
+
+#[test]
+fn invalid_basis_clears_current_scores_even_across_pages() {
+    let events: Vec<RunEvent> =
+        serde_json::from_str(include_str!("../../../viewer/tests/retest-events.json")).unwrap();
+    let mut follow = Follow::default();
+    let mut events = events.into_iter();
+    follow.consume(events.next().unwrap());
+    assert_eq!(follow.best_score(), Some(("a", 1.0)));
+    follow.consume(
+        serde_json::from_value(serde_json::json!({
+            "run_id":"run","sequence":2,"source":{"source":"worker","source_sequence":2},
+            "timestamp":"2026-11-19T09:00:00Z","type":"extension",
+            "payload":{"namespace":"mcts","version":"1","schema":"urn:xgovernor:mcts:events:1",
+                "name":"search_stopped","data":{"reason":"invalid_scoring_basis"}}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(follow.best_score(), None);
+    let mut restored: Follow =
+        serde_json::from_value(serde_json::to_value(follow).unwrap()).unwrap();
+    restored.consume(events.nth(1).unwrap());
+    assert_eq!(restored.best_score(), None);
 }

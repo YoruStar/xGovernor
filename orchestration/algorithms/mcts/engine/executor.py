@@ -1,11 +1,11 @@
 """MCTS feedback, re-evaluation, branching and scheduler integration."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import tempfile
 import threading
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,15 +13,12 @@ from xgovernor_algorithm_common.engine.branch_release import BranchReleaseFailed
 from xgovernor_algorithm_common.engine.candidate import Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc
 from xgovernor_algorithm_common.engine.executor import RunExecutor as BaseExecutor, SearchOutcome
 from xgovernor_algorithm_common.engine.strategy import (
-    BenchmarkStrategy as BaseStrategy, RunCancelled, SearchAborted, _branch_message, digest,
-    _author_turn_stop, _oracle_is_valid, _read_oracle, _turn_binding,
+    BenchmarkStrategy as BaseStrategy, RunCancelled, SearchAborted, digest,
 )
 from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible
 from xgovernor_algorithm_common.engine.turn import job_field
 from xgovernor_sdk.protocol import ProtocolError, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
-from xgovernor_tasks.common.benchmark_util import operation_key, stamp_testcases_version, strip_testcases_version
-from xgovernor_tasks.common.paths import paths_for
 from xgovernor_tasks.common.patch_export import task_patch
 
 from ..bridge.launch_spec import configure_profiles
@@ -38,7 +35,8 @@ from .retest_gate import RetestGate
 
 @dataclass
 class BenchmarkStrategy(BaseStrategy):
-    note_revision: Callable[[int], None] | None = field(default=None, init=False, repr=False)
+    note_revision: Callable[..., None] | None = field(default=None, init=False, repr=False)
+    note_invalid: Callable[[int], None] | None = field(default=None, init=False, repr=False)
     _parent_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _memory: MemoryPool | None = field(default=None, init=False, repr=False)
     _author_worker: AuthorWorker | None = field(default=None, init=False, repr=False)
@@ -55,7 +53,7 @@ class BenchmarkStrategy(BaseStrategy):
 
     def _sync_author(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> bool:
         try:
-            self._sync_author_once(executor, query, triggers, reason=reason)
+            self._revise_author(executor, query, triggers, reason=reason)
         except (ExpansionFailed, ExpansionStopped):
             pass
         except Exception as exc:
@@ -70,73 +68,16 @@ class BenchmarkStrategy(BaseStrategy):
         self._author_update_failed = True
         return False
 
-    @contextmanager
-    def _revision_branch(self, executor: "RunExecutor", scope: str, repo_path: str):
-        try:
-            if self.author_branch_id is None:
-                branch = executor.host.fork(self.author_state_id, timeout_ms=executor.operation_timeout_ms(),
-                                            idempotency_key=f"{scope}:fork")
-                self.author_branch_id = branch["branch_id"]
-                # A snapshot can omit ignored files or retain an older tracked copy.
-                if _read_oracle(executor, self.author_branch_id, repo_path) != self.oracle_bytes:
-                    written = executor.host.file_write(
-                        self.author_branch_id, repo_path, self.oracle_bytes,
-                        timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:restore",
-                    )
-                    if written != len(self.oracle_bytes):
-                        raise ExpansionFailed(f"Incomplete oracle restore: {repo_path}")
-            yield self.author_branch_id
-        except BaseException as exc:
-            # Never let an invalid or interrupted revision leak into a later turn.
-            self._release_author(executor, original=exc)
-            raise
+    def author_revision(self, findings):
+        return "author-step", self._prompts.step_author({"memory": findings}, node_id="solver-query")
 
-    def _sync_author_once(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> None:
-        if not query.strip() or not self.author_state_id:
-            return
-        with self._oracle_lock, self._round(executor, triggers, reason=reason or query) as number:
-            version, original, state = self._published_oracle
-            host = executor.host
-            scope = operation_key(state, "author-revision", [number, query])
-            repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
-            with self._revision_branch(executor, scope, repo_path) as branch_id:
-                prompt = self._prompts.step_author({"memory": query}, node_id="solver-query")
-                receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:step", profile="author-step")
-                _turn_binding(executor, receipt, "author", author_round=number)
-                job = executor.wait_job(receipt)
-                stop = _author_turn_stop(job, receipt)
-                _branch_message(executor, job, "author", reason=stop, author_round=number)
-                if stop:
-                    raise ExpansionStopped(f"Author revision stopped: {stop}")
-                updated = _read_oracle(executor, branch_id, repo_path, job_id=receipt["job_id"])
-                if updated is None:
-                    raise ExpansionFailed(f"Author revision left no oracle: {repo_path}")
-                if not _oracle_is_valid(self.task, updated):
-                    raise ExpansionFailed(f"Author revision produced an invalid oracle: {repo_path}")
-                if strip_testcases_version(updated) != strip_testcases_version(original):
-                    revision = version + 1
-                    self._check_baseline(executor, updated, revision, number, attempt=0)
-                    path = self.task.oracle_host_path
-                    # Keep the scorer's file unchanged until the new snapshot exists.
-                    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
-                        staged = Path(staging) / path.name
-                        staged.write_bytes(updated)
-                        stamp_testcases_version(staged, revision)
-                        published = staged.read_bytes()
-                        written = host.file_write(
-                            branch_id, repo_path, published, timeout_ms=executor.operation_timeout_ms(),
-                            idempotency_key=f"{scope}:oracle:v{revision}",
-                        )
-                        if written != len(published):
-                            raise ExpansionFailed("Incomplete oracle revision")
-                        next_state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(),
-                                                   idempotency_key=f"{scope}:snapshot")["state_id"]
-                        staged.replace(path)
-                    if self.note_revision is not None:
-                        self.note_revision(revision)
-                    self._published_oracle = (revision, published, next_state)
-                    executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{revision}"})
-                    executor.extension("oracle", node_id="author", revision=revision)
+    def invalidate_revision(self, revision):
+        if self.note_invalid is not None:
+            self.note_invalid(revision)
+
+    def before_revision(self, revision, *, repair):
+        if self.note_revision is not None:
+            self.note_revision(revision, repair=repair)
 
     def start_author_worker(self, executor: "RunExecutor") -> None:
         """Start asynchronous MemoryPool consumption, falling back to sync Author."""
@@ -327,35 +268,55 @@ class BenchmarkStrategy(BaseStrategy):
                                    mode=executor.challenge_mode, passed_nodes=passed_nodes)
                 return success, passed_nodes
 
-    def _retest_parent(self, executor, host, parent, child, solver):
+    def _retest_parent(self, executor, parent, solver):
+        rescore = partial(self.rescore_node, executor, purpose="parent_retest", solver=solver)
+
         def retest():
-            # A sibling can finish before this request enters the gate.
-            with self._parent_lock:
-                if parent.oracle_version is not None and parent.oracle_version >= revision:
-                    return
             try:
-                result = self.measure(
-                    executor, host, parent, parent.state_id,
-                    f"{executor.context.run_id}:{child.node_id}:v{revision}:parent-retest",
-                    oracle, "parent_retest", revision, solver=solver,
-                )
-            except (ExpansionFailed, ExpansionStopped) as exc:
-                with self._parent_lock:
-                    parent.record_retest_failure(revision, exc, "parent_retest", executor.extension)
-                raise
-            else:
-                with self._parent_lock:
-                    parent.record_evaluation(revision, float(result[0]), str(result[1]),
-                                             getattr(result, "passed", None))
+                parent.ensure_evaluation(revision, rescore, "parent_retest", executor.extension,
+                                         lock=self._parent_lock)
             finally:
                 if coordinator := getattr(executor, "coordinator", None):
                     coordinator.values_dirty.set()
 
-        with self.scoring_oracle() as (revision, oracle):
+        while True:
+            executor.check()
+            revision = self.oracle_version
             if self._retest_gate is None:
                 retest()
             else:
                 self._retest_gate.run(parent.state_id, revision, retest)
+            # An invalid measurement belongs to no candidate. Re-enter the
+            # gate under the new publication so siblings share its result.
+            if self.oracle_version == revision or (parent.oracle_version is not None and parent.oracle_version >= revision):
+                return
+
+    def _bind_solver_input(self, executor, parent, child, solver, head):
+        replay = child.solver_input
+        if (replay is None and parent.parent is not None and parent.state_id
+                and parent.oracle_version != self.oracle_version):
+            child.stage = "parent_retest"
+            self._retest_parent(executor, parent, solver)
+        while True:
+            with self._basis_lock, self._parent_lock:
+                blind = parent.parent is None and not parent.solution
+                revision = replay.parent_revision if replay else (None if blind else parent.oracle_version)
+                repair = self._repairs.get(revision)
+                if repair is None:
+                    if replay:
+                        return replay
+                    if parent.parent is not None and not candidate_eligible(parent):
+                        child.stage = "parent_retest"
+                        raise ExpansionFailed(f"Parent {parent.node_id} has no eligible evaluation at v{revision}")
+                    profile = self.solver_init_profile if blind else self.solver_profile
+                    feedback_hash = None if blind else digest((parent.pytest_output or parent.feedback).encode())
+                    return SolverInput(head, self._prompt(parent), profile, revision, feedback_hash)
+            # Normal revisions preserve the observed feedback. Only a confirmed
+            # defect invalidates a completed retest or a dynamic replay.
+            repair.result()
+            replay = None
+            child.stage = "parent_retest"
+            self._retest_parent(executor, parent, solver)
 
     def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion | SolverInput:
         executor.check()
@@ -367,37 +328,22 @@ class BenchmarkStrategy(BaseStrategy):
             and parent.parent is None and child.fork_source is None
         )
         event_driven = coordinator is not None and coordinator.should_fork is not None
-        replay = child.solver_input
-        if replay is None:
-            if parent.parent is not None and parent.state_id and parent.oracle_version != self.oracle_version:
-                child.stage = "parent_retest"
-                self._retest_parent(executor, host, parent, child, solver)
-            with self._parent_lock:
-                blind = parent.parent is None and not parent.solution
-                if parent.parent is not None and not candidate_eligible(parent):
-                    child.stage = "parent_retest"
-                    raise ExpansionFailed(f"Parent {parent.node_id} has no eligible evaluation at v{parent.oracle_version}")
-                prompt = self._prompt(parent)
-                parent_revision = None if blind else parent.oracle_version
-                feedback_hash = None if blind else digest((parent.pytest_output or parent.feedback).encode())
-            # Keep the checker out of Solver worktrees and replay snapshots.
-            # The scorer installs it on a separate fork of the solution.
-            solver_profile = self.solver_init_profile if blind else self.solver_profile
-            if event_driven:
-                child.stage = "snapshotting"
-                with candidate_rpc("host.snapshot"):
-                    head = host.snapshot(child.branch_id, timeout_ms=executor.operation_timeout_ms(),
-                                         idempotency_key=f"{executor.context.run_id}:{child.node_id}:solver-head")
-                child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, parent_revision, feedback_hash)
-        else:
-            prompt, solver_profile = replay.text, replay.profile
-            parent_revision, feedback_hash = replay.parent_revision, replay.feedback_sha256
-        executor.extension("solver_input", node_id=child.node_id, parent_revision=parent_revision,
-                           feedback_sha256=feedback_hash)
+        head = child.solver_input.state_id if child.solver_input else parent.state_id
+        if event_driven and child.solver_input is None:
+            child.stage = "snapshotting"
+            with candidate_rpc("host.snapshot"):
+                head = host.snapshot(child.branch_id, timeout_ms=executor.operation_timeout_ms(),
+                                     idempotency_key=f"{executor.context.run_id}:{child.node_id}:solver-head")["state_id"]
+        request = self._bind_solver_input(executor, parent, child, solver, head)
+        if event_driven:
+            child.solver_input = request
+        solver_profile = request.profile
+        executor.extension("solver_input", node_id=child.node_id, parent_revision=request.parent_revision,
+                           feedback_sha256=request.feedback_sha256)
         executor.check()
         if solver is not None:
             executor.check_solver_stop()
-        receipt = self.start_solver(executor, child, host, prompt, solver_profile,
+        receipt = self.start_solver(executor, child, host, request.text, solver_profile,
                                     tool_policy={"write": "ask"} if pre_write_root else None)
         if event_driven:
             child.solver_running = True
@@ -553,10 +499,9 @@ class RunExecutor(BaseExecutor):
         )
         if isinstance(strategy, BenchmarkStrategy):
             strategy.note_revision = self.coordinator.note_revision
+            strategy.note_invalid = self.coordinator.invalidate_revision
+        self.coordinator.set_rescore_fn(lambda node, rev: strategy.rescore_node(self, node, rev))
         if self.search_policy == "versioned":
-            self.coordinator.set_rescore_fn(
-                lambda node, rev: self.strategy.rescore_node(self, node, rev)
-            )
             self.coordinator.note_revision(getattr(self.strategy, "oracle_version", None))
         if self.challenge:
             self.coordinator.set_challenge_fn(
@@ -572,14 +517,20 @@ class RunExecutor(BaseExecutor):
             if worker.error is not None:
                 raise worker.error
         self.check()
-        # A revision can be published after the last expansion finishes.
-        self.coordinator._drain_epoch_if_ready((), {})
-        candidates = [node for node in iter_tree(root) if node is not root]
-        required_revision = self.coordinator.required_revision
-        if isinstance(strategy, BenchmarkStrategy) and strategy.author_state_id is not None:
+        while True:
+            candidates = [node for node in iter_tree(root) if node is not root]
+            if not isinstance(strategy, BenchmarkStrategy) or strategy.author_state_id is None:
+                self.coordinator._drain_epoch_if_ready((), {})
+                required_revision = self.coordinator.required_revision
+                break
             required_revision = strategy.align_scores(self, candidates)
             self.coordinator.consume_revision(required_revision)
             recompute_values(root, required_revision)
+            if not self.coordinator.resume_after_alignment(required_revision):
+                break
+            self.check()
+            self.coordinator.run()
+            self.check()
         stop_details = {"oracle_version": required_revision} if required_revision is not None else {}
         if self.coordinator.challenge_satisfied:
             stop_reason = "challenge_satisfied"
