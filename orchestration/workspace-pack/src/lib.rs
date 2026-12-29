@@ -84,13 +84,18 @@ pub struct PreparedPack {
     root: Root,
     manifest: Manifest,
     archive: Vec<u8>,
-    inventory: BTreeMap<String, Entry>,
+    inventory: Inventory,
     limits: WorkspaceLimits,
 }
 
 impl PreparedPack {
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Git object format of the local checkout that will receive the patch.
+    pub fn git_sha256(&self) -> bool {
+        self.inventory.git_sha256
     }
 
     pub fn root_identity(&self) -> &RootIdentity {
@@ -223,7 +228,7 @@ fn pack(
     let mut content_bytes = 0;
     let mut builder = tar::Builder::new(BoundedArchive(Vec::new(), limits.archive_max_bytes));
     root.recheck()?;
-    for (path, entry) in &initial {
+    for (path, entry) in &initial.entries {
         match entry {
             Entry::File { record, .. } => {
                 let (bytes, stamp) = read_file(&root.directory, path, limits.file_max_bytes)?
@@ -336,7 +341,13 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn inventory(root: &Root, limits: WorkspaceLimits) -> Result<BTreeMap<String, Entry>> {
+#[derive(PartialEq, Eq)]
+struct Inventory {
+    entries: BTreeMap<String, Entry>,
+    git_sha256: bool,
+}
+
+fn inventory(root: &Root, limits: WorkspaceLimits) -> Result<Inventory> {
     root.recheck()?;
     let (_, names) = git_index::snapshot(root, limits)?;
     let mut result: BTreeMap<_, _> = names
@@ -392,7 +403,10 @@ fn inventory(root: &Root, limits: WorkspaceLimits) -> Result<BTreeMap<String, En
         }
         result.insert(name.to_owned(), entry);
     }
-    Ok(result)
+    Ok(Inventory {
+        entries: result,
+        git_sha256: names.git_sha256,
+    })
 }
 
 fn classify(path: &str, bytes: &[u8], stamp: Stamp) -> Entry {

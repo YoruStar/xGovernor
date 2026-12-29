@@ -257,6 +257,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                         }
                         let policy: String = serde_json::from_slice(&result.stdout).map_err(internal)?;
                         b.0.store.insert("artifact_policy", "run", &policy)?;
+                        b.set_git_sha256(commit.len() == 64)?;
                     } else {
                         let (tracked, repositories) = match &source_index {
                             Some(index) => (Some(index.tracked.as_slice()), index.repositories.as_slice()),

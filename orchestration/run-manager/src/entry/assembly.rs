@@ -216,6 +216,10 @@ pub(super) async fn assemble(
         (own, manager)
     };
     own.set_workspace_limits(config.limits.workspace);
+    let secrets = crate::worker::configured_secrets(config);
+    own.set_binary_sensitive_check(move |text| {
+        crate::redaction::text(text.to_owned(), &secrets) != text
+    })?;
     if let Some(options) = run_config
         .algorithm
         .parameters
@@ -226,6 +230,7 @@ pub(super) async fn assemble(
     }
     if let Some(upload) = upload {
         own.accept_workspace_upload(upload.expected.clone())?;
+        own.set_git_sha256(upload.git_sha256)?;
     }
     if resolve_files {
         manager.spawn_retry_loop();

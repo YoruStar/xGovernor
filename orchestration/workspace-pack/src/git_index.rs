@@ -24,6 +24,7 @@ pub(super) fn snapshot(root: &Root, limits: WorkspaceLimits) -> Result<(TempDir,
 
 #[derive(Default)]
 pub(super) struct Inventory {
+    pub(super) git_sha256: bool,
     pub(super) files: BTreeSet<String>,
     pub(super) uninitialized: BTreeSet<String>,
     pub(super) repositories: BTreeSet<String>,
@@ -40,7 +41,10 @@ fn collect(
     let checkout = root.repository().join(prefix);
     let directory = root.checkout_directory(prefix)?;
     let local_view = view.join(prefix);
-    copy_repository(root, &checkout, &directory, &local_view, budget, limits)?;
+    let hash_len = copy_repository(root, &checkout, &directory, &local_view, budget, limits)?;
+    if prefix.as_os_str().is_empty() {
+        inventory.git_sha256 = hash_len == 64;
+    }
     let staged = git(&local_view, &["ls-files", "--stage", "-z"])?;
     let links = staged
         .split(|b| *b == 0)
@@ -110,7 +114,7 @@ fn copy_repository(
     view: &Path,
     budget: &mut Option<u64>,
     limits: WorkspaceLimits,
-) -> Result<()> {
+) -> Result<usize> {
     let local = directory(directory_fd, OsStr::new(".git"))?;
     let (git, common) = match local {
         Some(git) => (git.try_clone()?, git),
@@ -147,7 +151,7 @@ fn copy_repository(
             budget,
         )?;
     }
-    Ok(())
+    Ok(hash_len)
 }
 
 fn worktree_metadata(root: &Root, checkout: &Path, directory: &File) -> Result<(File, File)> {

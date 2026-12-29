@@ -47,6 +47,7 @@ pub(super) struct Upload {
     pub(super) root: RootDescription,
     pub(super) provider_options: Value,
     pub(super) expected: WorkspaceUpload,
+    pub(super) git_sha256: bool,
 }
 
 pub(super) enum Admission {
@@ -448,6 +449,7 @@ pub(super) fn worker_upload(
         "timeout_secs": descriptor.timeout_secs,
     });
     Ok(Some(Upload {
+        git_sha256: pack.git_sha256(),
         root: RootDescription {
             environment: EnvironmentRef::Template(PACKAGE_TEMPLATE.into()),
             workspace: WorkspaceSource::Package {

@@ -465,19 +465,39 @@ async fn diff_fixture(
     agent: Arc<TestAgent>,
     large_file: bool,
 ) -> (OwnBackend, Arc<WorktreeProvider>, DiffRequest) {
-    diff_fixture_with(root, agent, large_file, serde_json::json!({}), |_| {}).await
+    diff_fixture_with(
+        root,
+        agent,
+        large_file,
+        DiffRoot::Prepared("sha1"),
+        serde_json::json!({}),
+        |_| {},
+    )
+    .await
+}
+
+enum DiffRoot {
+    Prepared(&'static str),
+    Registered(&'static str),
 }
 
 async fn diff_fixture_with(
     root: &Path,
     agent: Arc<TestAgent>,
     large_file: bool,
+    entry: DiffRoot,
     options: serde_json::Value,
     setup: impl FnOnce(&Path),
 ) -> (OwnBackend, Arc<WorktreeProvider>, DiffRequest) {
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
-    git(&source, &["init", "-q"]);
+    let format = match entry {
+        DiffRoot::Prepared(format) | DiffRoot::Registered(format) => format,
+    };
+    git(
+        &source,
+        &["init", "-q", &format!("--object-format={format}")],
+    );
     setup(&source);
     fs::write(source.join("baseline.sh"), "#!/bin/sh\n").unwrap();
     git(&source, &["add", "."]);
@@ -528,21 +548,34 @@ async fn diff_fixture_with(
         })
         .await
         .unwrap();
-    let root = backend
-        .prepare_root(PrepareRootRequest {
-            context: diff_mutation(&call, "root"),
-            root: RootDescription {
-                environment: EnvironmentRef::Template("fixture".into()),
-                workspace: WorkspaceSource::Git {
-                    repository: repository.into(),
-                    commit,
+    let root = match entry {
+        DiffRoot::Registered(_) => {
+            backend
+                .provision_root(
+                    "registered",
+                    "/testbed",
+                    serde_json::json!({"commit": commit}),
+                )
+                .await
+                .unwrap();
+            backend.register_root("registered").await.unwrap()
+        }
+        DiffRoot::Prepared(_) => backend
+            .prepare_root(PrepareRootRequest {
+                context: diff_mutation(&call, "root"),
+                root: RootDescription {
+                    environment: EnvironmentRef::Template("fixture".into()),
+                    workspace: WorkspaceSource::Git {
+                        repository: repository.into(),
+                        commit,
+                    },
+                    working_directory: "/testbed".into(),
+                    network_policy,
                 },
-                working_directory: "/testbed".into(),
-                network_policy,
-            },
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap(),
+    };
     let branch = backend
         .fork(ForkRequest {
             context: diff_mutation(&call, "fork"),
@@ -865,6 +898,7 @@ async fn frozen_product_paths_agree_before_limits_and_after_snapshot_restore() {
         &root.0,
         Arc::new(TestAgent::default()),
         false,
+        DiffRoot::Prepared("sha1"),
         options,
         |source| {
             fs::create_dir(source.join("build")).unwrap();
@@ -996,6 +1030,156 @@ async fn frozen_product_paths_agree_before_limits_and_after_snapshot_restore() {
 }
 
 #[tokio::test]
+async fn binary_workspace_patch_round_trips_without_checkout_metadata() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{symlink, PermissionsExt},
+    };
+
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap();
+    let gzip = STANDARD
+        .decode("H4sIAAAAAAACA0ssSs7ILEvlAgChJbvLCAAAAA==")
+        .unwrap();
+    for entry in [
+        DiffRoot::Prepared("sha1"),
+        DiffRoot::Prepared("sha256"),
+        DiffRoot::Registered("sha256"),
+    ] {
+        let root = TestDirectory::new();
+        let (backend, provider, request) = diff_fixture_with(
+            &root.0,
+            Arc::new(TestAgent::default()),
+            false,
+            entry,
+            serde_json::json!({}),
+            |source| {
+                fs::write(source.join("old.gz"), &gzip).unwrap();
+                fs::write(source.join("data"), b"before\0").unwrap();
+                fs::write(source.join("link"), b"\xff").unwrap();
+            },
+        )
+        .await;
+        let instance = provider
+            .list_instances()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|i| i.metadata["request_id"] == format!("load:{}", request.branch_id))
+            .unwrap();
+        let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+        assert!(!workspace.join(".git").exists());
+        fs::remove_file(workspace.join("old.gz")).unwrap();
+        fs::write(workspace.join("image 1.png"), &png).unwrap();
+        fs::write(workspace.join("data"), format!("{}\0", "a".repeat(9000))).unwrap();
+        fs::set_permissions(workspace.join("data"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(workspace.join("link")).unwrap();
+        symlink(
+            std::ffi::OsStr::from_bytes(b"target-\xfe"),
+            workspace.join("link"),
+        )
+        .unwrap();
+        fs::write(workspace.join("baseline.sh"), "#!/bin/sh\necho ready\n").unwrap();
+        fs::write(workspace.join(".gitattributes"), "* diff filter=custom\n").unwrap();
+        fs::create_dir(workspace.join(".hypothesis")).unwrap();
+        fs::write(workspace.join(".hypothesis/cache.gz"), &gzip).unwrap();
+
+        let patch = backend.diff(request).await.unwrap().content;
+        assert_eq!(patch.matches("GIT binary patch\n").count(), 5);
+        assert!(!patch.contains(".hypothesis") && !patch.contains("Binary files "));
+        assert!(patch.contains("+echo ready\n"));
+        let source = root.0.join("source");
+        fs::write(root.0.join("patch"), patch).unwrap();
+        git(&source, &["apply", "--", "../patch"]);
+        for name in ["image 1.png", "data", "baseline.sh", ".gitattributes"] {
+            assert_eq!(
+                fs::read(source.join(name)).unwrap(),
+                fs::read(workspace.join(name)).unwrap()
+            );
+        }
+        assert!(!source.join("old.gz").exists());
+        assert_ne!(
+            fs::metadata(source.join("data"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        assert_eq!(
+            fs::read_link(source.join("link")).unwrap(),
+            fs::read_link(workspace.join("link")).unwrap()
+        );
+        git(&source, &["apply", "--reverse", "--", "../patch"]);
+        assert_eq!(fs::read(source.join("old.gz")).unwrap(), gzip);
+        assert_eq!(fs::read(source.join("data")).unwrap(), b"before\0");
+        assert_eq!(fs::read(source.join("link")).unwrap(), b"\xff");
+        backend.cleanup().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn binary_diff_checks_both_images_before_disclosure() {
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let instance = provider.list_instances().await.unwrap().pop().unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    backend
+        .set_binary_sensitive_check(|text| text.contains("private") || text.contains("#!/bin/sh"))
+        .unwrap();
+    for (path, bytes) in [("new", &b"\xffprivate"[..]), ("baseline.sh", b"new\0")] {
+        fs::write(workspace.join(path), bytes).unwrap();
+        let error = backend.diff(request.clone()).await.unwrap_err().to_string();
+        assert!(error.contains("sensitive") && !error.contains("private"));
+        fs::remove_file(workspace.join(path)).unwrap();
+    }
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn binary_type_changes_reject_sensitive_text_on_either_side() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let root = TestDirectory::new();
+    let (backend, provider, request) = diff_fixture_with(
+        &root.0,
+        Arc::new(TestAgent::default()),
+        false,
+        DiffRoot::Prepared("sha1"),
+        serde_json::json!({}),
+        |source| {
+            symlink(
+                std::ffi::OsStr::from_bytes(b"old-\xff"),
+                source.join("link"),
+            )
+            .unwrap()
+        },
+    )
+    .await;
+    let instance = provider.list_instances().await.unwrap().pop().unwrap();
+    let workspace = Path::new(instance.metadata["workspace_root"].as_str().unwrap());
+    backend
+        .set_binary_sensitive_check(|text| text.contains("#!/bin/sh"))
+        .unwrap();
+    let file = workspace.join("baseline.sh");
+    let link = workspace.join("link");
+    fs::remove_file(&file).unwrap();
+    symlink(std::ffi::OsStr::from_bytes(b"new-\xfe"), &file).unwrap();
+    let rejected = || async {
+        let message = backend.diff(request.clone()).await.unwrap_err().to_string();
+        assert!(message.contains("sensitive") && !message.contains("#!/bin/sh"));
+    };
+    rejected().await;
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, "#!/bin/sh\n").unwrap();
+    fs::remove_file(&link).unwrap();
+    fs::write(link, "#!/bin/sh\n").unwrap();
+    rejected().await;
+    backend.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn workspace_patch_round_trips_symlinks_and_type_changes() {
     use std::os::unix::fs::symlink;
 
@@ -1005,6 +1189,7 @@ async fn workspace_patch_round_trips_symlinks_and_type_changes() {
         &root.0,
         Arc::new(TestAgent::default()),
         false,
+        DiffRoot::Prepared("sha1"),
         serde_json::json!({}),
         |source| {
             fs::create_dir(source.join("dir")).unwrap();
