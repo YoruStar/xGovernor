@@ -563,6 +563,25 @@ impl Follow {
                     .or_else(|| data["reason"].as_str())
                     .unwrap_or("captured")
             ),
+            EventPayload::Extension {
+                namespace,
+                name,
+                data,
+                ..
+            } if namespace == "agent" && name == "turn_progress" => {
+                let progress = &data["progress"];
+                let phase = progress["phase"].as_str()?;
+                let limit = progress["idle_timeout_s"].as_u64()?;
+                let status = if progress["stop_confirmed"] == true {
+                    "已确认停止"
+                } else {
+                    "停止未确认"
+                };
+                format!(
+                    "Job {} · {phase} 无进展 {limit}s · {status}",
+                    data["job_id"].as_str()?
+                )
+            }
             EventPayload::Artifact { .. } | EventPayload::Execution { .. } => return None,
             EventPayload::Extension { name, .. } if !name.starts_with("plugin.") => name,
             _ => return None,
@@ -1157,6 +1176,32 @@ fn search_stop_reasons_distinguish_budget_frontier_and_failures() {
             extension("search_stopped", &data),
             Some(format!("Search stopped: {label}"))
         );
+    }
+}
+
+#[test]
+fn idle_receipt_names_the_affected_job_and_stop_status() {
+    let mut follow = Follow::default();
+    let row = RunEvent {
+        run_id: "run".into(),
+        sequence: 1,
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        source: orchestration_contract::event::EventSource {
+            source: "executor".into(),
+            source_sequence: 1,
+        },
+        event: EventPayload::turn_progress(
+            "job42",
+            serde_json::from_value(serde_json::json!({
+                "phase":"model","elapsed_ms":60,"sequence":4,"bytes":100,
+                "idle_timeout_s":15,"stop_confirmed":false
+            }))
+            .unwrap(),
+        ),
+    };
+    let line = follow.consume(row).unwrap();
+    for field in ["job42", "model", "15s", "未确认"] {
+        assert!(line.contains(field));
     }
 }
 

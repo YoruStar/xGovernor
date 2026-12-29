@@ -22,6 +22,7 @@ fn check_accepts_docker_alone_without_creating_provider_state() {
             json!({
                 "agent":"opencode", "runs_dir":"runs", "algorithms_dir":"algorithms",
                 "algorithm":"external", "python_executable":"/bin/echo",
+                "limits":{"model_idle_timeout_s":3,"tool_idle_timeout_s":7},
                 "backends":[{"kind":"docker","driver":"own","docker":docker}]
             })
             .to_string(),

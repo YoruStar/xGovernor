@@ -849,6 +849,36 @@ async fn end_receipt_keeps_output_and_releases_turn_while_http_remains_open() {
 }
 
 #[tokio::test]
+async fn command_progress_excludes_supervisor_frames() {
+    use crate::execution::{CommandEvent, COMMAND_PROGRESS};
+    let (state, _, _, endpoint) = endpoint(StreamTail::Close).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let exec = E2bExec::new(state);
+    COMMAND_PROGRESS
+        .scope(
+            Arc::new(move |event| tx.send(event).unwrap()),
+            exec.exec(ExecRequest {
+                command: "printf abc; printf de >&2".into(),
+                shell: Some("sh".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(rx.try_recv(), Ok(CommandEvent::Started)));
+    let mut bytes = 0;
+    loop {
+        match rx.try_recv().unwrap() {
+            CommandEvent::Output(count) => bytes += count,
+            CommandEvent::Exited { stopped: false } => break,
+            _ => panic!("unexpected supervisor event"),
+        }
+    }
+    assert_eq!(bytes, 5);
+    endpoint.abort();
+}
+
+#[tokio::test]
 async fn unlimited_quiet_and_noisy_commands_renew_the_original_lease() {
     let renewals = Arc::new(AtomicUsize::new(0));
     let (state, _, _, endpoint) = endpoint(StreamTail::Lease(renewals.clone())).await;

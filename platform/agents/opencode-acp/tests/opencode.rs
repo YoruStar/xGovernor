@@ -85,6 +85,7 @@ impl Operations for Host {
                 let mut terminals = self.terminals.lock().unwrap();
                 let id = terminals.len().to_string();
                 terminals.push(json!({
+                    "owner":r.meta.as_ref().and_then(|m| m.get("org.openeuler.xgovernor/toolCallId")),
                     "exitCode":out.status.code(),
                     "output":String::from_utf8_lossy(&[out.stdout, out.stderr].concat()),
                     "truncated":false
@@ -220,12 +221,25 @@ async fn new_session(client: &mut Client, cwd: &Path) -> SessionId {
 }
 
 async fn prompt(client: &mut Client, session: &SessionId, text: &str) -> (StopReason, String) {
+    let (reason, output, _) = prompt_with_tools(client, session, text).await;
+    (reason, output)
+}
+
+async fn prompt_with_tools(
+    client: &mut Client,
+    session: &SessionId,
+    text: &str,
+) -> (StopReason, String, Vec<String>) {
+    let mut calls = Vec::new();
     let mut output = String::new();
     let result = client
         .prompt(
             PromptRequest::new(session.clone(), vec![text.into()]),
             &CancellationToken::new(),
             |notice| {
+                if let SessionUpdate::ToolCall(call) = &notice.update {
+                    calls.push(call.tool_call_id.to_string());
+                }
                 if let SessionUpdate::AgentMessageChunk(chunk) = notice.update {
                     if let ContentBlock::Text(text) = chunk.content {
                         output.push_str(&text.text);
@@ -235,7 +249,7 @@ async fn prompt(client: &mut Client, session: &SessionId, text: &str) -> (StopRe
         )
         .await
         .unwrap();
-    (result.stop_reason, output)
+    (result.stop_reason, output, calls)
 }
 
 #[tokio::test]
@@ -245,7 +259,14 @@ async fn delegates_workspace_tools_after_classified_permissions() {
     let host = Arc::new(Host::default());
     let mut client = fixture.client("data", &fixture.source, host.clone()).await;
     let session = new_session(&mut client, &fixture.source).await;
-    let (reason, output) = prompt(&mut client, &session, "bridge").await;
+    let (reason, output, calls) = prompt_with_tools(&mut client, &session, "bridge").await;
+    for terminal in host.terminals.lock().unwrap().iter() {
+        assert!(
+            calls.iter().any(|id| terminal["owner"] == *id),
+            "terminal owner {} missing from {calls:?}",
+            terminal["owner"]
+        );
+    }
     assert_eq!(reason, StopReason::EndTurn);
     assert!(output.contains("fixture-ok"), "{output}");
     assert_eq!(

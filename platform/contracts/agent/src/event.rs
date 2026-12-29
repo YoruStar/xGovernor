@@ -158,11 +158,36 @@ impl RuntimeTurnTrace {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimePhase {
+    Model,
+    Tool,
+    Terminal,
+    Permission,
+    Cleanup,
+    Unknown,
+}
+
+/// Content-free observation relative to the start of one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeProgress {
+    pub phase: RuntimePhase,
+    pub elapsed_ms: u64,
+    pub sequence: u64,
+    pub bytes: u64,
+    pub idle_timeout_s: Option<u32>,
+    pub stop_confirmed: Option<bool>,
+}
+
 /// Events produced by every agent runtime. A turn must end with exactly one
 /// `Completed` or `Failed` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuntimeEvent {
+    Progress {
+        progress: RuntimeProgress,
+    },
     OutputDelta {
         stream_id: String,
         sequence: u64,

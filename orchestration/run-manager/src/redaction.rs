@@ -349,6 +349,22 @@ pub(crate) fn payload(event: EventPayload, secrets: &[String]) -> crate::Result<
     Ok(serde_json::from_value(data)?)
 }
 
+#[test]
+fn idle_receipts_keep_counters_and_redact_job_identity() {
+    let progress = serde_json::from_value(serde_json::json!({
+        "phase":"tool", "bytes":200, "sequence":3, "elapsed_ms":900,
+        "idle_timeout_s":5, "stop_confirmed":false
+    }))
+    .unwrap();
+    let event = EventPayload::turn_progress("private-id", progress);
+    let cleaned = payload(event, &["private-id".into()]).unwrap();
+    let EventPayload::Extension { data, .. } = cleaned else {
+        panic!()
+    };
+    assert!(!data.to_string().contains("private-id"));
+    assert_eq!(data["progress"], serde_json::json!(progress));
+}
+
 pub(crate) fn excerpt(event: &mut EventPayload) {
     let EventPayload::Extension {
         namespace,

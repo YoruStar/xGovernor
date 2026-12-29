@@ -10,6 +10,8 @@ pub struct AgentLimits {
     pub turn_timeout_s: Option<u32>,
     pub model_timeout_s: Option<u32>,
     pub command_timeout_s: Option<u32>,
+    pub tool_idle_timeout_s: Option<u32>,
+    pub model_idle_timeout_s: Option<u32>,
     pub transient_retries: Option<u32>,
     pub tool_output_bytes: Option<usize>,
     pub read_lines: Option<usize>,
@@ -24,6 +26,11 @@ impl AgentLimits {
             turn_timeout_s: min_limit(self.turn_timeout_s, requested.turn_timeout_s),
             model_timeout_s: min_limit(self.model_timeout_s, requested.model_timeout_s),
             command_timeout_s: min_limit(self.command_timeout_s, requested.command_timeout_s),
+            tool_idle_timeout_s: min_limit(self.tool_idle_timeout_s, requested.tool_idle_timeout_s),
+            model_idle_timeout_s: min_limit(
+                self.model_idle_timeout_s,
+                requested.model_idle_timeout_s,
+            ),
             transient_retries: min_limit(self.transient_retries, requested.transient_retries),
             tool_output_bytes: min_limit(self.tool_output_bytes, requested.tool_output_bytes),
             read_lines: min_limit(self.read_lines, requested.read_lines),
@@ -41,6 +48,8 @@ impl AgentLimits {
             self.turn_timeout_s,
             self.model_timeout_s,
             self.command_timeout_s,
+            self.tool_idle_timeout_s,
+            self.model_idle_timeout_s,
         ]
         .contains(&Some(0))
         {

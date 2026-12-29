@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub struct Limits {
     pub model_request_timeout_s: Option<u32>,
     pub command_timeout_s: Option<u32>,
+    pub tool_idle_timeout_s: Option<u32>,
+    pub model_idle_timeout_s: Option<u32>,
     pub git_clone_timeout_ms: Option<u64>,
     pub e2b_bootstrap: platform_deployment::limits::BootstrapLimits,
     pub transient_retries: Option<u32>,
@@ -29,6 +31,8 @@ impl Limits {
         AgentLimits {
             model_timeout_s: self.model_request_timeout_s,
             command_timeout_s: self.command_timeout_s,
+            tool_idle_timeout_s: self.tool_idle_timeout_s,
+            model_idle_timeout_s: self.model_idle_timeout_s,
             transient_retries: self.transient_retries,
             ..Default::default()
         }

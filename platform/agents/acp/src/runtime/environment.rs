@@ -7,12 +7,14 @@ pub(super) struct Cause {
     stage: &'static str,
     pub(super) stopped: bool,
     cleanup: bool,
+    idle: Option<(RuntimePhase, u32)>,
     pub(super) primary: Option<Value>,
 }
 
 impl Cause {
     pub(super) fn unknown(operation: &str, stage: &'static str) -> Self {
         Self {
+            idle: None,
             operation: operation.into(),
             stage,
             stopped: false,
@@ -23,6 +25,7 @@ impl Cause {
 
     pub(super) fn connection(operation: &str, confirmed: bool) -> Self {
         Self {
+            idle: None,
             operation: operation.into(),
             stage: "connection",
             stopped: confirmed,
@@ -40,6 +43,7 @@ impl Cause {
             _ => return Self::unknown("bridge", "notification"),
         };
         Self {
+            idle: None,
             operation: operation.into(),
             stage,
             stopped: params["stopConfirmed"] == true,
@@ -54,7 +58,30 @@ impl Cause {
         }
     }
 
+    pub(super) fn idle(phase: RuntimePhase, seconds: u32, fenced: bool) -> Self {
+        Self {
+            operation: match phase {
+                RuntimePhase::Model => "model",
+                RuntimePhase::Terminal => "terminal",
+                _ => "tool",
+            }
+            .into(),
+            stage: "idle",
+            stopped: fenced,
+            cleanup: fenced,
+            idle: Some((phase, seconds)),
+            primary: None,
+        }
+    }
+
     fn code(&self, settled: bool, unknown: bool) -> &'static str {
+        if let Some((phase, _)) = self.idle {
+            return if phase == RuntimePhase::Model {
+                MODEL_IDLE_TIMEOUT
+            } else {
+                TOOL_IDLE_TIMEOUT
+            };
+        }
         if settled && !unknown && self.stopped && self.cleanup {
             EXECUTION_ENVIRONMENT_UNUSABLE
         } else {
@@ -71,6 +98,14 @@ impl Cause {
 
     pub(super) fn failure(&self, settled: bool, complete: bool, unknown: bool) -> RuntimeFailure {
         let mut message = self.message();
+        let confirmed = self.idle.is_none() || (settled && !unknown);
+        if let Some((_, seconds)) = self.idle {
+            message = format!(
+                "{} idle for {seconds}s (cleanup_confirmed={})",
+                self.operation,
+                settled && !unknown
+            );
+        }
         if !settled {
             message.push_str(", turn cleanup unconfirmed");
         }
@@ -79,10 +114,13 @@ impl Cause {
             message,
             retryable: false,
             details: json!({"operation": self.operation, "stage": self.stage,
-                "stop_confirmed": self.stopped, "cleanup_confirmed": self.cleanup,
+                "stop_confirmed": confirmed && self.stopped, "cleanup_confirmed": confirmed && self.cleanup,
                 "turn_cleanup_confirmed": settled, "has_unknown_outcome": unknown,
                 "usage_complete": complete}),
         };
+        if let Some((_, seconds)) = self.idle {
+            failure.details["idle_timeout_s"] = seconds.into();
+        }
         if let Some(primary) = &self.primary {
             failure.details["primary_failure"] = primary.clone();
         }
@@ -99,6 +137,14 @@ pub(super) struct Environment {
 }
 
 impl Environment {
+    pub(super) fn idle_timeout(&self) -> Option<(RuntimePhase, u32)> {
+        self.cause.get()?.idle
+    }
+
+    pub(super) fn unknown(&self) -> bool {
+        self.has_unknown_outcome.load(Ordering::Acquire)
+    }
+
     pub fn fail(&self, cause: Cause) {
         // A later missing receipt changes settlement, never the first diagnostic.
         if !cause.stopped || !cause.cleanup {

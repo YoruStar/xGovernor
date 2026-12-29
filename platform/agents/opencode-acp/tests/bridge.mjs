@@ -84,12 +84,14 @@ async function finish(output = "", truncated = false, exitCode = 0, timedOut) {
 
 delete process.env.XGOVERNOR_AGENT_SEARCH_ENTRIES;
 await bridge.setup(ctx);
-const empty = run("grep", { pattern: "missing", limit: 0 });
-await next("terminal/create", { terminalId: "empty" });
+const empty = tools.grep.execute({ pattern: "missing", limit: 0 }, { sessionID: "session", id: "grep-1" });
+const terminal = await next("terminal/create", { terminalId: "empty" });
+assert.equal(terminal.params._meta["org.openeuler.xgovernor/toolCallId"], "grep-1");
 await finish("", false, 1);
 assert.equal((await empty).content, "");
 const full = run("glob", { pattern: "*" });
-await next("terminal/create", { terminalId: "full" });
+const unlinked = await next("terminal/create", { terminalId: "full" });
+assert.equal(unlinked.params._meta, undefined);
 await finish("a\nb  \r\n");
 assert.equal((await full).content, "a\nb  ");
 
@@ -177,6 +179,17 @@ for (const code of [143, 0]) {
   assert.ok(content.includes(`exit=${code}`));
   assert.match(content, /partial/);
   assert.match(content, /truncated/);
+}
+
+{
+  const result = run("shell", shell);
+  await next("terminal/create", { terminalId: "idle" });
+  const exitStatus = status(0, true);
+  exitStatus._meta["org.openeuler.xgovernor/terminal"].timeoutSource = "tool_idle";
+  await next("terminal/wait_for_exit", exitStatus);
+  await next("terminal/output", { output: "partial", truncated: false, exitStatus });
+  await next("terminal/release", {});
+  assert.match((await result).content, /2500 ms without progress.*exit=0.*partial/s);
 }
 
 // A timed-out probe cannot authorize further filesystem operations.

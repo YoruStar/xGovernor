@@ -171,6 +171,8 @@ pub(super) fn runtime(
                 timeout_ms: limits.command_timeout_ms(None),
                 output: limits.terminal_output_limit(),
             },
+            tool_idle_timeout_s: limits.tool_idle_timeout_s,
+            model_idle_timeout_s: limits.model_idle_timeout_s,
             read_lines: limits.read_lines,
             tool_output_bytes: limits.tool_output_bytes,
         })

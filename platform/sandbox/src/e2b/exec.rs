@@ -16,7 +16,7 @@ use std::time::Instant;
 use super::backend::{E2bBackendState, DEFAULT_SHELL};
 use super::error::E2bFailure;
 use crate::exec_control::{classify_before_dispatch, Flight};
-use crate::execution::OPERATION_CONTEXT;
+use crate::execution::{CommandEvent, CommandProgress, COMMAND_PROGRESS, OPERATION_CONTEXT};
 
 pub(super) const PROCESS_GUARD: &str = concat!(
     include_str!("../docker/image/command_tree.py"),
@@ -316,8 +316,9 @@ async fn launch(
     .map_err(|error| E2bExecFailure::operation(E2bFailure::protocol(error.to_string()), error))?;
     let state = state.self_weak.upgrade().expect("live E2B backend");
     let (result, receipt) = tokio::sync::oneshot::channel();
+    let progress = COMMAND_PROGRESS.try_with(Clone::clone).ok();
     tokio::spawn(async move {
-        let reserved = supervise_flight(&state, request, &flight, result, &purpose).await;
+        let reserved = supervise_flight(&state, request, &flight, result, &purpose, progress).await;
         if let (Some(next), Purpose::Replace { cleanup, result }) = (reserved, purpose) {
             // The supervisor owns the reservation even if the writer has
             // disappeared or has not yet polled the replacement receipt.
@@ -327,6 +328,7 @@ async fn launch(
                 &next,
                 result,
                 &Purpose::StagingCleanup { invalidate: true },
+                None,
             )
             .await;
         }
@@ -400,6 +402,7 @@ async fn supervise_flight(
     flight: &Flight,
     result: ResultSender,
     purpose: &Purpose,
+    progress: Option<CommandProgress>,
 ) -> Option<Arc<Flight>> {
     use tokio::time::{sleep_until, Instant};
 
@@ -455,10 +458,13 @@ async fn supervise_flight(
                     let error = decoder.interruption(&prefix, "E2B sandbox reclaimed".into());
                     break 'flight (Err(error), true);
                 }
-                observed = read_process(&mut stream, &mut decoder, &prefix, wait_for_ready) => {
+                observed = read_process(&mut stream, &mut decoder, &prefix, wait_for_ready, &progress) => {
                     match observed {
                         Ok(()) if decoder.collector.guard_exited_cleanly() => {
                             if let Some((exit_code, timed_out, complete, pos, stopped)) = decoder.receipt(&prefix) {
+                                if let Some(report) = &progress {
+                                    report(CommandEvent::Exited { stopped });
+                                }
                                 let mut output = std::mem::take(&mut decoder.collector).into_output();
                                 output.stdout.truncate(pos);
                                 output.exit_code = exit_code;
@@ -510,7 +516,7 @@ async fn supervise_flight(
                         Err(error) => failure = Some(error.failure.message),
                         Ok(()) => unreachable!("process observation returned without Ready or End"),
                     }
-                    decoder.reset_transport();
+                    decoder.reset_transport(&prefix);
                     next_connect = Instant::now() + crate::process_group::TERMINATION_GRACE;
                     break;
                 }
@@ -546,7 +552,7 @@ async fn supervise_flight(
                         let _ = result.send(Err(error));
                     }
                     if wait_for_ready {
-                        decoder.reset_transport();
+                        decoder.reset_transport(&prefix);
                         break;
                     }
                 }
@@ -615,21 +621,25 @@ async fn read_process<Chunk: AsRef<[u8]>>(
     decoder: &mut ConnectStartStreamDecoder,
     prefix: &[u8],
     until_ready: bool,
+    progress: &Option<CommandProgress>,
 ) -> Result<(), E2bExecFailure> {
     tokio::pin!(stream);
-    while let Some(chunk) = stream.next().await {
-        let parsed = decoder.push(chunk?.as_ref());
+    loop {
+        let parsed = match stream.next().await {
+            Some(chunk) => decoder.push(chunk?.as_ref()),
+            None => decoder.finish_transport(),
+        };
         decoder.strip_guard_prefix(prefix);
+        if let Some(report) = progress {
+            if decoder.ready || !until_ready {
+                decoder.report_progress(prefix, report);
+            }
+        }
         parsed.map_err(E2bExecFailure::transport)?;
         if decoder.collector.completed || (until_ready && decoder.ready) {
             return Ok(());
         }
     }
-    decoder
-        .finish_transport()
-        .map_err(E2bExecFailure::transport)?;
-    decoder.strip_guard_prefix(prefix);
-    Ok(())
 }
 
 fn process_stream<'a>(
@@ -852,6 +862,8 @@ struct ConnectStartStreamDecoder {
     buffer: Vec<u8>,
     collector: StartStreamCollector,
     ready: bool,
+    ready_fragment: usize,
+    reported: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -962,17 +974,64 @@ impl ConnectStartStreamDecoder {
         Ok(std::mem::take(&mut self.collector).into_output())
     }
 
-    fn reset_transport(&mut self) {
+    fn reset_transport(&mut self, prefix: &[u8]) {
+        if !self.ready && prefix.starts_with(&self.collector.stdout) {
+            self.ready_fragment = self.collector.stdout.len();
+        }
         self.mode = None;
         self.buffer.clear();
         self.collector.completed = false;
     }
 
     fn strip_guard_prefix(&mut self, prefix: &[u8]) {
-        if !self.ready && self.collector.stdout.starts_with(prefix) {
-            self.collector.stdout.drain(..prefix.len());
+        if self.ready {
+            return;
+        }
+        let stdout = &mut self.collector.stdout;
+        // Connect can continue a split Ready, replay it, or skip straight
+        // to command output. Discard only the fragment from the old stream.
+        if self.ready_fragment > 0 && !prefix.starts_with(stdout) && !stdout.starts_with(prefix) {
+            stdout.drain(..self.ready_fragment);
+            self.ready_fragment = 0;
+        }
+        if stdout.starts_with(prefix) {
+            stdout.drain(..prefix.len());
             self.ready = true;
         }
+    }
+
+    fn report_progress(&mut self, prefix: &[u8], report: &CommandProgress) {
+        // Connect may resume after Ready. Keep transport readiness separate
+        // from observing the first real output, including stderr alone.
+        let (out, err) = self.reported.unwrap_or_default();
+        let stdout = &self.collector.stdout;
+        let mut visible = stdout.len();
+        // A lone 0x01 is valid binary output. Count it immediately, but
+        // still recognize a receipt if the marker continues in the next frame.
+        let start = out.saturating_sub(1);
+        if let Some(pos) = stdout[start..].iter().rposition(|&byte| byte == 1) {
+            let marker = start + pos;
+            let tail = &stdout[marker + 1..];
+            if !tail.is_empty() && (tail.starts_with(&prefix[1..]) || prefix[1..].starts_with(tail))
+            {
+                visible = marker.max(out);
+            }
+        }
+        if !self.ready && prefix.starts_with(&stdout[..visible]) {
+            visible = 0;
+        }
+        let stderr = self.collector.stderr.len();
+        let added = (visible - out) + (stderr - err);
+        if self.reported.is_none() {
+            if !self.ready && added == 0 {
+                return;
+            }
+            report(CommandEvent::Started);
+        }
+        if added > 0 {
+            report(CommandEvent::Output(added));
+        }
+        self.reported = Some((visible, stderr));
     }
 
     fn receipt(&self, prefix: &[u8]) -> Option<(Option<i32>, bool, bool, usize, bool)> {
@@ -1194,6 +1253,83 @@ mod tests {
             bytes.extend_from_slice(payload);
         }
         bytes
+    }
+
+    fn data_frame(channel: &str, bytes: &[u8]) -> Result<Vec<u8>, E2bExecFailure> {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let data = json!({"event":{"data":{channel:encoded}}});
+        Ok(framed_payloads(&[data.to_string().as_bytes()]))
+    }
+
+    #[tokio::test]
+    async fn binary_output_advances_progress_before_the_next_frame() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let report: CommandProgress = Arc::new(move |event| tx.send(event).unwrap());
+        let mut decoder = ConnectStartStreamDecoder::default();
+        let prefix = b"\0GUARD\0";
+        let progress = Some(report);
+        let (input, mut stream) = futures::channel::mpsc::unbounded();
+        input.unbounded_send(data_frame("stdout", prefix)).unwrap();
+        read_process(&mut stream, &mut decoder, prefix, true, &progress)
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(CommandEvent::Started)));
+        let read = read_process(stream, &mut decoder, prefix, false, &progress);
+        tokio::pin!(read);
+        for bytes in [b"\x01".as_slice(), b"done"] {
+            input.unbounded_send(data_frame("stdout", bytes)).unwrap();
+            assert!(futures::poll!(&mut read).is_pending());
+            assert!(matches!(rx.try_recv(), Ok(CommandEvent::Output(n)) if n == bytes.len()));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reconnect_without_ready_counts_only_command_output() {
+        let prefix = b"\0GUARD\0";
+        for (channel, partial_ready) in [
+            (Some("stdout"), false),
+            (Some("stderr"), false),
+            (None, false),
+            (Some("stdout"), true),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let report: CommandProgress = Arc::new(move |event| tx.send(event).unwrap());
+            let progress = Some(report);
+            let mut decoder = ConnectStartStreamDecoder::default();
+            if partial_ready {
+                let start = futures::stream::iter([data_frame("stdout", b"\0GU")]);
+                assert!(read_process(start, &mut decoder, prefix, true, &progress)
+                    .await
+                    .is_err());
+                decoder.reset_transport(prefix);
+            }
+            let mut frames = vec![];
+            if let Some(stream) = channel {
+                frames.push(data_frame(stream, b"ab"));
+                frames.push(data_frame(stream, b"c"));
+            }
+            frames.push(data_frame("stdout", b"\x01GU"));
+            frames.push(data_frame("stdout", b"ARD\0[0,false,0,0,false]\0"));
+            frames.push(Ok(framed_payloads(&[
+                br#"{"event":{"end":{"exitCode":0}}}"#,
+            ])));
+            read_process(
+                futures::stream::iter(frames),
+                &mut decoder,
+                prefix,
+                false,
+                &progress,
+            )
+            .await
+            .unwrap();
+            if channel.is_some() {
+                assert!(matches!(rx.try_recv(), Ok(CommandEvent::Started)));
+                assert!(matches!(rx.try_recv(), Ok(CommandEvent::Output(2))));
+                assert!(matches!(rx.try_recv(), Ok(CommandEvent::Output(1))));
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

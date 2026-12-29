@@ -126,6 +126,28 @@ impl OperationExec for Backend {
             }
         }
         self.started.cancel();
+        let _ = platform_execution::COMMAND_PROGRESS
+            .try_with(|report| report(platform_execution::CommandEvent::Started));
+        if request.command == "compile" {
+            for _ in 0..5 {
+                tokio::select! {
+                    _ = request.cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                        let _ = platform_execution::COMMAND_PROGRESS.try_with(|report| {
+                            report(platform_execution::CommandEvent::Output(1));
+                        });
+                    }
+                }
+            }
+            if !request.cancel.is_cancelled() {
+                return Ok(ExecResult {
+                    stdout: b"built".to_vec(),
+                    stderr: vec![],
+                    exit_code: Some(0),
+                    timed_out: false,
+                });
+            }
+        }
         if request.command == "disconnect" {
             return Err(OperationError::Transport {
                 message: "lost command receipt".into(),
@@ -164,6 +186,17 @@ impl OperationExec for Backend {
         if !timed_out {
             request.cancel.cancelled().await;
             self.stopped.cancel();
+        }
+        if request.command == "completed_before_stop" {
+            platform_execution::COMMAND_PROGRESS.with(|report| {
+                report(platform_execution::CommandEvent::Exited { stopped: false });
+            });
+            return Ok(ExecResult {
+                stdout: b"done".to_vec(),
+                stderr: vec![],
+                exit_code: Some(0),
+                timed_out: false,
+            });
         }
         if request.command == "held" {
             self.exit.cancelled().await;
@@ -288,7 +321,18 @@ impl OperationFileSystem for Backend {
 }
 
 async fn start(scenario: &'static str, reject_block: bool) -> Arc<AcpRuntime<Agent>> {
+    start_with_idle_limits(scenario, reject_block, None, None).await
+}
+
+async fn start_with_idle_limits(
+    scenario: &'static str,
+    reject_block: bool,
+    model_idle_timeout_s: Option<u32>,
+    tool_idle_timeout_s: Option<u32>,
+) -> Arc<AcpRuntime<Agent>> {
     let limits = ToolLimits {
+        tool_idle_timeout_s,
+        model_idle_timeout_s,
         read_lines: Some(1),
         tool_output_bytes: (scenario != "blocked_during_write").then_some(5),
         terminal: TerminalLimits {
@@ -331,6 +375,76 @@ async fn terminal(mut events: RuntimeEventReceiver) -> RuntimeEvent {
             assert!(events.recv().await.is_none());
             return event;
         }
+    }
+}
+
+#[tokio::test]
+async fn model_only_limit_excludes_terminal_execution_with_interleaved_thought() {
+    let runtime = start_with_idle_limits("idle_model_terminal", false, Some(1), None).await;
+    let events = runtime.submit_turn(turn()).await.unwrap();
+    assert!(matches!(
+        terminal(events).await,
+        RuntimeEvent::Completed {
+            outcome: RuntimeTurnOutcome::Complete,
+            ..
+        }
+    ));
+    runtime.stop("r").await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_command_stops_locally_and_missing_receipts_retire_the_turn() {
+    for (scenario, expected) in [
+        ("idle_terminal", None),
+        ("idle_race", None),
+        ("idle_missing", Some(TOOL_IDLE_TIMEOUT)),
+        ("idle_tool", Some(TOOL_IDLE_TIMEOUT)),
+        ("idle_model", Some(MODEL_IDLE_TIMEOUT)),
+    ] {
+        let model = scenario == "idle_model";
+        let runtime =
+            start_with_idle_limits(scenario, false, model.then_some(1), (!model).then_some(1))
+                .await;
+        let mut events = runtime.submit_turn(turn()).await.unwrap();
+        let mut receipt = None;
+        loop {
+            match timeout(WAIT, events.recv()).await.unwrap().unwrap() {
+                RuntimeEvent::Progress { progress } => {
+                    if progress.idle_timeout_s.is_some() {
+                        assert_eq!(progress.idle_timeout_s, Some(1));
+                        receipt = progress.stop_confirmed;
+                    }
+                }
+                RuntimeEvent::Failed { error, .. } => {
+                    assert_eq!(Some(error.code.as_str()), expected, "{scenario}: {error:?}");
+                    assert!(runtime.submit_turn(turn()).await.is_err());
+                    break;
+                }
+                RuntimeEvent::Completed { .. } => {
+                    assert_eq!(expected, None);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            receipt,
+            match scenario {
+                "idle_missing" => Some(false),
+                "idle_terminal" => Some(true),
+                _ => expected.map(|_| true),
+            }
+        );
+        if scenario == "idle_terminal" {
+            let mut next = turn();
+            next.turn_id = "next".into();
+            let events = runtime.submit_turn(next).await.unwrap();
+            assert!(matches!(
+                terminal(events).await,
+                RuntimeEvent::Completed { .. }
+            ));
+        }
+        runtime.stop("r").await.unwrap();
     }
 }
 
@@ -575,6 +689,11 @@ async fn bridge_failure_ends_prompt_and_blocks_reuse_with_the_first_cause() {
 async fn creation_waits_for_registration_and_release_waits_for_exit() {
     let backend = Arc::new(Backend::new(false));
     let active = Arc::new(ActiveTurn {
+        progress: Arc::new(Progress::new(
+            ToolLimits::default(),
+            mpsc::unbounded_channel().0,
+        )),
+        grace: GRACE,
         session: SessionId::new("s"),
         id: "t".into(),
         policy: ToolPolicyContext::from_turn(&turn()).unwrap(),
