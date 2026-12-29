@@ -297,6 +297,8 @@ struct Worker<'a> {
     next_key: u64,
     root: String,
     notified_jobs: BTreeSet<String>,
+    // Only the latest accepted job can explain a branch's subsequent release.
+    branch_jobs: BTreeMap<String, (String, Option<Failure>)>,
 }
 
 /// Called only in the detached worker. A failed durable claim means another
@@ -472,6 +474,7 @@ impl<'a> Worker<'a> {
             next_key: 0,
             root: String::new(),
             notified_jobs: BTreeSet::new(),
+            branch_jobs: BTreeMap::new(),
         }
     }
 
@@ -1359,21 +1362,44 @@ impl<'a> Worker<'a> {
             }
             "host.exec" => mutation!(ExecRequest, exec),
             "host.file_write" => mutation!(FileWriteRequest, file_write),
-            "host.release" => mutation!(ReleaseRequest, release),
+            "host.release" => {
+                let mut result = mutation!(ReleaseRequest, release);
+                let branch = params["branch_id"].as_str().ok_or("missing branch")?;
+                if let Err(err) = &mut result {
+                    if let (
+                        Some(BackendError::OutcomeUnknown { message, .. }),
+                        Some((job, Some(failure))),
+                    ) = (
+                        err.downcast_mut::<BackendError>(),
+                        self.branch_jobs.get(branch),
+                    ) {
+                        *message = format!(
+                            "job {job} ({}): {}; release: {message}",
+                            failure.code, failure.message
+                        );
+                    }
+                } else {
+                    self.branch_jobs.remove(branch);
+                }
+                result
+            }
             "host.inspect" => query!(InspectRequest, inspect),
             "host.file_read" => query!(FileReadRequest, file_read),
             "host.diff" => query!(DiffRequest, diff),
             _ => Err("unknown host method".into()),
         };
-        if result.is_ok() {
+        if let Ok(value) = &result {
+            if let (Some(branch), Some(job)) =
+                (params["branch_id"].as_str(), value["job_id"].as_str())
+            {
+                if !self.notified_jobs.contains(job) {
+                    self.branch_jobs.insert(branch.into(), (job.into(), None));
+                }
+            }
             self.event(EventPayload::Execution {
                 method: method.into(),
                 branch_id: params["branch_id"].as_str().map(Into::into),
-                job_id: result
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v["job_id"].as_str())
-                    .map(Into::into),
+                job_id: value["job_id"].as_str().map(Into::into),
                 status: "returned".into(),
             })
             .await?;
@@ -1581,6 +1607,13 @@ mod jobs {
                         )
                     }
                     Some(JobState::Failed(mut value)) => {
+                        value.failure.message =
+                            redact_text(value.failure.message, &self.manager.secrets);
+                        if let Some((_, failure)) =
+                            self.branch_jobs.values_mut().find(|(id, _)| id == &job)
+                        {
+                            *failure = Some(value.failure.clone());
+                        }
                         let incomplete = self
                             .account_job(
                                 &job,
@@ -1891,6 +1924,7 @@ mod tests {
                         Capability::Snapshot,
                         Capability::FileWrite,
                         Capability::AgentTurn,
+                        Capability::Release,
                     ]
                     .into()
                 } else {
@@ -1983,6 +2017,12 @@ mod tests {
                     status: Accepted::Accepted,
                 });
             }
+            if request.input == "fail turn" {
+                return Ok(JobReceipt {
+                    job_id: request.context.idempotency_key,
+                    status: Accepted::Accepted,
+                });
+            }
             if self.large_payloads {
                 assert_eq!(
                     request.input,
@@ -2047,6 +2087,16 @@ mod tests {
             })
         }
         async fn release(&self, request: ReleaseRequest) -> BackendResult<Released> {
+            if request.context.idempotency_key == "unconfirmed-release" {
+                return Err(BackendError::OutcomeUnknown {
+                    operation: OperationIdentity {
+                        run_id: request.context.call.run_id,
+                        method: "host.release".into(),
+                        idempotency_key: request.context.idempotency_key,
+                    },
+                    message: "lost release receipt".into(),
+                });
+            }
             assert_eq!(request.context.call.timeout_ms, self.pending_timeout);
             assert_eq!(request.branch_id, "fork");
             Ok(Released { released: true })
@@ -2058,6 +2108,22 @@ mod tests {
             })
         }
         async fn wait_job(&self, _: CallContext, job: &str) -> BackendResult<JobState> {
+            if matches!(job, "first-job" | "other-job") {
+                return Ok(JobState::Failed(JobFailed {
+                    failure: Failure {
+                        code: EXECUTION_ENVIRONMENT_UNUSABLE.into(),
+                        message: if job == "first-job" {
+                            "terminal/kill api_key=private-detail".into()
+                        } else {
+                            "terminal/output".into()
+                        },
+                    },
+                    usage: BTreeMap::new(),
+                    model_diagnostic: None,
+                    partial_output: None,
+                    trace: None,
+                }));
+            }
             if self.large_payloads {
                 let selector = job == "selector";
                 return Ok(JobState::Completed(JobCompleted {
@@ -2486,19 +2552,7 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         Ok(())
     }
 
-    fn sdk_fixture(
-        root: &Path,
-        goal: String,
-        body: &str,
-        backend: &TestBackend,
-    ) -> Result<(RunManager, String, Configuration)> {
-        let plugin = root.join("fixture");
-        std::fs::create_dir(&plugin)?;
-        std::os::unix::fs::symlink(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk"),
-            plugin.join("xgovernor_sdk"),
-        )?;
-        let start = r#"
+    const SDK_START: &str = r#"
 import json
 import os
 import sys
@@ -2520,7 +2574,20 @@ transport.send(result(start["id"], {"run_id": params["run_id"], "status": "accep
 host = RpcHostCapabilities(transport, **identity, granted=set(params["granted_capabilities"]))
 branch = host.fork(params["root_state_id"], timeout_ms=None, idempotency_key="fork")["branch_id"]
 "#;
-        std::fs::write(plugin.join("__main__.py"), start.to_owned() + body)?;
+
+    fn sdk_fixture(
+        root: &Path,
+        goal: String,
+        body: &str,
+        backend: &TestBackend,
+    ) -> Result<(RunManager, String, Configuration)> {
+        let plugin = root.join("fixture");
+        std::fs::create_dir(&plugin)?;
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk"),
+            plugin.join("xgovernor_sdk"),
+        )?;
+        std::fs::write(plugin.join("__main__.py"), SDK_START.to_owned() + body)?;
         let runs = root.join("runs");
         let manager = RunManager::open(
             &runs,
@@ -2540,6 +2607,15 @@ branch = host.fork(params["root_state_id"], timeout_ms=None, idempotency_key="fo
     }
 
     async fn run_sdk_plugin(root: &Path, goal: String, body: &str) -> Result<(RunManager, String)> {
+        run_sdk_until(root, goal, body, RunStatus::Completed).await
+    }
+
+    async fn run_sdk_until(
+        root: &Path,
+        goal: String,
+        body: &str,
+        expected: RunStatus,
+    ) -> Result<(RunManager, String)> {
         let backend = Arc::new(TestBackend {
             large_payloads: true,
             ..Default::default()
@@ -2547,7 +2623,7 @@ branch = host.fork(params["root_state_id"], timeout_ms=None, idempotency_key="fo
         let (manager, id, config) = sdk_fixture(root, goal, body, &backend)?;
         execute(&manager, &config, backend, &id).await?;
         let done = manager.result_run(ResultRequest { run_id: id.clone() })?;
-        assert_eq!(done.run.status, RunStatus::Completed, "{:?}", done.failure);
+        assert_eq!(done.run.status, expected, "{:?}", done.failure);
         Ok((manager, id))
     }
 
@@ -2622,6 +2698,40 @@ except RunCancelled as exc:
                 idempotency_key: "write".into(),
             }]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unresolved_release_retains_only_its_own_failed_job() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let body = r#"
+state = host.snapshot(branch, timeout_ms=None, idempotency_key="snapshot")
+other = host.fork(state["state_id"], timeout_ms=None, idempotency_key="other")["branch_id"]
+for target, key in [(branch, "first-job"), (other, "other-job")]:
+    receipt = host.agent_turn(target, "fail turn", timeout_ms=None, idempotency_key=key)
+    job = host.jobs.get(params["run_id"], receipt["job_id"])
+    while job.status not in ("completed", "failed"):
+        host.peer.dispatch(transport.recv())
+    assert job.status == "failed"
+host.release(branch, timeout_ms=None, idempotency_key="unconfirmed-release")
+"#;
+        let (manager, run_id) =
+            run_sdk_until(root.path(), "repair".into(), body, RunStatus::Failed).await?;
+        let result = manager.result_run(ResultRequest { run_id })?;
+        let failure = result.failure.unwrap();
+        assert_eq!(failure.code, "execution_failed");
+        for field in [
+            "first-job",
+            EXECUTION_ENVIRONMENT_UNUSABLE,
+            "terminal/kill",
+            "host.release",
+            "unconfirmed-release",
+        ] {
+            assert!(failure.message.contains(field), "{failure:?}");
+        }
+        assert!(!failure.message.contains("other-job"));
+        assert!(!failure.message.contains("terminal/output"));
+        assert!(!failure.message.contains("private-detail"));
         Ok(())
     }
 
@@ -2836,6 +2946,34 @@ transport.send(notification("plugin.completed", {**identity, "sequence": 2, "res
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn sdk_distinguishes_missing_files_and_unusable_instances() -> Result<()> {
+        let body = r#"
+from xgovernor_sdk.protocol import ProtocolError, file_not_found
+
+for path, missing in [("verify.sh", True), (".", False)]:
+    try:
+        host.file_read(branch, path, timeout_ms=None)
+    except ProtocolError as error:
+        assert file_not_found(error) == missing
+    else:
+        raise AssertionError(path)
+receipt = host.agent_turn(branch, "blocked instance", timeout_ms=None, idempotency_key="turn")
+job = host.jobs.get(params["run_id"], receipt["job_id"])
+while job.status not in ("completed", "failed"):
+    host.peer.dispatch(transport.recv())
+assert job.failure["code"] == "execution_environment_unusable"
+assert "terminal/kill" in job.failure["message"] and "private-detail" not in job.failure["message"]
+transport.send(notification("plugin.completed", {**identity, "sequence": 1, "result": {
+    "status": "completed", "summary": "done", "stop_reason": "completed", "answer": "",
+    "selected_candidate_id": None, "candidates": [], "evidence": [], "apply_plan": None, "limitations": [],
+}}))
+"#;
+        run_worktree_plugin(&(SDK_START.to_owned() + body), fixture_agent()).await?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn model_failure_survives_a_successful_run_without_changing_algorithm_notifications(
     ) -> Result<()> {
         let plugin = r#"
@@ -3005,6 +3143,12 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
                 request: RuntimeTurnRequest,
             ) -> std::result::Result<RuntimeEventReceiver, RuntimeError> {
                 let (sender, receiver) = tokio::sync::mpsc::channel(2);
+                if request.text == "blocked instance" {
+                    return Err(RuntimeError::InvalidRequest {
+                        code: EXECUTION_ENVIRONMENT_UNUSABLE.into(),
+                        message: "terminal/kill api_key=private-detail".into(),
+                    });
+                }
                 if request.ext.contains_key("tool_policy") {
                     let policy = platform_execution::ToolPolicyContext::from_turn(&request)?;
                     let root = self.workspaces.lock().unwrap()[&request.runtime_id].clone();
@@ -3454,7 +3598,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                 capabilities: TestBackend::default().capabilities(),
             }],
         )?;
-        let id = manager.start_run(test_request("fixture"))?.run_id;
+        let id = manager.start_run(test_request("mcts"))?.run_id;
         manager.claim(&id)?;
         let size = u64::from(MAX_PAGE_SIZE);
         let events = manager.run_directory(&id)?.join("events.jsonl");
@@ -3472,10 +3616,25 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                     source: "algorithm".into(),
                     source_sequence: seq,
                 },
-                EventPayload::Score {
-                    node_id: format!("candidate-{seq}"),
-                    evaluation_version: "1".into(),
-                    metrics: [("score".into(), seq as f64)].into(),
+                if seq == size || seq == size + 1 {
+                    EventPayload::Extension {
+                        namespace: "mcts".into(),
+                        version: "1".into(),
+                        schema: "urn:xgovernor:mcts:events:1".into(),
+                        name: "evaluation".into(),
+                        data: json!({
+                            "node_id": "candidate", "state_ref": "state", "purpose": "epoch_retest",
+                            "revision": seq, "score": 0.5, "valid": true, "eligible": true,
+                            "passed": false, "feedback": "", "elapsed_ms": 1,
+                            "oracle_sha256": null, "scorer_version": "benchmark-v1"
+                        }),
+                    }
+                } else {
+                    EventPayload::Score {
+                        node_id: format!("candidate-{seq}"),
+                        evaluation_version: "1".into(),
+                        metrics: [("score".into(), seq as f64)].into(),
+                    }
                 },
             )?;
         }
@@ -3493,8 +3652,11 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             height: 2,
             width: 12,
         };
-        let state = manager.follow_checkpoint(&id, size + 1, &layout)?.unwrap();
-        assert_eq!(json!(state), json!(replay));
+        let state = json!(manager.follow_checkpoint(&id, size + 1, &layout)?.unwrap());
+        assert_eq!(state["cursor"], size);
+        assert_eq!(state["revision"], size);
+        assert_eq!(state["scores"]["candidate"], 0.5);
+        assert_eq!(state, json!(replay));
         Ok(())
     }
 

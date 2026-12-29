@@ -101,14 +101,20 @@ def host_rpc_rejected(error: BaseException, method: str, *, code: int | None = N
 
 
 def file_not_found(error: BaseException) -> bool:
-    if not host_rpc_rejected(error, "host.file_read", code=RpcErrorCode.INTERNAL_ERROR):
-        return False
-    # BackendError has no separate missing-file code. Only the operation's
-    # not-found diagnostic establishes absence within an internal rejection.
-    data = error.data
-    return (isinstance(data, dict) and data.get("kind") == "rejected"
-            and data.get("code") == "internal" and isinstance(data.get("message"), str)
-            and data["message"].startswith("not found: "))
+    return (host_rpc_rejected(error, "host.file_read", code=RpcErrorCode.FILE_NOT_FOUND)
+            and isinstance(error.data, dict) and error.data.get("kind") == "rejected"
+            and error.data.get("code") == "file_not_found")
+
+
+def file_read_failure(error: ProtocolError) -> str:
+    """Only report known rejection codes, never the backend diagnostic or path."""
+    if host_rpc_rejected(error, "host.file_read", code=RpcErrorCode.INTERNAL_ERROR):
+        data = error.data
+        if isinstance(data, dict) and data.get("kind") == "rejected":
+            code = data.get("code")
+            if code in ("file_permission_denied", "file_transport_error", "file_read_failed"):
+                return code
+    return str(error.code)
 
 
 class RpcErrorCode:
@@ -127,6 +133,7 @@ class RpcErrorCode:
     UNSUPPORTED = -32008
     BRANCH_BUSY = -32009
     BUDGET_EXHAUSTED = -32010
+    FILE_NOT_FOUND = -32011
 
 
 def _string(value: Any, name: str) -> str:
@@ -332,6 +339,6 @@ def require_capability(granted: tuple[str, ...] | list[str] | set[str], capabili
 
 
 __all__ = [
-    "host_rpc_rejected", "file_not_found",
+    "host_rpc_rejected", "file_not_found", "file_read_failure",
     "ALL_METHODS", "ALL_NOTIFICATIONS", "CAPABILITIES", "HOST_JOB_EVENTS", "HOST_METHODS", "PLUGIN_EVENTS", "PLUGIN_METHODS", "JSONRPC_VERSION", "PROTOCOL_VERSION", "PluginManifest", "ProtocolError", "RpcErrorCode", "decode", "error", "notification", "request", "require_capability", "result", "validate_completion_result", "validate_message", "validate_notification_params", "validate_params", "validate_result",
 ]

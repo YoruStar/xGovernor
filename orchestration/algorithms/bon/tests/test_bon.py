@@ -58,6 +58,9 @@ class Host:
         self.turns.append((branch, profile, text))
         if profile == "author-init" and self.block_author and not self.pending.wait(5):
             raise TimeoutError("waiting for solutions")
+        if profile == "author-init" and (failure := self.errors.get(branch + ":job")):
+            self.results["author-job"] = JobState("r", "author-job", status="failed", failure=failure)
+            return {"job_id": "author-job"}
         if profile == "solver-init" and self.errors.get(branch + ":job"):
             self.results[branch] = JobState("r", branch, status="failed", failure={"message": "timeout"})
             return {"job_id": branch}
@@ -244,6 +247,30 @@ class Sampling(unittest.TestCase):
         run.thread.join(5)
         self.assertEqual(self.terminal("plugin.failed")["failure"]["code"], "InitialAuthorFailed")
         self.assertEqual(len(self.pending()), 2)
+
+    def test_read_rejection_keeps_author_job_and_category_in_run_failure(self):
+        category = "file_transport_error"
+        error = ProtocolError("private-detail", method="host.file_read", code=RpcErrorCode.INTERNAL_ERROR,
+                              data={"kind": "rejected", "code": category, "message": "private-detail"})
+        with patch.object(self.host, "file_read", side_effect=error):
+            self.executor(1).run()
+        failure = self.terminal("plugin.failed")["failure"]
+        self.assertEqual(failure["code"], "InitialAuthorFailed")
+        self.assertIn("r:author:init", failure["message"])
+        self.assertIn(category, failure["message"])
+        self.assertNotIn("private-detail", failure["message"])
+
+    def test_initial_author_job_failure_survives_release_failure(self):
+        failure = {"code": "execution_environment_unusable", "message": "terminal/kill"}
+        self.host.errors["r:author:init:fork:job"] = failure
+        self.host.errors["r:author:init:fork:release"] = TimeoutError()
+        self.executor(2).run()
+        terminal = self.terminal("plugin.failed")["failure"]
+        self.assertEqual(terminal["code"], "InitialAuthorFailed")
+        for field in (failure["code"], failure["message"], "author-job"):
+            self.assertIn(field, terminal["message"])
+        self.assertEqual(sum(profile == "author-init" for _, profile, _ in self.host.turns), 1)
+        self.assertFalse(self.host.published.is_set())
 
     def test_fatal_errors_stop_dispatch(self):
         for key, error in (("fork", TimeoutError()), ("fork:release", RuntimeError()), ("fork", ProtocolError("bad"))):

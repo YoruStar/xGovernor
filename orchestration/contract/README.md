@@ -6,6 +6,8 @@
 
 在线协议上，`Unsupported` 归类为 `INCOMPATIBLE_PROTOCOL`（-32008）：既有错误分类已涵盖“所需能力不可用”，不会把 -32008 重新定义为新错误。`data.kind = "rejected"` 与 `data.code = "unsupported"` 用于标识后端能力拒绝，而协议/版本不兼容保留既有分类语义。
 
+只有 `host.file_read` 返回 `-32011`、`data.kind = "rejected"` 和 `data.code = "file_not_found"` 才表示目标文件缺失。其他读取错误不能作为创建或覆盖文件的依据。Own 对权限拒绝、传输故障和其他文件读取失败分别返回 `data.code` 为 `file_permission_denied`、`file_transport_error` 和 `file_read_failed` 的拒绝响应（`-32603`），不回传底层路径或连接详情。
+
 幂等键按运行和方法划分作用域，在结果不确定时仍持久保留，直至运行回收完成。同一幂等键搭配不同参数会报冲突。结果未知的操作会携带其操作标识，宿主在重试或清理前通过 `reconcile` 按该标识对账。`Pending` 和 `Unknown` 既不代表成功，也不代表资源不存在。`wait_job` 和 `reconcile` 属于后端侧查询，不是额外的算法 RPC。
 
 Agent 回合与命令执行先返回回执，随后按序发送 `host.job.*` 通知。命令非零退出属于已完成的执行；执行超时、传输失败和取消不得折算为零分。取消已受理与已确认停止是两个独立阶段。清理必须等待确认停止，保留未决资源标识，并在记录的有效期内保留已选中的快照和产物。
@@ -33,6 +35,8 @@ Agent 回合与命令执行先返回回执，随后按序发送 `host.job.*` 通
 隔离级别满足顺序为 `none`、`workspace`、`container`、`sandbox`：裸 worktree 无安全隔离，Docker 与宿主机共享内核（`container`），E2B 提供沙箱边界（`sandbox`）。能力声明须如实反映部署保障。需求项包含 `can_reset_history`；若后端不支持该能力，准入阶段必须拒绝不继承历史的评分模式。
 
 已完成的作业携带可选的 `outcome`。缺省表示自然完成；`max_turns` 表示适配器拒绝了继续发起模型步进；`model_output_limit` 表示最终响应触及模型输出上限并携带 `truncated: true`。两者均保留 `output` 和 `usage`。未完整结束的回合仍可产出通过独立评分的不可变工作区交付物，最终选择会记录停止原因。失败的作业保留错误信息和用量，并可能通过 `partial_output` 附带失败前已收到的文本。
+
+当 `host.job.failed` 的 `failure.code` 为 `operation_result_unknown`（操作结果未确认）或 `execution_environment_unusable`（执行实例失效）时，禁止在同一实例重新派发回合。`job_id` 标识失败作业，`failure.message` 保留首个已知故障及相关环境诊断。
 
 无需工作负载截止时间时，宿主请求可省略 `timeout_ms`；显式指定时须为正毫秒数。`host.exec` 的 `timeout_ms` 只限制命令执行，排队和等待作业受理回执不消耗该时限。超时与不确定变更处理不能替代显式的取消确认。`ExportWorkspaceRequest.max_bytes` 为可选项；配置上限后，超限归档会被拒绝且不发布残缺输出。
 

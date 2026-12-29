@@ -79,7 +79,12 @@ impl TryFrom<BackendError> for RpcError {
                 ErrorCode::Unsupported => -32008,
                 ErrorCode::BranchBusy => -32009,
                 ErrorCode::BudgetExhausted => -32010,
-                ErrorCode::JobNotFound | ErrorCode::Internal => -32603,
+                ErrorCode::FileNotFound => -32011,
+                ErrorCode::FilePermissionDenied
+                | ErrorCode::FileTransportError
+                | ErrorCode::FileReadFailed
+                | ErrorCode::JobNotFound
+                | ErrorCode::Internal => -32603,
             },
             BackendError::OutcomeUnknown { .. } => unreachable!(),
         };

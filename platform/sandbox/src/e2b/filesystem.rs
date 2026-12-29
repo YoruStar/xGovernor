@@ -375,8 +375,9 @@ async fn open_download(
         response = send_replayable(download, "envd_read_file", "failed to download e2b file") => response,
     }.map_err(|error| OperationError::Transport { message: error.message })?;
     if response.status() == StatusCode::NOT_FOUND {
-        return Err(OperationError::NotFound {
-            path: path.0.clone(),
+        // A download endpoint can disappear along with the sandbox.
+        return Err(OperationError::Transport {
+            message: "E2B file download returned HTTP 404 after a successful probe".into(),
         });
     }
     if !response.status().is_success() {
@@ -412,6 +413,11 @@ impl OperationFileSystem for E2bFileSystem {
         self.state.ensure_active()?;
         let _lease = self.state.lease_use();
         let target = self.file_target(&request.path, false).await?;
+        if !target.exists {
+            return Err(OperationError::NotFound {
+                path: request.path.0,
+            });
+        }
         let response = open_download(&self.state, &target.path).await?;
 
         tokio::select! {

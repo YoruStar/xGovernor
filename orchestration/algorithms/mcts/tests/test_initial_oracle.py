@@ -13,7 +13,7 @@ from xgovernor_mcts.bridge.event_validator import load_validator
 from xgovernor_mcts.engine.executor import BenchmarkStrategy, ExpansionStopped, RunExecutor
 from xgovernor_algorithm_common.engine.strategy import HostJobFailed, InvalidChecker, RunCancelled, SearchAborted
 from xgovernor_algorithm_common.roles.task_prompts import prompts_for
-from xgovernor_sdk.protocol import ProtocolError
+from xgovernor_sdk.protocol import ProtocolError, RpcErrorCode
 from xgovernor_tasks.common.mode import MODES
 from xgovernor_tasks.common.paths import WORKTREE_PATHS
 from xgovernor_tasks.generic.task import GenericTask, ORACLE_PATH
@@ -51,7 +51,7 @@ class InitialOracleTests(unittest.TestCase):
         self.assertNotIn(self.task.issue_text(), request)
         self.assertIn(self.task.issue_text(), prompts.init_solver())
 
-    def author(self, *scripts, outcome=LIMIT, read_error="not found", baseline=None):
+    def author(self, *scripts, outcome=LIMIT, baseline=None):
         self.strategy.prepare(self.executor)
         turns = iter(scripts)
 
@@ -65,15 +65,7 @@ class InitialOracleTests(unittest.TestCase):
                 self.host.files[branch, f"./{ORACLE_PATH}"] = script
             return {"outcome": outcome, "output": "private-reply"}
 
-        def read(branch, path, **kwargs):
-            if (branch, path) not in self.host.files:
-                raise ProtocolError("file read rejected", method="host.file_read", code=-32603,
-                                    data={"kind": "rejected", "code": "internal",
-                                          "message": f"{read_error}: private-path"})
-            return self.host.files[branch, path]
-
-        with patch.object(self.executor, "wait_job", side_effect=complete), \
-             patch.object(self.host, "file_read", side_effect=read):
+        with patch.object(self.executor, "wait_job", side_effect=complete):
             self.strategy._author_init(self.executor)
 
     def repair_prompts(self):
@@ -393,13 +385,36 @@ class InitialOracleTests(unittest.TestCase):
             self.assertNotIn("shorten", prompt.lower())
             self.assertNotIn("small edits", prompt.lower())
 
-    def test_read_failure_does_not_claim_the_file_is_absent(self):
-        self.author(None, VALID, read_error="permission denied")
-        self.assertIsNone(self.strategy.author_error)
+    def test_internal_read_failure_stops_without_repair_or_publication(self):
+        failure = ProtocolError("read failed", method="host.file_read", code=RpcErrorCode.INTERNAL_ERROR,
+                                data={"kind": "rejected", "code": "internal", "message": "not found: private-path"})
+        with patch.object(self.host, "file_read", side_effect=failure):
+            self.author(None, VALID)
+        self.assertIs(self.strategy.author_error.__cause__, failure)
         self.assertIn((0, "oracle_unavailable"), self.stages())
-        repair, = self.repair_prompts()
-        self.assertNotIn("does not exist", repair)
+        self.assertFalse(self.repair_prompts())
+        self.assertIsNone(self.strategy.author_state_id)
         self.assertNotIn("private-path", str(self.executor.events))
+
+    def test_rejected_author_turn_stops_before_reading_the_script(self):
+        with patch.object(self.host, "file_read") as read:
+            self.author(None, outcome="policy_rejected")
+        read.assert_not_called()
+        self.assertIsInstance(self.strategy.author_error, ExpansionStopped)
+        self.assertFalse(self.repair_prompts())
+
+    def test_failed_repair_stops_further_reads(self):
+        self.strategy.prepare(self.executor)
+        self.strategy.rescue_attempts = 3
+        failure = {"code": "execution_environment_unusable", "message": "terminal/kill"}
+        error = HostJobFailed({"job_id": "repair-job", "failure": failure})
+        with patch.object(self.executor, "wait_job", side_effect=[{}, error]), \
+             patch.object(self.host, "file_read", wraps=self.host.file_read) as read:
+            self.strategy._author_init(self.executor)
+        self.assertEqual(len(self.repair_prompts()), 1)
+        read.assert_called_once()
+        self.assertIs(self.strategy.author_error, error)
+        self.assertIsNone(self.strategy.author_state_id)
 
     def test_invalid_script_exhausts_repairs_without_publication(self):
         self.author(b"if true; then\n", b"if private-check; then\n")

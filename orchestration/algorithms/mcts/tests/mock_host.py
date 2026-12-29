@@ -6,7 +6,7 @@ import base64
 from dataclasses import dataclass, field
 from typing import Any
 
-from xgovernor_sdk.protocol import ProtocolError, require_capability
+from xgovernor_sdk.protocol import ProtocolError, RpcErrorCode, require_capability
 
 
 @dataclass
@@ -67,7 +67,8 @@ class FakeHostCapabilities:
     def file_read(self, branch_id: str, path: str, *, timeout_ms: int) -> bytes:
         self._call("file_read", branch_id=branch_id, path=path, timeout_ms=timeout_ms)
         if (branch_id, path) not in self.files:
-            raise FileNotFoundError(path)
+            raise ProtocolError("missing", method="host.file_read", code=RpcErrorCode.FILE_NOT_FOUND,
+                                data={"kind": "rejected", "code": "file_not_found", "message": path})
         return self.files[branch_id, path]
 
     def file_write(self, branch_id: str, path: str, data: bytes, *, timeout_ms: int, idempotency_key: str) -> int:

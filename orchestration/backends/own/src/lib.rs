@@ -53,6 +53,18 @@ pub(crate) fn error(code: ErrorCode, message: impl Into<String>) -> BackendError
 pub(crate) fn internal(e: impl std::fmt::Display) -> BackendError {
     error(ErrorCode::Internal, e.to_string())
 }
+fn file_read_error(err: OperationError) -> BackendError {
+    match err {
+        OperationError::PermissionDenied { .. } | OperationError::SandboxPolicyDenied { .. } => {
+            error(ErrorCode::FilePermissionDenied, "file read denied")
+        }
+        OperationError::Transport { .. } => {
+            error(ErrorCode::FileTransportError, "file read transport failed")
+        }
+        _ => error(ErrorCode::FileReadFailed, "file read failed"),
+    }
+}
+
 enum MutationFailure {
     Definite(BackendError),
     Uncertain(BackendError),
@@ -976,7 +988,7 @@ impl OwnBackend {
                 Some(pending) => {
                     pending.cleanup_pending
                         && matches!(&pending.state, JobState::Failed(failure)
-                            if failure.failure.code == "operation_result_unknown")
+                            if failure.failure.code == OPERATION_RESULT_UNKNOWN)
                         && (!record.agent
                             || control.is_some_and(|c| c.requires_reclamation(&record.turn_id)))
                 }
@@ -1206,15 +1218,29 @@ impl ExecutionBackend for OwnBackend {
         self.branch(&r.branch_id)?;
         self.read(&r.context, async {
             let _guard = self.lock(&r.branch_id)?;
-            let backend = self.0.manager.backend_for(&r.branch_id).map_err(internal)?;
+            let backend = self
+                .0
+                .manager
+                .backend_for(&r.branch_id)
+                .map_err(|err| match err {
+                    platform_contracts_sandbox::ProviderControlError::Transport { .. } => {
+                        error(ErrorCode::FileTransportError, "file backend unreachable")
+                    }
+                    _ => error(ErrorCode::FileReadFailed, "file backend unavailable"),
+                })?;
             let path = runtime::resolve_path(backend.as_ref(), r.path)
                 .await
-                .map_err(internal)?;
+                .map_err(file_read_error)?;
             let bytes = backend
                 .files()
                 .read_bytes(ReadBytesRequest { path })
                 .await
-                .map_err(internal)?;
+                .map_err(|err| match err {
+                    OperationError::NotFound { .. } => {
+                        error(ErrorCode::FileNotFound, "file missing")
+                    }
+                    _ => file_read_error(err),
+                })?;
             Ok(FileContent {
                 content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
             })
@@ -1437,8 +1463,8 @@ impl ExecutionBackend for OwnBackend {
                     if let (Err(cleanup_error), Err(command_error)) = (&cleanup, &result) {
                         let failure = failure_with_output(
                             failed(
-                                "operation_result_unknown",
-                                &format!("{cleanup_error}; {command_error}"),
+                                OPERATION_RESULT_UNKNOWN,
+                                &format!("{command_error}; {cleanup_error}"),
                                 BTreeMap::new(),
                             ),
                             command_partial(&result),
@@ -1558,6 +1584,12 @@ impl ExecutionBackend for OwnBackend {
                 broker, execution::submit_turn(&b.0.turns, b.0.runtime.as_ref(), input),
             ).await {
                 Ok(events) => events,
+                Err(execution::SubmitTurnError::Runtime(
+                    platform_contracts_agent::RuntimeError::InvalidRequest { code, message },
+                )) if matches!(code.as_str(), OPERATION_RESULT_UNKNOWN | EXECUTION_ENVIRONMENT_UNUSABLE) => {
+                    b.terminal(&job, failed(&code, &message, BTreeMap::new()))?;
+                    return Ok(MutationResult::AgentTurn(JobReceipt { job_id: job, status: Accepted::Accepted }));
+                }
                 Err(reason) => {
                     b.0.store.remove("job", &job)?;
                     return Err(match reason {
@@ -1627,26 +1659,13 @@ impl ExecutionBackend for OwnBackend {
                                 break (state, false, trace);
                             }
                             Some(RuntimeEvent::Failed { error, usage, trace }) => {
-                                let cleanup_pending = error.code == "operation_result_unknown";
-                                let observed = cleanup_pending.then(|| {
-                                    serde_json::from_value::<RuntimeTurnOutcome>(
-                                        error.details["observed_outcome"].clone(),
-                                    ).ok()
-                                }).flatten();
-                                let state = failed_runtime_turn(
-                                    error, usage, expired,
-                                );
-                                let state = match (observed, state) {
-                                    (Some(outcome), JobState::Failed(failure))
-                                        if !expired && outcome != RuntimeTurnOutcome::Cancelled =>
-                                        completed_turn(outcome, failure.usage, output),
-                                    (_, state) => failure_with_output(state, Some(output)),
-                                };
-                                break (state, cleanup_pending, trace);
+                                let cleanup_pending = error.code == OPERATION_RESULT_UNKNOWN;
+                                let state = failed_runtime_turn(error, usage, expired);
+                                break (failure_with_output(state, Some(output)), cleanup_pending, trace);
                             }
                             None => {
                                 let state = failure_with_output(
-                                    failed("operation_result_unknown", "Agent event stream ended before a terminal", BTreeMap::new()),
+                                    failed(OPERATION_RESULT_UNKNOWN, "Agent event stream ended before a terminal", BTreeMap::new()),
                                     Some(output),
                                 );
                                 break (state, true, None);
@@ -1750,38 +1769,60 @@ fn failed_runtime_turn(
     } else {
         [("observed_total_tokens".into(), usage.total_tokens)].into()
     };
-    if expired && error.code != "operation_result_unknown" {
-        failed("deadline_exceeded", "Agent deadline expired", counts)
-    } else {
-        let message = match error.details["observed_error"]["message"].as_str() {
-            Some(observed) => format!("{}; original turn result: {observed}", error.message),
-            None => error.message,
-        };
-        let mut state = failed(&error.code, &message, counts);
-        if let JobState::Failed(job) = &mut state {
-            if matches!(
-                error.code.as_str(),
-                "llm_auth"
-                    | "llm_model"
-                    | "llm_timeout"
-                    | "llm_gateway"
-                    | "llm_server"
-                    | "acp_prompt_failed"
-            ) {
-                let details = &error.details;
-                job.model_diagnostic =
-                    serde_json::from_value::<ModelDiagnostic>(serde_json::json!({
-                        "code":error.code, "message":message, "category":details["category"],
-                        "rpc_code":details["rpc_code"], "http_status":details["http_status"],
-                        "timed_out":details["timed_out"], "request_id":details["request_id"],
-                        "request_retryable":details["request_retryable"]
-                    }))
-                    .ok()
-                    .filter(|d| d.http_status.is_none_or(|s| (100..=599).contains(&s)));
-            }
-        }
-        state
+    let environment_failure = matches!(
+        error.code.as_str(),
+        OPERATION_RESULT_UNKNOWN | EXECUTION_ENVIRONMENT_UNUSABLE
+    );
+    if expired && !environment_failure {
+        return failed("deadline_exceeded", "Agent deadline expired", counts);
     }
+    let primary = &error.details["primary_failure"];
+    let (message, diagnostic) = match (
+        environment_failure,
+        primary["operation"].as_str(),
+        primary["code"].as_str(),
+    ) {
+        (true, Some(operation), Some(code)) => {
+            let reason = primary["message"].as_str().unwrap_or_default();
+            let message = if reason.is_empty() {
+                format!("{operation} {code}; {}", error.message)
+            } else {
+                format!("{operation} {code}: {reason}; {}", error.message)
+            };
+            (message, model_diagnostic(code, reason, &primary["details"]))
+        }
+        _ => {
+            let diagnostic = model_diagnostic(&error.code, &error.message, &error.details);
+            (error.message, diagnostic)
+        }
+    };
+    let mut state = failed(&error.code, &message, counts);
+    if let JobState::Failed(job) = &mut state {
+        job.model_diagnostic = diagnostic;
+    }
+    state
+}
+
+fn model_diagnostic(code: &str, message: &str, details: &Value) -> Option<ModelDiagnostic> {
+    if !matches!(
+        code,
+        "llm_auth"
+            | "llm_model"
+            | "llm_timeout"
+            | "llm_gateway"
+            | "llm_server"
+            | "acp_prompt_failed"
+    ) {
+        return None;
+    }
+    serde_json::from_value::<ModelDiagnostic>(serde_json::json!({
+        "code":code, "message":message, "category":details["category"],
+        "rpc_code":details["rpc_code"], "http_status":details["http_status"],
+        "timed_out":details["timed_out"], "request_id":details["request_id"],
+        "request_retryable":details["request_retryable"]
+    }))
+    .ok()
+    .filter(|d| d.http_status.is_none_or(|s| (100..=599).contains(&s)))
 }
 
 fn observed_usage_counts(observed: &Value) -> BTreeMap<String, u64> {
@@ -1812,9 +1853,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_errors_expose_only_the_failure_category() {
+        for (err, category) in [
+            (
+                OperationError::PermissionDenied {
+                    path: "private".into(),
+                },
+                "file_permission_denied",
+            ),
+            (
+                OperationError::Transport {
+                    message: "private".into(),
+                },
+                "file_transport_error",
+            ),
+        ] {
+            let rpc =
+                orchestration_contract::rpc::RpcError::try_from(file_read_error(err)).unwrap();
+            assert_eq!(rpc.data["code"], category);
+            assert!(!serde_json::to_string(&rpc).unwrap().contains("private"));
+        }
+    }
+
+    #[test]
+    fn environment_failure_preserves_the_primary_failure_across_a_deadline() {
+        for code in [OPERATION_RESULT_UNKNOWN, EXECUTION_ENVIRONMENT_UNUSABLE] {
+            let error = platform_contracts_agent::RuntimeFailure {
+                code: code.into(),
+                message: "terminal/release".into(),
+                retryable: false,
+                details: serde_json::json!({"primary_failure": {
+                    "operation": "session/prompt", "code": "llm_gateway", "message": "unavailable",
+                    "details": {"category":"gateway", "rpc_code":-32000, "http_status":503,
+                                "timed_out":false, "request_retryable":true}
+                }}),
+            };
+            let JobState::Failed(job) = failed_runtime_turn(error, RuntimeUsage::default(), true)
+            else {
+                panic!("expected failed job");
+            };
+            assert_eq!(job.failure.code, code);
+            assert!(job.failure.message.contains("llm_gateway"));
+            assert!(job.failure.message.contains("terminal/release"));
+            assert_eq!(job.model_diagnostic.unwrap().http_status, Some(503));
+        }
+    }
+
+    #[test]
+    fn cleanup_failure_keeps_a_tool_rejection_without_a_message() {
+        let error = platform_contracts_agent::RuntimeFailure {
+            code: OPERATION_RESULT_UNKNOWN.into(),
+            message: "terminal/release".into(),
+            retryable: false,
+            details: serde_json::json!({"primary_failure": {
+                "operation": "terminal/wait_for_exit", "code": "permission_denied"
+            }}),
+        };
+        let state = failed_runtime_turn(error, RuntimeUsage::default(), false);
+        assert!(matches!(state, JobState::Failed(job)
+            if job.failure.message.contains("permission_denied") && job.model_diagnostic.is_none()));
+    }
+
+    #[test]
     fn uncertain_and_expired_turns_do_not_attribute_a_model_failure() {
         for (code, expired) in [
-            ("operation_result_unknown", false),
+            (OPERATION_RESULT_UNKNOWN, false),
             ("llm_timeout", true),
             ("deadline_exceeded", false),
         ] {
@@ -1872,7 +1975,7 @@ mod tests {
             .unwrap();
         let failure = failure_with_output(
             failed(
-                "operation_result_unknown",
+                OPERATION_RESULT_UNKNOWN,
                 "waiting for exit receipt",
                 BTreeMap::new(),
             ),

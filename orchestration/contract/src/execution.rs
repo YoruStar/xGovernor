@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
+pub use platform_contracts_agent::{EXECUTION_ENVIRONMENT_UNUSABLE, OPERATION_RESULT_UNKNOWN};
 use serde::{Deserialize, Serialize};
 
 /// Effective policy for every search, scoring and evaluation branch. A backend
@@ -501,6 +502,10 @@ pub enum ErrorCode {
     RunNotFound,
     BranchNotFound,
     JobNotFound,
+    FileNotFound,
+    FilePermissionDenied,
+    FileTransportError,
+    FileReadFailed,
     StateExpired,
     IdempotencyConflict,
     BranchBusy,

@@ -18,7 +18,9 @@ pub fn prompt_outcome(
     use RuntimeTurnOutcome::*;
     match reply.stop_reason {
         _ if cancelled => Ok(Cancelled),
-        StopReason::EndTurn | StopReason::Cancelled if rejected => Ok(PolicyRejected),
+        StopReason::EndTurn | StopReason::Cancelled | StopReason::MaxTokens if rejected => {
+            Ok(PolicyRejected)
+        }
         StopReason::EndTurn => Ok(Complete),
         StopReason::Cancelled => Ok(Cancelled),
         StopReason::MaxTokens => Ok(ModelOutputLimit),
@@ -141,6 +143,19 @@ mod tests {
         assert_eq!(usage.counts().total_tokens, 7);
         assert_eq!(usage.observed()["input_tokens"], 7);
         assert!(!usage.complete);
+    }
+
+    #[test]
+    fn permission_rejection_takes_precedence_over_truncation_but_not_cancellation() {
+        let reply = PromptResponse::new(StopReason::MaxTokens);
+        assert_eq!(
+            prompt_outcome(&reply, false, true),
+            Ok(RuntimeTurnOutcome::PolicyRejected)
+        );
+        assert_eq!(
+            prompt_outcome(&reply, true, true),
+            Ok(RuntimeTurnOutcome::Cancelled)
+        );
     }
 
     #[test]

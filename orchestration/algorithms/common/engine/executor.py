@@ -168,7 +168,7 @@ class RunExecutor(ABC):
                 continue
             if job.status == "failed":
                 self._record_job_usage(job_id, job)
-                raise HostJobFailed(job)
+                raise HostJobFailed(job, job_id=job_id)
             if job.status == "completed":
                 self._record_job_usage(job_id, job)
                 return job
