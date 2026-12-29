@@ -55,8 +55,8 @@ class ScriptedHost(FakeHostCapabilities):
         self.job_data = {}
         self.snapshots = {}
 
-    def fork(self, parent_state_id, *, timeout_ms, idempotency_key):
-        result = super().fork(parent_state_id, timeout_ms=timeout_ms, idempotency_key=idempotency_key)
+    def fork(self, parent_state_id, **kwargs):
+        result = super().fork(parent_state_id, **kwargs)
         files = self.snapshots.get(parent_state_id)
         if files is None:  # The initial root is supplied directly by the host.
             files = {path: data for (branch, path), data in self.files.items()

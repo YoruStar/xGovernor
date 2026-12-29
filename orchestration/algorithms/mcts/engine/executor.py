@@ -608,6 +608,7 @@ class RunExecutor(BaseExecutor):
         export_timeout_ms = self.operation_timeout_ms()
         branch = self.host.fork(
             selected.state_id, timeout_ms=export_timeout_ms,
+            environment_restore="none",
             idempotency_key=f"{self.context.run_id}:{selected.node_id}:artifact-export-fork",
         )
         try:
@@ -650,6 +651,7 @@ class RunExecutor(BaseExecutor):
         branch = self.host.fork(
             selected.state_id,
             timeout_ms=export_timeout_ms,
+            environment_restore="none",
             idempotency_key=f"{self.context.run_id}:{selected.node_id}:artifact-files-export-fork",
         )
         try:

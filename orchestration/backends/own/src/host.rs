@@ -171,7 +171,7 @@ impl OwnBackend {
                     if state.manifest.workspace.root != request.root.working_directory {
                         return Err(error(ErrorCode::InvalidParams, "snapshot working directory differs").into());
                     }
-                    b.load(state_id, &branch, true, deadline).await?;
+                    b.load(state_id, &branch, true, EnvironmentRestore::Full, deadline).await?;
                 }
                 WorkspaceSource::Git { repository, commit } => {
                     if let Some(source) = &b.0.worktree {
@@ -535,7 +535,8 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                     }
                     WorkspaceRef::Snapshot(state) => {
                         let branch = id();
-                        b.load(state, &branch, true, deadline).await?;
+                        b.load(state, &branch, true, EnvironmentRestore::None, deadline)
+                            .await?;
                         (branch, true)
                     }
                 };
@@ -554,19 +555,25 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             _ => Err(internal("invalid export result")),
         }
     }
+    pub(super) async fn worktree_instance(
+        &self,
+        branch: &str,
+    ) -> BackendResult<platform_contracts_sandbox::ProviderInstance> {
+        self.0
+            .manager
+            .recorded_instance(branch)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| internal("worktree instance is missing"))
+    }
+
     pub(super) async fn worktree_temporary(&self, branch: &str) -> BackendResult<LocalTemporary> {
         let source = self
             .0
             .worktree
             .as_ref()
             .ok_or_else(|| internal("worktree required"))?;
-        let instance = self
-            .0
-            .manager
-            .recorded_instance(branch)
-            .await
-            .map_err(internal)?
-            .ok_or_else(|| internal("worktree instance is missing"))?;
+        let instance = self.worktree_instance(branch).await?;
         let directory = source
             .provider
             .temporary_directory(&instance.instance_id)

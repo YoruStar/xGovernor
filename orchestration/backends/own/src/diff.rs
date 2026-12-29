@@ -90,11 +90,20 @@ impl OwnBackend {
         repositories: &[String],
     ) -> BackendResult<()> {
         let backend = self.0.manager.backend_for(branch).map_err(internal)?;
+        let environment_roots = match (source, &self.0.worktree) {
+            (Some(index), _) => index.environment_roots.clone(),
+            (None, Some(tree)) => tree
+                .provider
+                .frozen_environment_roots()
+                .await
+                .map_err(internal)?,
+            (None, None) => Default::default(),
+        };
         let data = serde_json::to_vec(&serde_json::json!({
             "options": self.0.artifact_options.get(),
             "tracked": source.map(|index| &index.tracked),
             "repositories": source.map_or(repositories, |index| &index.repositories),
-            "environment_roots": source.map_or(&Default::default(), |index| &index.environment_roots),
+            "environment_roots": environment_roots,
         }))
         .map_err(internal)?;
         let input = self.policy_input(branch, &backend, data).await?;
@@ -181,10 +190,10 @@ impl OwnBackend {
         let baseline = id();
         let mut guards = Some((None, snapshot));
 
-        let policy = if diagnostic {
-            None
+        let (policy, mode) = if diagnostic {
+            (None, EnvironmentRestore::Full)
         } else {
-            Some(self.artifact_policy()?)
+            (Some(self.artifact_policy()?), EnvironmentRestore::None)
         };
         let mut restored = None;
         let base_manifest = async {
@@ -205,7 +214,7 @@ impl OwnBackend {
                 });
             }
             let backend = self
-                .restore_diff_baseline(&baseline, &state.manifest, &mut guards)
+                .restore_diff_baseline(&baseline, &state.manifest, mode, &mut guards)
                 .await?;
             let manifest = self
                 .scan_workspace(&baseline, &backend, policy.as_deref(), deadline)
@@ -231,7 +240,7 @@ impl OwnBackend {
             let backend = match restored {
                 Some(backend) => backend,
                 None => {
-                    self.restore_diff_baseline(&baseline, &state.manifest, &mut guards)
+                    self.restore_diff_baseline(&baseline, &state.manifest, mode, &mut guards)
                         .await?
                 }
             };
@@ -266,6 +275,7 @@ impl OwnBackend {
         &self,
         branch: &str,
         manifest: &SnapshotManifest,
+        mode: EnvironmentRestore,
         guards: &mut Option<RestoreGuards>,
     ) -> BackendResult<Arc<dyn OperationBackend>> {
         let (_, snapshot) = guards
@@ -284,7 +294,7 @@ impl OwnBackend {
         // stay pinned here. The caller owns the run and candidate guards.
         let task = tokio::spawn(async move {
             let result = match backend.require_live() {
-                Ok(()) => backend.load_diff_baseline(&branch, &manifest).await,
+                Ok(()) => backend.load_diff_baseline(&branch, &manifest, mode).await,
                 Err(error) => Err(error),
             };
             (result, held)

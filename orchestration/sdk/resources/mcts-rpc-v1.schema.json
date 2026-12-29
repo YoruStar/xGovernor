@@ -919,6 +919,12 @@
         "idempotency_key": {
           "$ref": "#/$defs/nonEmptyString"
         },
+        "environment_restore": {
+          "description": "Worktree assets for execution (full), independent evaluation (baseline) or product reads (none). Other providers retain their native snapshot semantics.",
+          "type": "string",
+          "enum": ["full", "baseline", "none"],
+          "default": "full"
+        },
         "inherit_history": {
           "description": "Copy the parent agent conversation when true. Supported by the OpenCode host.",
           "type": "boolean",

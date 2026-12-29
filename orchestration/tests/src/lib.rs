@@ -30,6 +30,7 @@ impl Fixture<'_> {
             parent_state_id: state.into(),
             network_policy: self.network_policy,
             inherit_history: true,
+            environment_restore: Default::default(),
         }
     }
 
@@ -516,6 +517,7 @@ pub async fn workspace_package(
             parent_state_id: root.state_id,
             network_policy,
             inherit_history: true,
+            environment_restore: Default::default(),
         })
         .await
         .unwrap();

@@ -143,9 +143,19 @@ pub struct WorktreeProvider {
     operations: Arc<Mutex<HashMap<Id, Weak<operations::WorktreeOperations>>>>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EnvironmentRestore {
+    #[default]
+    Full,
+    Baseline,
+    None,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Options {
+    environment_restore: EnvironmentRestore,
     commit: Option<String>,
     offline: Option<bool>,
     #[serde(rename = "metadata")]
@@ -169,6 +179,16 @@ impl WorktreeProvider {
             EnvironmentLimits::default(),
             Vec::new(),
         )
+        .await
+    }
+
+    /// Product exclusions for an already imported root without a source index.
+    pub async fn frozen_environment_roots(&self) -> Result<environment::EnvironmentRoots> {
+        self.with_ledger(|provider, _| {
+            Ok(Baseline::open(&provider.config.state_dir)?
+                .map(|baseline| baseline.roots)
+                .unwrap_or_default())
+        })
         .await
     }
 
@@ -410,6 +430,12 @@ impl WorktreeProvider {
     }
 
     fn options(value: Value, limits: ProviderResourceLimits) -> Result<Options> {
+        if value
+            .get("environment_restore")
+            .is_some_and(|mode| !mode.is_string())
+        {
+            return Err(invalid("expected an environment restore mode string"));
+        }
         let options: Options = if value.is_null() {
             Options::default()
         } else {
@@ -441,7 +467,11 @@ impl WorktreeProvider {
             endpoint: Some(ProviderEndpoint::Local),
             snapshot: None,
             capabilities: ProviderCapabilities {
-                lifecycle: [ProviderCapability::Snapshot].into(),
+                lifecycle: if record.supports_checkpoint() {
+                    [ProviderCapability::Snapshot].into()
+                } else {
+                    Default::default()
+                },
                 operation_plane: ProviderOperationCapabilities {
                     exec: true,
                     file_read: true,
@@ -517,21 +547,27 @@ impl WorktreeProvider {
             .commit
             .clone()
             .ok_or_else(|| invalid("a root commit is required"))?;
-        let baseline = Baseline::open(&self.config.state_dir)?;
+        let Resource::Instance {
+            restored_from,
+            environment_restore,
+        } = record.resource
+        else {
+            return Err(invalid("expected a worktree instance"));
+        };
+        let baseline = match environment_restore {
+            EnvironmentRestore::None => None,
+            _ => Baseline::open(&self.config.state_dir)?,
+        };
         let baseline_id = baseline.as_ref().map(|b| b.id.clone());
-        if matches!(
-            record.resource,
-            Resource::Instance {
-                restored_from: None
-            }
-        ) {
+        if restored_from.is_none() {
             if !self.repository().has_ref(SOURCE_REF, &commit)? {
                 self.repository()
                     .import(&self.config.source_repository, &commit)?;
             }
             record.environment_baseline_id = baseline_id;
-        } else if record.environment_baseline_id != baseline_id
-            || (delta.is_some() && baseline.is_none())
+        } else if environment_restore != EnvironmentRestore::None
+            && (record.environment_baseline_id != baseline_id
+                || (delta.is_some() && baseline.is_none()))
         {
             return Err(conflict(
                 "snapshot environment baseline is missing or changed",
@@ -543,6 +579,10 @@ impl WorktreeProvider {
             self.repository()
                 .add_worktree(&self.workspace(record.id), &commit)?;
             if let Some(baseline) = baseline {
+                let delta = match environment_restore {
+                    EnvironmentRestore::Full => delta,
+                    _ => None,
+                };
                 baseline.restore(&self.config.state_dir, &self.workspace(record.id), delta)?;
             }
             ensure_directory(&self.scratch(record.id))?;
@@ -572,6 +612,9 @@ impl WorktreeProvider {
         correlation: Value,
     ) -> Result<ProviderSnapshot> {
         self.verify_ready(&branch)?;
+        if !branch.supports_checkpoint() {
+            return Err(unsupported("checkpoint of a product-only worktree"));
+        }
         let operation = self.attached(branch.id);
         let _lease =
             idle_lease(&self.scratch(branch.id), operation).map_err(|error| match error {
@@ -761,6 +804,9 @@ impl Provider for WorktreeProvider {
 impl ProviderLifecycle for WorktreeProvider {
     async fn create(&self, request: ProviderCreateRequest) -> Result<ProviderInstance> {
         let options = Self::options(request.provider_options, request.resource_limits)?;
+        if options.environment_restore != EnvironmentRestore::Full {
+            return Err(invalid("environment restore mode requires a snapshot"));
+        }
         let commit = options
             .commit
             .ok_or_else(|| invalid("a root commit is required"))?
@@ -772,6 +818,7 @@ impl ProviderLifecycle for WorktreeProvider {
                 request.correlation,
                 Resource::Instance {
                     restored_from: None,
+                    environment_restore: EnvironmentRestore::Full,
                 },
                 Some(commit),
             );
@@ -800,6 +847,7 @@ impl ProviderLifecycle for WorktreeProvider {
                 request.correlation,
                 Resource::Instance {
                     restored_from: Some(source.id),
+                    environment_restore: options.environment_restore,
                 },
                 source.commit,
             );

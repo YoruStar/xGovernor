@@ -36,7 +36,7 @@ def _read_artifact(node, task, host, base_state_id, *, emit=None, check=None) ->
     """Compare the cumulative product changes against the clean search root."""
     try:
         branch = host.fork(node.state_id, timeout_ms=limits.host_operation_ms(),
-                           idempotency_key=f"selector:{node.node_id}:artifact-fork")
+                           environment_restore="none", idempotency_key=f"selector:{node.node_id}:artifact-fork")
     except Exception as exc:
         raise RuntimeError(f"fork: {exc}") from exc
     branch_id = branch["branch_id"]

@@ -1829,10 +1829,12 @@ mod candidates {
             context.call.timeout_ms = self.call_timeout("host.fork");
             let backend = self.capture_backend.clone();
             let inherit = !backend.capabilities().can_reset_history;
-            let request = self
-                .request
-                .config
-                .fork_request(context.clone(), state.into(), inherit);
+            let request = self.request.config.fork_request(
+                context.clone(),
+                state.into(),
+                inherit,
+                EnvironmentRestore::None,
+            );
             let fork = match self
                 .mutation_call("host.fork", &context, &backend, backend.fork(request))
                 .await

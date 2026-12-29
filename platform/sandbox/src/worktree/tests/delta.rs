@@ -92,6 +92,31 @@ async fn restored_environment_replays_changes_without_sharing_files() {
 }
 
 #[tokio::test]
+async fn product_only_restore_omits_assets_and_cannot_replace_an_execution_snapshot() {
+    let fixture = checkout();
+    let provider = fixture.provider();
+    let first = provider
+        .create(freeze(&fixture, &provider).await)
+        .await
+        .unwrap();
+    let path = workspace(&first);
+    fs::write(path.join(ROOT).join("extra"), "candidate").unwrap();
+    fs::write(path.join("answer"), "product").unwrap();
+    let snapshot = make_snapshot(&provider, &first).await;
+    let mut request = load_request(&snapshot, "product");
+    request.provider_options = json!({"environment_restore":"none"});
+    let product = provider.load(request.clone()).await.unwrap();
+    assert!(!workspace(&product).join(ROOT).exists());
+    assert_eq!(
+        fs::read(workspace(&product).join("answer")).unwrap(),
+        b"product"
+    );
+    assert!(provider.checkpoint(checkpoint(&product)).await.is_err());
+    request.provider_options = json!({"environment_restore":"full"});
+    assert!(provider.load(request).await.is_err());
+}
+
+#[tokio::test]
 async fn deleted_and_replaced_roots_round_trip_without_git_blobs() {
     let fixture = checkout();
     let source = &fixture.config.source_repository;
@@ -260,14 +285,15 @@ async fn checkout_file_replacing_an_environment_ancestor_survives_restore() {
     fs::remove_dir_all(&parent).unwrap();
     fs::write(parent, "standalone").unwrap();
     let snapshot = make_snapshot(&provider, &first).await;
-    let next = provider
-        .load(load_request(&snapshot, "next"))
-        .await
-        .unwrap();
-    assert_eq!(
-        fs::read(workspace(&next).join("app")).unwrap(),
-        b"standalone"
-    );
+    for mode in ["full", "baseline"] {
+        let mut request = load_request(&snapshot, mode);
+        request.provider_options = json!({"environment_restore":mode});
+        let next = provider.load(request).await.unwrap();
+        assert_eq!(
+            fs::read(workspace(&next).join("app")).unwrap(),
+            b"standalone"
+        );
+    }
 }
 
 #[tokio::test]

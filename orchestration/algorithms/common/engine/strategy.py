@@ -31,6 +31,7 @@ from .candidate import Candidate, Expansion, ExpansionFailed, ExpansionStopped, 
 from .turn import job_field, turn_stop
 
 if TYPE_CHECKING:
+    from xgovernor_sdk.host_api import EnvironmentRestore
     from .executor import RunExecutor
 
 
@@ -770,12 +771,16 @@ class BenchmarkStrategy:
         }
         return self._prompts.step_solver(prior)
 
-    def _fork_for_scoring(self, executor: "RunExecutor", host: Any, state_id: str, key: str) -> dict[str, Any]:
+    def _fork_for_evaluation(
+        self, executor: "RunExecutor", host: Any, state_id: str, key: str, *,
+        environment_restore: EnvironmentRestore,
+    ) -> dict[str, Any]:
         options = {} if self.inherit_scoring_history else {"inherit_history": False}
         return host.fork(
             state_id,
             timeout_ms=executor.operation_timeout_ms(),
             idempotency_key=key,
+            environment_restore=environment_restore,
             **options,
         )
 
@@ -783,7 +788,9 @@ class BenchmarkStrategy:
         if solver is not None:
             executor.check_solver_stop()
         with candidate_rpc("host.fork"):
-            branch_id = self._fork_for_scoring(executor, host, state_id, f"{scope}-fork")["branch_id"]
+            branch_id = self._fork_for_evaluation(
+                executor, host, state_id, f"{scope}-fork", environment_restore="baseline",
+            )["branch_id"]
         with candidate_rpc("host.exec", "host.file_write"), release_branch(
             host, branch_id, timeout_ms=executor.operation_timeout_ms(),
             idempotency_key=f"{scope}-release", emit=executor.emit, check=executor.check,

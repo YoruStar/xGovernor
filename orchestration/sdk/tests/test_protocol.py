@@ -81,6 +81,18 @@ class ProtocolTests(unittest.TestCase):
         wire.send = reply
         self.assertEqual(host.exec("branch", ["ls"], cwd=".", timeout_ms=None, idempotency_key="exec"), receipt)
 
+    def test_fork_environment_restore(self):
+        wire = MockTransport()
+        host = RpcHostCapabilities(wire, plugin_id="test", run_id="run", granted={"fork"})
+        wire.recv = lambda timeout: result(wire.sent[-1]["id"], {"branch_id": "branch"})
+        for mode in ("full", "baseline", "none"):
+            host.fork("root", timeout_ms=None, idempotency_key=mode, environment_restore=mode)
+            self.assertEqual(wire.sent[-1]["params"].get("environment_restore", "full"), mode)
+        for invalid in ("/host/path", None, {"baseline": "path"}):
+            with self.subTest(mode=invalid), self.assertRaises(ProtocolError):
+                host.fork("root", timeout_ms=None, idempotency_key="bad", environment_restore=invalid)
+        self.assertEqual(len(wire.sent), 3)
+
     def test_host_rejection_preserves_method_code_and_data(self):
         wire = MockTransport()
         host = RpcHostCapabilities(wire, plugin_id="test", run_id="run", granted={"release"})

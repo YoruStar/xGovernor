@@ -241,6 +241,7 @@ class RunExecutor(ABC):
             return None
         official_branch = self.host.fork(
             selected.state_id, timeout_ms=self.operation_timeout_ms(),
+            environment_restore="baseline",
             idempotency_key=f"{self.context.run_id}:{selected.node_id}:official-fork",
         )
         with release_branch(
