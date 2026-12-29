@@ -137,15 +137,48 @@ test("reads the standalone result from a run directory", () => {
   assert.equal(rec.result.answer, "a");
 });
 
-test("an interrupted replay distinguishes a missing challenge result from a live challenge", () => {
-  const rec = { run: { status: "interrupted" }, events: [mcts("challenge_started", { parent_id: "root", revision: 0 })] };
+const batch = { parent_id: "root", batch_id: 7, revision: 0, trigger_nodes: ["a"], mode: "any_pass" };
+const start = { ...batch, before: [{ node_id: "a", revision: 0, score: 1, eligible: true }] };
+const result = { ...batch, author_round: 1, revised_revision: null, final_revision: null, after: [],
+  success: false, passed_nodes: [], materials: [] };
+
+test("replay binds each result to the triggering batch and scoring revision", () => {
+  const passed = { ...result, status: "passed", success: true, passed_nodes: ["b"],
+    author_round: 3, revised_revision: 2, final_revision: 3,
+    after: [{ node_id: "a", revision: 3, score: 0 }, { node_id: "b", revision: 3, score: 1 }],
+    materials: [{ node_id: "a", truncated: true }] };
+  const rec = { events: [mcts("challenge_started", start),
+    mcts("challenge_result", { ...result, status: "unchanged" }),
+    mcts("challenge_started", { ...start, revision: 1 }),
+    mcts("challenge_result", { ...passed, revision: 1 })] };
   const state = R.project(rec);
+  const [first, second] = state.challenges;
+  assert.equal(first.result.status, "unchanged");
+  assert.deepEqual(second.trigger_nodes, ["a"]);
+  assert.equal(second.result.author_round, 3);
+  assert.equal(second.result.revised_revision, 2);
+  assert.equal(second.result.final_revision, 3);
+  assert.equal(second.result.materials[0].truncated, true);
+  assert.deepEqual(second.result.after, passed.after);
+  assert.equal(R.summarize(rec, state, true).challenge.status, "passed");
+  assert.match(R.describe(rec.events.at(-1)).text, /v1.*v2.*v3.*b/);
+});
+
+test("an open challenge is interrupted only once the cursor reaches a terminal run", () => {
+  const rec = { run: { status: "interrupted" }, events: [mcts("challenge_started", start)] };
+  const state = R.project(rec);
+  assert.equal(R.summarize(rec, state, false).challenge.status, "running");
   assert.equal(R.summarize(rec, state, false).challenge.incomplete, false);
   const challenge = R.summarize(rec, state, true).challenge;
+  assert.equal(challenge.status, "interrupted");
   assert.equal(challenge.text, "运行已中断，未收到挑战结果");
   assert.equal(challenge.incomplete, true);
   assert.equal(challenge.success, null);
-  rec.events.push(mcts("challenge_result", { parent_id: "root", success: true, passed_nodes: ["n"] }));
+  R.projectEvents(state, [ev("lifecycle", { status: "cancelled" })]);
+  assert.equal(R.summarize(rec, state, false).challenge.status, "interrupted");
+  assert.equal(R.summarize(rec, state, false).challenge.text, "运行已取消，未收到挑战结果");
+  assert.equal(state.challenges[0].result, null);
+  rec.events.push(mcts("challenge_result", { ...result, status: "passed", success: true, passed_nodes: ["a"] }));
   assert.equal(R.summarize(rec, R.project(rec), true).challenge.success, true);
 });
 
@@ -153,15 +186,17 @@ test("a failed revision retains the published oracle and closes its challenge", 
   sequence = 0;
   const run = R.normalize({ ...header, events: [
     mcts("author_round", { node_id: "author", round: 0, phase: "completed", revision: 0 }),
-    mcts("challenge_started", { parent_id: "root", revision: 0 }),
+    mcts("challenge_started", start),
     mcts("author_round", { node_id: "author", round: 1, phase: "started", base_revision: 0, reason: "Full-score challenge" }),
     mcts("author_round", { node_id: "author", round: 1, phase: "failed", base_revision: 0, revision: 0, reason: "snapshot rejected" }),
-    mcts("challenge_result", { parent_id: "root", success: false, mode: "any_pass", passed_nodes: [], reason: "author_revision_failed" }),
+    mcts("challenge_result", { ...result, status: "author_revision_failed" }),
   ] });
   const state = R.project(run);
   const round = state.authorRounds[1];
+  assert.equal(R.summarize(run, state, true).challenge.status, "author_revision_failed");
   assert.equal(state.nodes.get("author").status, "completed");
   assert.equal(state.revision, 0);
+  assert.equal(round.challengeBatch, 7);
   assert.equal(round.retainedVersion, 0);
   assert.equal(round.failureReason, "snapshot rejected");
 });

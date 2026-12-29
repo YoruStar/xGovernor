@@ -45,10 +45,16 @@ python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 | `scheduling_policy` | string，默认 `auto` | `auto`、`async`、`batch` | 兼容时对固定宽度扩展启用流水线调度，或使用 `batch` 强制采用原有批处理调度器。 |
 | `search_policy` | string，默认 `default` | `default`、`versioned` | `versioned` 在每次出题者（Author）发布新版 Oracle 后补齐整棵树的评分。`default` 在扩展时按需复测父节点，终选前补齐其余候选。两种模式都只用最新版本的合格分数计算树价值。 |
 | `fork_policy` | string，默认 `fixed` | `fixed`、`dynamic`、`pre_write` | `fixed` 每批调度 `branching` 个兄弟节点；`dynamic` 由分叉评审决定是否继续探索，宿主不支持 `job_progress` 时回退为 `fixed`；`pre_write` 让首批兄弟节点共享求解者的阅读历史。 |
-| `challenge` | bool，默认 `false` | `true`、`false` | 当一整批 `branching` 个叶子节点均得 1.0 时，强制触发出题者修订并重评整棵树。 |
+| `challenge` | bool，默认 `false` | `true`、`false` | 同批 `branching` 个兄弟节点在当前 Oracle 下均合格且满分时，请出题者查找评分盲点。发布新版本后重评整棵树。 |
 | `challenge_mode` | string，默认 `any_pass` | `any_pass`、`all_pass` | 挑战修订后，`any_pass` 只要任一重评节点得 1.0 即通过；`all_pass` 要求所有候选节点均得 1.0。 |
 | `early_stop` | boolean，新安装 xg-go 默认 `true`，省略时为 `false` | `true`、`false` | 达到满分早停阈值且出题者空闲时停止搜索。 |
 | `early_stop_patience` | integer，默认 `3` | `>= 1` | 阈值为 N 时，要求一个满分求解者节点及其至少 N − 1 个直接子节点均得 1.0。 |
+
+### 满分挑战
+
+启用 Challenge 后，每次发布新评分版本都会在批次边界重新核实已完成的批次，包括已有后代的节点。挑战优先于满分早停。出题者收到触发批次各节点的评分反馈、相对干净根快照的产品差异，以及全树候选的评分摘要。反馈和差异默认完整发送。显式设置 `candidate_max_chars` 或 `selection_max_chars` 时，分别限制单节点和整批的材料字符数。截断、差异不可用和产品无变化会分别标明。
+
+`challenge_started` 和 `challenge_result` 通过批次号和触发版本关联。前者记录触发节点和挑战前评分，后者记录实际出题轮次、材料用量、修订版本和最终判定依据。如果重评期间再次升版，按最新版本判定。仅改动版本标记不会发布新版。未修改、修订失败、取消和执行故障分别记录，只有实际完成重评后才判定通过或未通过。运行已结束而缺少结果时，查看器将未闭合的挑战显示为中断。
 
 ### 调度与早停
 

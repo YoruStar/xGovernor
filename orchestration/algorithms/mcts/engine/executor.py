@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -13,13 +14,13 @@ from xgovernor_algorithm_common.engine.branch_release import BranchReleaseFailed
 from xgovernor_algorithm_common.engine.candidate import Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc
 from xgovernor_algorithm_common.engine.executor import RunExecutor as BaseExecutor, SearchOutcome
 from xgovernor_algorithm_common.engine.strategy import (
-    BenchmarkStrategy as BaseStrategy, RunCancelled, SearchAborted, digest,
+    BenchmarkStrategy as BaseStrategy, SearchAborted, digest,
 )
 from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible
 from xgovernor_algorithm_common.engine.turn import job_field
-from xgovernor_sdk.protocol import ProtocolError, host_rpc_rejected
+from xgovernor_sdk.protocol import host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
-from xgovernor_tasks.common.patch_export import task_patch
+from xgovernor_tasks.common.benchmark_util import oracle_identity
 
 from ..bridge.launch_spec import configure_profiles
 from ..bridge.event_validator import load_validator
@@ -27,6 +28,7 @@ from ..bridge.managed import DEFAULTS, VERSION
 from ..bridge.memory_host import AuthorWorker, HostMergeClient
 from ..memory import MemoryPool
 from ..memory.merger import SemanticMerger
+from .challenge import author_material, challenge_events, scores
 from .fork_judge import LLMForkPolicy
 from .fork_policy import token_hesitation_policy
 from .mcts_coordinator import Coordinator, Node, SolverInput, iter_tree, recompute_values
@@ -51,9 +53,10 @@ class BenchmarkStrategy(BaseStrategy):
     def _prompt(self, parent):
         return self.solver_prompt(parent, initial=parent.parent is None and not parent.solution)
 
-    def _sync_author(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> bool:
+    def _sync_author(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None,
+                     on_submitted=None) -> bool:
         try:
-            self._revise_author(executor, query, triggers, reason=reason)
+            self._revise_author(executor, query, triggers, reason=reason, on_submitted=on_submitted)
         except (ExpansionFailed, ExpansionStopped):
             pass
         except Exception as exc:
@@ -182,91 +185,80 @@ class BenchmarkStrategy(BaseStrategy):
                     sources.update(item.pop("_source_nodes", []))
             self._sync_author(executor, json.dumps(versions, ensure_ascii=False), sorted(sources))
 
-    def _challenge_evidence(self, executor: "RunExecutor", root: Node, batch_id: int, revision: int) -> str:
-        """Collect every completed leaf's diff so the author can hunt blind spots."""
-        host = executor.host
-        base = self.search_root_state_id or executor.context.root_state_id
-        leaves = [
-            node for node in iter_tree(root)
-            if node is not root and not node.children and node.state_id and not node.failed
-        ]
-        per_candidate = min(24000, 64000 // max(1, len(leaves)))
-        blocks = [
-            "CHALLENGE: all current leaves passed. Independently seek task-grounded "
-            "counterexamples and shared blind spots."
-        ]
-        for node in leaves:
-            executor.check()
-            scope = f"{executor.context.run_id}:{node.node_id}:batch{batch_id}:v{revision}:challenge-evidence"
-            stage = "fork"
-            try:
-                branch = self._fork_for_scoring(executor, host, node.state_id, f"{scope}-fork")
-                stage = "diff"
-                with release_branch(
-                    host, branch["branch_id"], timeout_ms=executor.operation_timeout_ms(),
-                    idempotency_key=f"{scope}-release",
-                    emit=executor.emit, check=executor.check,
-                ):
-                    patch = host.diff(
-                        branch["branch_id"], base, timeout_ms=executor.operation_timeout_ms(),
-                    )
-                    patch = task_patch(self.task.spec, patch, prefiltered=True).strip()
-            except (BranchReleaseFailed, RunCancelled, ExpansionStopped, ConnectionError, TimeoutError):
-                raise
-            except Exception as exc:
-                if isinstance(exc, ProtocolError) and not host_rpc_rejected(exc, f"host.{stage}"):
-                    raise
-                executor.emit("plugin.progress", {
-                    "summary": f"Challenge {batch_id} evidence unavailable for {node.node_id}: "
-                               f"{stage} failed ({type(exc).__name__})",
-                })
-                artifact = f"(evidence unavailable: {stage} failed)"
-            else:
-                artifact = patch[:per_candidate] if patch else "(no product change)"
-            blocks.append(f"Candidate {node.node_id}, evaluation {node.feedback}\n{artifact}")
-        return "\n".join(blocks)
-
-    def _rescore_all(self, executor: "RunExecutor", root: Node) -> tuple[int, list[str]]:
-        """Return the aligned revision and its passing nodes."""
-        nodes = [
-            node for node in iter_tree(root)
-            if node is not root and not node.failed and node.state_id
-        ]
-        revision = self.align_scores(executor, nodes, purpose="challenge_retest")
-        recompute_values(root, revision)
-        passed = [node.node_id for node in nodes if candidate_eligible(node, revision) and node.score >= 1.0]
-        return revision, passed
-
-    def run_challenge(self, executor: "RunExecutor", batch_id: int):
-        """Saturation challenge: force author revision, rescore the whole tree, judge."""
-        coordinator = getattr(executor, "coordinator", None)
-        if coordinator is None:
-            return False, []
+    def run_challenge(self, executor: "RunExecutor", batch_id: int) -> tuple[bool, list[str]] | None:
+        """Return no verdict for batches that do not qualify for a review."""
+        coordinator = executor.coordinator
         parent, children = coordinator.batch_nodes(batch_id)
-        if not children or parent is None:
-            return False, []
-        previous = self.oracle_version
-        executor.extension("challenge_started", parent_id=parent.node_id, revision=previous)
-        evidence = self._challenge_evidence(executor, coordinator.root, batch_id, previous)
-        if not self._sync_author(executor, evidence, [child.node_id for child in children], reason="Full-score challenge"):
-            executor.extension("challenge_result", parent_id=parent.node_id, success=False,
-                               mode=executor.challenge_mode, passed_nodes=[], reason="author_revision_failed")
-            return False, []
-        if self.oracle_version == previous:
-            return False, []
+        if (parent is None or len(children) != coordinator.branching or self.initial_policy is not None
+                or any(n.parent is not parent or n.failed or not n.state_id for n in children)):
+            return None
+        with ExitStack() as lifecycle:
+            while True:
+                revision = self.align_scores(executor, children, purpose="challenge_retest")
+                # Bind the evidence and Author turn to the same publication.
+                with self._oracle_lock:
+                    if revision != self.oracle_version:
+                        continue
+                    full = all(candidate_eligible(n, revision) and n.evaluations[revision][0] == 1
+                               for n in children)
+                    if not coordinator.batch_needs_review(batch_id, revision, full):
+                        return None
+                    nodes = [n for n in iter_tree(coordinator.root)
+                             if n is not coordinator.root and n.state_id and not n.failed]
+                    fields = dict(parent_id=parent.node_id, batch_id=batch_id, revision=revision,
+                                  trigger_nodes=[n.node_id for n in children], mode=executor.challenge_mode)
+                    before = scores(nodes, revision, include_history=True)
+                    result = lifecycle.enter_context(challenge_events(executor, fields, before))
+                    self._review_challenge(executor, fields, children, before, result)
+                    coordinator.record_review(batch_id, result["revised_revision"] or revision)
+                    if result["revised_revision"] is None:
+                        return False, []
+                    break
+            return self._judge_challenge(executor, nodes, result)
+
+    def _review_challenge(self, executor, fields, children, before, result):
+        revision = fields["revision"]
+        evidence = author_material(self, executor, fields["batch_id"], revision, children, before, result["materials"])
+
+        def submitted():
+            for row in result["materials"]:
+                row["submitted_chars"] = row["prepared_chars"]
+
+        number = self.author_round
+        identity = oracle_identity(self.oracle_bytes)
+        try:
+            reviewed = self._sync_author(executor, evidence, fields["trigger_nodes"],
+                                         reason="Full-score challenge", on_submitted=submitted)
+        finally:
+            if self.author_round > number:
+                result["author_round"] = number
+            if self.oracle_version != revision and oracle_identity(self.oracle_bytes) != identity:
+                result["revised_revision"] = self.oracle_version
+        executor.check()
+        if not reviewed:
+            result["status"] = "author_revision_failed"
+        elif result["revised_revision"] is None:
+            result["status"] = "unchanged"
+
+    def _judge_challenge(self, executor, nodes, result):
+        coordinator = executor.coordinator
         while True:
-            revision, passed_nodes = self._rescore_all(executor, coordinator.root)
-            success = bool(passed_nodes)
-            if success and executor.challenge_mode == "all_pass":
-                total = sum(1 for node in iter_tree(coordinator.root)
-                            if node is not coordinator.root and not node.failed and node.state_id)
-                success = len(passed_nodes) == total
+            revision = self.align_scores(executor, nodes, purpose="challenge_retest")
             with self._oracle_lock:
+                if revision != self.oracle_version:
+                    continue
+                executor.check()
+                after = scores(nodes, revision)
+                passed = [row["node_id"] for row in after if row["eligible"] and row["score"] == 1]
+                success = bool(passed) if executor.challenge_mode == "any_pass" else len(passed) == len(nodes)
                 if not coordinator.consume_revision(revision, challenge_satisfied=success):
                     continue
-                executor.extension("challenge_result", parent_id=parent.node_id, success=success,
-                                   mode=executor.challenge_mode, passed_nodes=passed_nodes)
-                return success, passed_nodes
+                recompute_values(coordinator.root, revision)
+                status = "passed" if success else "not_passed"
+                if not success and any(row["score"] is None for row in after):
+                    status = "execution_error"
+                result.update(status=status, final_revision=revision, after=after, passed_nodes=passed)
+                return success, passed
 
     def _retest_parent(self, executor, parent, solver):
         rescore = partial(self.rescore_node, executor, purpose="parent_retest", solver=solver)
@@ -501,7 +493,7 @@ class RunExecutor(BaseExecutor):
             strategy.note_revision = self.coordinator.note_revision
             strategy.note_invalid = self.coordinator.invalidate_revision
         self.coordinator.set_rescore_fn(lambda node, rev: strategy.rescore_node(self, node, rev))
-        if self.search_policy == "versioned":
+        if self.search_policy == "versioned" or self.challenge:
             self.coordinator.note_revision(getattr(self.strategy, "oracle_version", None))
         if self.challenge:
             self.coordinator.set_challenge_fn(
@@ -524,8 +516,12 @@ class RunExecutor(BaseExecutor):
                 required_revision = self.coordinator.required_revision
                 break
             required_revision = strategy.align_scores(self, candidates)
-            self.coordinator.consume_revision(required_revision)
+            if not self.coordinator.consume_revision(required_revision):
+                continue
             recompute_values(root, required_revision)
+            self.coordinator.check_challenges()
+            if required_revision != strategy.oracle_version:
+                continue
             if not self.coordinator.resume_after_alignment(required_revision):
                 break
             self.check()

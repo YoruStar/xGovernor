@@ -249,15 +249,27 @@
     return version == null ? "未产出" : `失败，沿用 v${version}`;
   }
 
-  function challengeText(result, status) {
-    if (!result) {
-      if (status === "interrupted") return "运行已中断，未收到挑战结果";
-      if (status === "cancelled") return "运行已取消，未收到挑战结果";
-      if (status === "failed") return "运行失败，未收到挑战结果";
-      return TERMINAL.has(status) ? "未收到挑战结果" : "挑战中";
-    }
-    if (result.reason === "author_revision_failed") return "挑战未完成";
-    return result.success ? "挑战达成" : "挑战未通过";
+  const CHALLENGE_TEXT = {
+    running: "挑战中", interrupted: "挑战中断", unchanged: "评分脚本未修改",
+    author_revision_failed: "评分脚本修订失败", passed: "挑战达成", not_passed: "挑战未通过",
+    cancelled: "挑战已取消", execution_error: "挑战执行故障",
+  };
+
+  function challengeView(challenge, runStatus) {
+    const status = challenge.result?.status ?? (TERMINAL.has(runStatus) ? "interrupted" : "running");
+    const missing = { interrupted: "运行已中断，未收到挑战结果", cancelled: "运行已取消，未收到挑战结果",
+      failed: "运行失败，未收到挑战结果" };
+    const text = status === "interrupted" ? missing[runStatus] || "未收到挑战结果" : label(CHALLENGE_TEXT, status);
+    return { status, text, success: challenge.result?.success ?? null,
+      incomplete: !["passed", "not_passed", "running"].includes(status) };
+  }
+
+  function challengeResultText(data) {
+    const versions = [data.revision, data.revised_revision, data.final_revision].filter(v => v != null);
+    return [`第 ${data.batch_id} 批`, label(CHALLENGE_TEXT, data.status),
+      data.author_round != null && `出题第 ${data.author_round + 1} 轮`,
+      [...new Set(versions)].map(v => "v" + v).join(" → "), label(MODE_TEXT, data.mode),
+      data.passed_nodes?.length && "通过 " + data.passed_nodes.join("、")].filter(Boolean).join(" · ");
   }
 
   function detailText(name, d) {
@@ -312,6 +324,7 @@
     else {
       round.end = event.timestamp;
       round.failed = data.phase === "failed";
+      round.unchanged = data.phase === "unchanged";
       round.version = round.failed ? null : data.revision ?? null;
       if (round.failed) {
         round.retainedVersion = data.revision ?? data.base_revision ?? null;
@@ -342,16 +355,21 @@
       return true;
     }
     if (name === "challenge_started" || name === "challenge_result") {
-      const parent = typeof data.parent_id === "string" ? data.parent_id : null;
-      let challenge = state.challenges.find((item) => item.parent === parent && !item.result);
-      if (!challenge || name === "challenge_started") {
-        challenge = { parent, revision: data.revision ?? null, start: at, result: null, sequences: [] };
+      const parent = data.parent_id;
+      let challenge = state.challenges.find(item => item.batch_id === data.batch_id && item.revision === data.revision);
+      if (!challenge) {
+        challenge = { parent, batch_id: data.batch_id, revision: data.revision, mode: data.mode,
+          trigger_nodes: data.trigger_nodes, start: null, result: null, sequences: [] };
         state.challenges.push(challenge);
       }
       challenge.sequences.push(sequence);
-      if (name === "challenge_result") {
-        challenge.result = { success: data.success === true, mode: data.mode ?? null,
-          passed: Array.isArray(data.passed_nodes) ? data.passed_nodes : [], reason: data.reason ?? null, sequence };
+      if (name === "challenge_started") {
+        challenge.start = at;
+        challenge.before = data.before;
+      } else {
+        challenge.result = { ...data, sequence };
+        const round = state.authorRounds.find(item => item.number === data.author_round);
+        if (round) round.challengeBatch = data.batch_id;
       }
       if (parent) nodeOf(state, parent, sequence).sequences.push(sequence);
       return true;
@@ -680,8 +698,7 @@
       last_model_error: (atEnd ? record : state).last_model_error ?? null,
       failure: atEnd ? (record.failure || null) : null,
       failureReason: atEnd && status === "failed" ? record.failure?.message ?? run.summary : null,
-      challenge: challenge ? { text: challengeText(challenge.result, status), success: challenge.result?.success ?? null,
-        incomplete: challenge.result ? challenge.result.reason === "author_revision_failed" : TERMINAL.has(status) } : null,
+      challenge: challenge ? challengeView(challenge, status) : null,
       epochs: state.epochs.length,
     };
   }
@@ -720,10 +737,8 @@
       case "branch_message": return `${d.node_id} 回复：${firstLine(d.summary) || "（无可见回复）"}`;
       case "retry": return `${d.node_id} 第 ${d.attempt} 次补救：${d.reason}。`;
       case "epoch": return `评分脚本更新到 v${d.revision}，整树重测 ${d.node_count} 个节点。`;
-      case "challenge_started": return `${d.parent_id} 下的候选在 v${d.revision} 全部满分，发起满分挑战。`;
-      case "challenge_result": return d.reason === "author_revision_failed" ? "挑战未完成：评分脚本修订失败。" : d.success
-        ? `挑战达成：${(d.passed_nodes || []).join("、")} 通过新版评分脚本（${label(MODE_TEXT, d.mode)}）。`
-        : `挑战未通过（${label(MODE_TEXT, d.mode)}）。`;
+      case "challenge_started":
+      case "challenge_result": return describe(event).text;
       case "search_stopped": return `停止搜索：${STOP_TEXT[d.reason] || d.reason || "—"}。`;
       default: return describe(event).text;
     }
@@ -759,10 +774,10 @@
             case "turn_failed": return { kind: "failure", label: "回合失败", text: `${data.node_id ?? "—"} · ${data.reason ?? ""}`, node };
             case "search_stopped": return { kind: "extension", label: "停止搜索", text: `${STOP_TEXT[data.reason] || data.reason || "—"}` };
             case "epoch": return { kind: "extension", label: "整树重测", text: `v${data.revision ?? "—"} · ${data.node_count ?? "—"} 个节点${typeof data.rescore_ms === "number" ? " · " + formatNumber(data.rescore_ms / 1000) + " 秒" : ""}` };
-            case "challenge_started": return { kind: "extension", label: "满分挑战", text: `${data.parent_id ?? "—"} · v${data.revision ?? "—"} 全部满分`, node: data.parent_id };
+            case "challenge_started": return { kind: "extension", label: "满分挑战", node: data.parent_id,
+              text: `第 ${data.batch_id} 批 · v${data.revision} 全部满分 · ${data.trigger_nodes.join("、")}` };
             case "challenge_result": return { kind: "extension", label: "挑战结果", node: data.parent_id,
-              text: data.reason === "author_revision_failed" ? "未完成 · 评分脚本修订失败"
-                : `${data.success ? "达成" : "未通过"} · ${label(MODE_TEXT, data.mode)}${data.passed_nodes?.length ? " · 通过 " + data.passed_nodes.join("、") : ""}` };
+              text: challengeResultText(data) };
             default:
               if (typeof data.summary === "string") return { kind: "extension", label: "进度", text: data.summary };
               if (payload.name === "plugin.completed") return { kind: "extension", label: "算法完成", text: data.result?.summary ?? "" };
@@ -783,7 +798,7 @@
     display, nodeTone, NODE_TEXT, FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
     UNSUPPORTED_RECORD, readDirectory, fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
-    failedAuthorRound, challengeText,
+    failedAuthorRound, challengeView,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Replay = api;

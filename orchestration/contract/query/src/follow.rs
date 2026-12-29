@@ -35,7 +35,7 @@ pub struct Follow {
     selected: Vec<String>,
     nodes: BTreeMap<String, TreeNode>,
     author_round: Option<(u64, String)>,
-    pending_challenges: Vec<String>,
+    pending_challenges: Vec<(u64, u64)>,
 }
 
 #[derive(Default, serde::Deserialize, Serialize)]
@@ -260,7 +260,10 @@ fn extension(name: &str, data: &Value) -> Option<String> {
             "Oracle v{}: rescored {} nodes",
             data["revision"], data["node_count"]
         ),
-        "challenge_started" => format!("Challenge started for {parent} (v{})", data["revision"]),
+        "challenge_started" => format!(
+            "Challenge batch {} for {parent} (v{}): {}",
+            data["batch_id"], data["revision"], data["trigger_nodes"]
+        ),
         "retry" => format!("{node} retrying (attempt {})", data["attempt"]),
         "turn_failed" => format!("{node} turn failed"),
         "official_evaluation" => format!(
@@ -268,20 +271,33 @@ fn extension(name: &str, data: &Value) -> Option<String> {
             data["status"].as_str().unwrap_or("—")
         ),
         "challenge_result" => {
-            let passed = data["passed_nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if data["success"] == true {
-                format!("challenge passed: {passed}")
-            } else if data["reason"] == "author_revision_failed" {
-                "challenge incomplete: oracle revision failed".into()
-            } else {
-                "challenge failed".into()
+            let status = match data["status"].as_str() {
+                Some("passed") => "passed",
+                Some("not_passed") => "not passed",
+                Some("unchanged") => "oracle unchanged",
+                Some("author_revision_failed") => "oracle revision failed",
+                Some("cancelled") => "cancelled",
+                Some("execution_error") => "execution error",
+                _ => return None,
+            };
+            let mut text = format!(
+                "Challenge batch {} · {status} · v{}",
+                data["batch_id"], data["revision"]
+            );
+            if let Some(round) = data["author_round"].as_u64() {
+                text.push_str(&format!(" · Author round {}", round.saturating_add(1)));
             }
+            if let Some(revised) = data["revised_revision"].as_u64() {
+                text.push_str(&format!(" → v{revised}"));
+            }
+            if let Some(version) = data["final_revision"].as_u64() {
+                text.push_str(&format!(
+                    " · {} at v{version} · passing {}",
+                    data["mode"].as_str().unwrap_or("—"),
+                    data["passed_nodes"]
+                ));
+            }
+            text
         }
         _ => name.into(),
     })
@@ -338,12 +354,12 @@ impl Follow {
             "challenge_started" | "challenge_result" => {
                 if let Some(parent) = data["parent_id"].as_str().filter(|id| !id.is_empty()) {
                     self.node(parent);
+                }
+                if let Some(key) = data["batch_id"].as_u64().zip(data["revision"].as_u64()) {
                     if name == "challenge_started" {
-                        self.pending_challenges.push(parent.into());
-                    } else if let Some(index) =
-                        self.pending_challenges.iter().position(|id| id == parent)
-                    {
-                        self.pending_challenges.remove(index);
+                        self.pending_challenges.push(key);
+                    } else {
+                        self.pending_challenges.retain(|pending| *pending != key);
                     }
                 }
             }
@@ -383,6 +399,18 @@ impl Follow {
         }
     }
 
+    fn observed_terminal(&self) -> bool {
+        matches!(
+            self.phase,
+            Some(
+                RunStatus::Completed
+                    | RunStatus::Cancelled
+                    | RunStatus::Failed
+                    | RunStatus::Interrupted
+            )
+        )
+    }
+
     fn event_line(&mut self, row: RunEvent) -> Option<EventLine> {
         self.cursor = row.sequence;
         let timestamp_ms = row
@@ -392,15 +420,7 @@ impl Follow {
             .map(|time| time.timestamp_millis());
         if let Some(timestamp) = timestamp_ms {
             self.first.get_or_insert(timestamp);
-            if !matches!(
-                self.phase,
-                Some(
-                    RunStatus::Completed
-                        | RunStatus::Cancelled
-                        | RunStatus::Failed
-                        | RunStatus::Interrupted
-                )
-            ) {
+            if !self.observed_terminal() {
                 self.last = Some(timestamp);
             }
         }
@@ -417,13 +437,7 @@ impl Follow {
                 status, summary, ..
             } => {
                 self.phase = Some(status);
-                if matches!(
-                    status,
-                    RunStatus::Completed
-                        | RunStatus::Failed
-                        | RunStatus::Cancelled
-                        | RunStatus::Interrupted
-                ) {
+                if self.observed_terminal() {
                     self.active.clear();
                 }
                 let summary = first_line(&summary);
@@ -600,7 +614,7 @@ impl Follow {
     }
 
     fn challenge_notice(&self, status: RunStatus, terminal: bool) -> Option<&'static str> {
-        if !terminal || self.pending_challenges.is_empty() {
+        if !(terminal || self.observed_terminal()) || self.pending_challenges.is_empty() {
             return None;
         }
         match status {
@@ -622,6 +636,14 @@ impl Follow {
             RunStatus::Interrupted => "中断",
         };
         let mut header = format!("{run} · {phase}");
+        if let Some((batch, version)) = self.pending_challenges.last() {
+            let state = if page.terminal || self.observed_terminal() {
+                "中断"
+            } else {
+                "进行中"
+            };
+            header.push_str(&format!(" · 第 {batch} 批挑战{state} (v{version})"));
+        }
         if let Some(notice) = self.challenge_notice(page.status, page.terminal) {
             header.push_str(&format!(" · {notice}"));
         }
@@ -733,6 +755,17 @@ impl Follow {
             None if self.compact => String::new(),
             None => " · Oracle —".into(),
         };
+        let challenge =
+            self.pending_challenges
+                .last()
+                .map_or_else(String::new, |(batch, version)| {
+                    let state = if terminal || self.observed_terminal() {
+                        "interrupted"
+                    } else {
+                        "in progress"
+                    };
+                    format!(" · Challenge batch {batch} (v{version}) {state}")
+                });
         let usage = if page.has_more {
             self.tokens
         } else {
@@ -749,7 +782,7 @@ impl Follow {
             .map(|text| format!(" · {text}"))
             .unwrap_or_default();
         format!(
-            "Phase {phase}{notice} · Round {}{active}{oracle} · Best {best} · Elapsed {elapsed} · Tokens {tokens}",
+            "Phase {phase}{notice} · Round {}{active}{oracle}{challenge} · Best {best} · Elapsed {elapsed} · Tokens {tokens}",
             self.round
                 .map(|r| r.to_string())
                 .unwrap_or_else(|| "—".into())
@@ -1214,25 +1247,26 @@ fn interrupted_challenge_notice_follows_the_visible_results() {
     let mut follow = Follow::default();
     let page: StatusResponse = serde_json::from_value(serde_json::json!({
         "run":{"run_id":"r","status":"interrupted","summary":"","cleanup":"unknown"},
-        "events":[],"next_sequence":2,"has_more":false,"patch_view":{"status":"unregistered"},
+        "events":[],"next_sequence":4,"has_more":false,"patch_view":{"status":"unregistered"},
         "usage":{"tokens":0,"cost_microunits":0}
     }))
     .unwrap();
-    let event = |sequence: u64, name: &str| RunEvent {
-        run_id: "r".into(),
-        sequence,
-        timestamp: "2026-01-01T00:00:00Z".into(),
-        source: orchestration_contract::event::EventSource {
-            source: "algorithm".into(),
-            source_sequence: sequence,
-        },
-        event: EventPayload::observation("mcts", name, serde_json::json!({"parent_id":"root"})),
+    let event = |sequence, name, batch, revision| {
+        challenge_event(
+            sequence,
+            name,
+            serde_json::json!({"parent_id":"root","batch_id":batch,"revision":revision}),
+        )
     };
-    follow.consume(event(1, "challenge_started"));
+    follow.consume(event(1, "challenge_started", 7, 1));
     let notice = "运行已中断，未收到挑战结果";
     assert!(!follow.current(&page, false).contains(notice));
     assert!(follow.current(&page, true).contains(notice));
-    follow.consume(event(2, "challenge_result"));
+    follow.consume(event(2, "challenge_result", 7, 0));
+    assert!(follow.current(&page, true).contains(notice));
+    follow.consume(event(3, "challenge_result", 6, 1));
+    assert!(follow.current(&page, true).contains(notice));
+    follow.consume(event(4, "challenge_result", 7, 1));
     assert!(!follow.current(&page, true).contains(notice));
 }
 
@@ -1296,4 +1330,111 @@ fn invalid_basis_clears_current_scores_even_across_pages() {
         serde_json::from_value(serde_json::to_value(follow).unwrap()).unwrap();
     restored.consume(events.nth(1).unwrap());
     assert_eq!(restored.best_score(), None);
+}
+
+#[cfg(test)]
+fn challenge_event(sequence: u64, name: &str, data: Value) -> RunEvent {
+    serde_json::from_value(serde_json::json!({
+        "run_id":"r","sequence":sequence,"source":{"source":"worker","source_sequence":sequence},
+        "timestamp":"2026-11-19T09:00:00Z","type":"extension",
+        "payload":{"namespace":"mcts","version":"1","schema":"urn:xgovernor:mcts:events:1",
+            "name":name,"data":data}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn challenge_tracks_the_batch_until_its_result_or_run_interruption() {
+    let page: StatusResponse = serde_json::from_value(serde_json::json!({
+        "run":{"run_id":"r","status":"interrupted","summary":"","cleanup":"pending"},
+        "events":[],"next_sequence":2,"has_more":false,"patch_view":{"status":"unregistered"},
+        "usage":{"tokens":0,"cost_microunits":0,"token_usage_incomplete":true}
+    }))
+    .unwrap();
+    let mut follow = Follow::default();
+    let mut data = serde_json::json!({
+        "batch_id":4,"revision":2,"parent_id":"p","trigger_nodes":["a"],"mode":"any_pass"
+    });
+    follow.consume(challenge_event(1, "challenge_started", data.clone()));
+    let interrupted = follow.current(&page, true);
+    for detail in ["4", "v2", "interrupted"] {
+        assert!(interrupted.contains(detail));
+    }
+    data["status"] = "passed".into();
+    data["author_round"] = 5.into();
+    data["revised_revision"] = 3.into();
+    data["final_revision"] = 4.into();
+    data["passed_nodes"] = serde_json::json!(["winner"]);
+    let line = follow
+        .consume(challenge_event(2, "challenge_result", data))
+        .unwrap();
+    for detail in ["4", "6", "v3", "v4", "winner", "passed"] {
+        assert!(line.contains(detail));
+    }
+    assert!(!follow.current(&page, true).contains("interrupted"));
+}
+
+#[test]
+fn interrupted_challenge_is_visible_while_usage_pages_are_pending() {
+    let mut page: StatusResponse = serde_json::from_value(serde_json::json!({
+        "run":{"run_id":"r","status":"interrupted","summary":"","cleanup":"pending"},
+        "events":[],"next_sequence":2,"has_more":true,"patch_view":{"status":"unregistered"},
+        "usage":{"tokens":42,"cost_microunits":0,"token_usage_incomplete":false}
+    }))
+    .unwrap();
+    let mut follow = Follow::default();
+    follow.consume(challenge_event(
+        1,
+        "challenge_started",
+        serde_json::json!({
+            "batch_id":4,"revision":2,"parent_id":"p","trigger_nodes":["a"],"mode":"any_pass"
+        }),
+    ));
+    let settings = Settings {
+        height: 8,
+        width: 100,
+    };
+    page.events.push(
+        serde_json::from_value(serde_json::json!({
+            "run_id":"r","sequence":2,"source":{"source":"worker","source_sequence":2},
+            "timestamp":"2026-11-19T09:00:01Z","type":"lifecycle",
+            "payload":{"status":"interrupted","summary":"","cleanup":"pending"}
+        }))
+        .unwrap(),
+    );
+    let lines = follow.project(&page, Some(1), &settings);
+    let mut update = follow.render(&page, Some(1), lines, &settings, EventPrefix::Sequence);
+    assert!(update.has_more && !update.terminal);
+    assert_eq!(update.state, follow.current(&page, true));
+    let tree = follow.tree("r", &update);
+    update.terminal = true;
+    assert_eq!(tree, follow.tree("r", &update));
+
+    follow.consume(
+        serde_json::from_value(serde_json::json!({
+            "run_id":"r","sequence":3,"source":{"source":"agent.job_usage","source_sequence":1},
+            "timestamp":"2026-11-19T09:00:02Z","type":"extension",
+            "payload":{"namespace":"agent","name":"job_usage","version":"1","schema":"urn:test",
+                "data":{"run_usage":{"tokens":37,"token_usage_incomplete":true}}}
+        }))
+        .unwrap(),
+    );
+    assert!(follow.current(&page, false).contains("37"));
+}
+
+#[test]
+fn long_passing_lists_preserve_distinct_challenge_verdicts() {
+    let line = |status: &str| {
+        Follow::default()
+            .consume(challenge_event(
+                1,
+                "challenge_result",
+                serde_json::json!({
+                    "batch_id":1,"revision":1,"mode":"all_pass","final_revision":2,
+                    "status":status,"passed_nodes":["x".repeat(200)]
+                }),
+            ))
+            .unwrap()
+    };
+    assert_ne!(line("not_passed"), line("execution_error"));
 }
