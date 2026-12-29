@@ -2,6 +2,7 @@
 
 use super::{invalid, Result};
 use memchr::memmem;
+use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -36,7 +37,8 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    pub(super) fn scan(&mut self, file: &mut File, before: &Metadata) -> Result<()> {
+    pub(super) fn scan(&mut self, file: &mut File, before: &Metadata) -> Result<String> {
+        let mut digest = Sha256::new();
         let failed = |_| invalid("cannot read environment file");
         let changed = || invalid("environment file changed during admission");
         let mut retained = 0;
@@ -62,6 +64,7 @@ impl<'a> Scanner<'a> {
             {
                 return Err(invalid("private key or credential in environment file"));
             }
+            digest.update(&bytes[retained..]);
             retained = self.overlap.min(end);
             self.buffer.copy_within(end - retained..end, 0);
         }
@@ -72,7 +75,7 @@ impl<'a> Scanner<'a> {
         {
             return Err(changed());
         }
-        Ok(())
+        Ok(format!("{:x}", digest.finalize()))
     }
 }
 

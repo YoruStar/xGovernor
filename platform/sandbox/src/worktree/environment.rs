@@ -1,15 +1,20 @@
 //! Admission of explicitly selected, ignored directories in a source checkout.
 
-use super::{git::source_command, invalid, Result};
+use super::{git::source_command, invalid, io, Result};
 use platform_workspace_paths::sensitive_environment;
 use rustix::fs::{openat, readlinkat, statat, AtFlags, Dir, FileType, Mode, OFlags};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+mod baseline;
 mod content;
+
+pub(super) use baseline::Baseline;
 
 /// Limits count regular files and link targets, across all declared roots.
 #[derive(Default, Clone, Copy)]
@@ -24,8 +29,80 @@ pub struct EnvironmentLimits {
 pub struct EnvironmentRoots(BTreeSet<PathBuf>);
 
 impl EnvironmentRoots {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn contains(&self, path: &Path) -> bool {
         self.0.contains(path)
+    }
+
+    // A case-only rename can change the directory entries seen by the
+    // checkpoint walker while the frozen spelling still resolves.
+    pub(super) fn check_candidate(&self, workspace: &Path) -> Result<()> {
+        for root in &self.0 {
+            let mut parent = directory(rustix::fs::CWD, workspace)?;
+            let mut parts = root.iter().peekable();
+            while let Some(name) = parts.next() {
+                let stat = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    Err(rustix::io::Errno::NOENT) => break,
+                    Err(error) => return Err(io(error)),
+                };
+                require_spelling(&parent, name)?;
+                if parts.peek().is_none() || !FileType::from_raw_mode(stat.st_mode).is_dir() {
+                    break;
+                }
+                parent = directory(&parent, Path::new(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Git may retain an older spelling in HEAD or the index. Compare
+    // directory identities at the first divergent component, without
+    // treating distinct names on a case-sensitive filesystem as aliases.
+    pub(super) fn check_git_paths<'a>(
+        &self,
+        workspace: &Path,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> Result<()> {
+        let mut parents = BTreeMap::new();
+        for root in &self.0 {
+            for prefix in root.ancestors().take_while(|p| p.parent().is_some()) {
+                let (declared, _) = parents
+                    .entry(prefix.parent().unwrap())
+                    .or_insert_with(|| (BTreeSet::new(), BTreeSet::new()));
+                declared.insert(prefix.file_name().unwrap());
+            }
+        }
+        for path in paths {
+            for prefix in path.ancestors() {
+                if let Some((_, indexed)) = prefix.parent().and_then(|p| parents.get_mut(p)) {
+                    indexed.insert(prefix.file_name().unwrap());
+                }
+            }
+        }
+        let anchor = directory(rustix::fs::CWD, workspace)?;
+        for (parent, (declared, indexed)) in parents {
+            let dir = source_directory(&anchor, parent)?;
+            let mut identities = BTreeSet::new();
+            for name in &declared {
+                require_spelling(&dir, name)?;
+                let stat = statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+                identities.insert((stat.st_dev, stat.st_ino));
+            }
+            for name in indexed.difference(&declared) {
+                match statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) if identities.contains(&(stat.st_dev, stat.st_ino)) => {
+                        return Err(invalid("ambiguous environment path in Git"));
+                    }
+                    Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(error) => return Err(io(error)),
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -140,6 +217,17 @@ fn directory(parent: impl AsFd, name: &Path) -> Result<File> {
     .map_err(|_| invalid("expected accessible environment directory without symlink ancestors"))
 }
 
+fn open_file(parent: impl AsFd, name: &Path) -> Result<File> {
+    openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| invalid("cannot open environment file"))
+}
+
 fn check_repository_boundary(dir: &File) -> Result<()> {
     let exists = |name: &str| match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => Ok(false),
@@ -152,11 +240,23 @@ fn check_repository_boundary(dir: &File) -> Result<()> {
     Ok(())
 }
 
+fn require_spelling(parent: &File, name: &OsStr) -> Result<()> {
+    for entry in Dir::read_from(parent).map_err(io)? {
+        if entry.map_err(io)?.file_name().to_bytes() == name.as_bytes() {
+            return Ok(());
+        }
+    }
+    Err(invalid(
+        "environment path must match the directory entry exactly",
+    ))
+}
+
 fn source_directory(workspace: &File, root: &Path) -> Result<File> {
     let mut dir = workspace
         .try_clone()
         .map_err(|_| invalid("cannot open environment workspace"))?;
     for part in root {
+        require_spelling(&dir, part)?;
         dir = directory(&dir, Path::new(part))?;
         check_repository_boundary(&dir)?;
     }
@@ -198,7 +298,22 @@ pub fn admit_environment(
     limits: EnvironmentLimits,
     known_secrets: &[String],
 ) -> Result<AdmittedEnvironment> {
-    let roots = validate_roots(paths)?;
+    enumerate(
+        workspace,
+        validate_roots(paths)?,
+        limits,
+        known_secrets,
+        None,
+    )
+}
+
+fn enumerate(
+    workspace: &Path,
+    roots: EnvironmentRoots,
+    limits: EnvironmentLimits,
+    known_secrets: &[String],
+    mut capture: Option<&mut baseline::Capture>,
+) -> Result<AdmittedEnvironment> {
     let mut entries = BTreeMap::new();
     let mut budget = Budget {
         limits,
@@ -209,6 +324,9 @@ pub fn admit_environment(
     for root in &roots.0 {
         let dir = source_directory(&anchor, root)?;
         check_git(workspace, root)?;
+        if let Some(capture) = &mut capture {
+            capture.directory(root, &rustix::fs::fstat(&dir).map_err(super::io)?)?;
+        }
         entries.insert(root.clone(), EnvironmentEntry::Directory);
         let unreadable = |_| invalid("cannot enumerate environment directory");
         let mut pending = vec![(root.clone(), Dir::new(dir).map_err(unreadable)?)];
@@ -234,29 +352,30 @@ pub fn admit_environment(
                 FileType::Directory => {
                     let child = directory(dir, Path::new(name))?;
                     check_repository_boundary(&child)?;
+                    if let Some(capture) = &mut capture {
+                        capture.directory(&path, &stat)?;
+                    }
                     pending.push((path.clone(), Dir::new(child).map_err(unreadable)?));
                     EnvironmentEntry::Directory
                 }
                 FileType::RegularFile => {
-                    let fd = openat(
-                        dir,
-                        name,
-                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .map_err(|_| invalid("cannot open environment file"))?;
-                    let mut file = File::from(fd);
+                    let mut file = open_file(dir, Path::new(name))?;
                     let meta = file
                         .metadata()
                         .map_err(|_| invalid("cannot inspect environment file"))?;
                     if !meta.is_file()
+                        || meta.len() != stat.st_size as u64
                         || meta.ino() != stat.st_ino
                         || meta.dev() != stat.st_dev as u64
                     {
                         return Err(invalid("environment file changed during admission"));
                     }
                     budget.charge(meta.len())?;
-                    scanner.scan(&mut file, &meta)?;
+                    if let Some(capture) = &mut capture {
+                        capture.file(&path, &stat, &file, &mut scanner)?;
+                    } else {
+                        scanner.scan(&mut file, &meta)?;
+                    }
                     EnvironmentEntry::File { bytes: meta.len() }
                 }
                 FileType::Symlink => {
@@ -265,6 +384,9 @@ pub fn admit_environment(
                         .into_string()
                         .map_err(|_| invalid("invalid environment symlink encoding"))?;
                     budget.charge(target.len() as u64)?;
+                    if let Some(capture) = &mut capture {
+                        capture.symlink(&path, &stat, &target)?;
+                    }
                     EnvironmentEntry::Symlink(target)
                 }
                 _ => return Err(invalid("unsupported special file in environment")),

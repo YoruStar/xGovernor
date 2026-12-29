@@ -1,4 +1,5 @@
 mod admission;
+mod baseline;
 
 use super::*;
 use platform_contracts_operation::{

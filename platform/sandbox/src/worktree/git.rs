@@ -124,7 +124,10 @@ pub(super) fn checkout_root(source: &Path, common: &Path) -> Result<Option<PathB
 }
 
 pub(super) enum SnapshotInput<'a> {
-    Source,
+    Source {
+        roots: EnvironmentRoots,
+        capture_id: Id,
+    },
     Candidate(Option<&'a EnvironmentRoots>),
 }
 
@@ -242,8 +245,15 @@ impl Repository {
     ) -> Result<(String, SourceIndex)> {
         let private_index = || self.index_command(workspace, index);
         let mut source_index = SourceIndex::default();
+        let mut message = None;
         let tree = match input {
-            SnapshotInput::Source => {
+            SnapshotInput::Source { roots, capture_id } => {
+                // The source ref marks publication. Identical trees captured
+                // in the same second must still identify distinct baselines.
+                if !roots.is_empty() {
+                    message = Some(format!("Worktree snapshot with environment {capture_id}"));
+                }
+                source_index.environment_roots = roots;
                 checked(private_index(), &["read-tree", parent])?;
                 self.collect_source(workspace, index, workspace, &mut source_index)?
             }
@@ -255,7 +265,7 @@ impl Repository {
                 "commit-tree",
                 &tree,
                 "-m",
-                "Worktree snapshot",
+                message.as_deref().unwrap_or("Worktree snapshot"),
                 "-p",
                 parent,
             ],
@@ -289,6 +299,9 @@ impl Repository {
         let git = || self.index_command(workspace, index);
         // A checkpoint must preserve the execution state. Candidate ignore files
         // cannot decide which changes survive a fork or a later product export.
+        if let Some(roots) = environment_roots {
+            roots.check_candidate(workspace)?;
+        }
         let mut directories = vec![PathBuf::new()];
         let mut files = Vec::new();
         while let Some(directory) = directories.pop() {
@@ -352,14 +365,26 @@ impl Repository {
             git
         };
         let nested = nested_repositories(workspace, source)?;
-        // Remove old links from the seed tree even if the user has staged a
-        // replacement. Only paths registered or discovered now are excluded.
+        // The seed tree can still track a now ignored file removed from the
+        // source index. Remove it before Git can ingest the installed copy.
+        let environment = &source_index.environment_roots;
+        let has_assets = workspace == root && !environment.is_empty();
+        let excluded = |path: &Path| {
+            path.ancestors()
+                .any(|p| nested.contains_key(p) || (has_assets && environment.contains(p)))
+        };
         let staged = checked(private_index(), &["ls-files", "--stage", "-z"])?;
+        let names = checked(source(), &["ls-files", "--cached", "-z"])?;
+        if has_assets {
+            environment.check_git_paths(
+                workspace,
+                staged_paths(&staged)
+                    .map(|(_, path)| path)
+                    .chain(zpaths(&names)),
+            )?;
+        }
         let paths: Vec<_> = staged_paths(&staged)
-            .filter(|(header, path)| {
-                header.starts_with(b"160000 ")
-                    || path.ancestors().any(|parent| nested.contains_key(parent))
-            })
+            .filter(|(header, path)| header.starts_with(b"160000 ") || excluded(path))
             .flat_map(|(_, path)| path.as_os_str().as_bytes().iter().copied().chain([0]))
             .collect();
         if !paths.is_empty() {
@@ -369,7 +394,16 @@ impl Repository {
             )?;
         }
         let add = write_index();
-        if nested.is_empty() {
+        let mut untracked = Vec::new();
+        if has_assets {
+            // Naming ignored directories even in negative pathspecs can make
+            // git add fail. Filter literal names before writing any objects.
+            checked(add, &["add", "--update"])?;
+            untracked = checked(
+                write_index(),
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+            )?;
+        } else if nested.is_empty() {
             checked(add, &["add", "--all"])?;
         } else {
             let mut exclude = Vec::new();
@@ -398,8 +432,9 @@ impl Repository {
                 "-z",
             ],
         )?;
-        let paths: Vec<_> = zpaths(&tracked_ignored)
-            .filter(|path| !nested.keys().any(|root| path.starts_with(root)))
+        let paths: Vec<_> = zpaths(&untracked)
+            .chain(zpaths(&tracked_ignored))
+            .filter(|path| !excluded(path))
             .flat_map(|path| path.as_os_str().as_bytes().iter().copied().chain([0]))
             .collect();
         if !paths.is_empty() {
@@ -418,7 +453,6 @@ impl Repository {
                 .repositories
                 .push(path_string(prefix)?.to_owned());
         }
-        let names = checked(source(), &["ls-files", "--cached", "-z"])?;
         for path in zpaths(&names) {
             if !nested.contains_key(path) {
                 source_index
@@ -469,9 +503,14 @@ impl Repository {
     }
 
     pub fn publish(&self, name: &str, commit: &str) -> Result<()> {
+        self.update_ref(name, commit, None)
+    }
+
+    pub fn update_ref(&self, name: &str, commit: &str, previous: Option<&str>) -> Result<()> {
+        let missing = "0".repeat(commit.len());
         checked(
             command(&self.directory),
-            &["update-ref", name, commit, &"0".repeat(commit.len())],
+            &["update-ref", name, commit, previous.unwrap_or(&missing)],
         )?;
         Ok(())
     }
@@ -501,7 +540,7 @@ impl Repository {
         Ok(())
     }
 
-    fn resolve(&self, name: &str) -> Result<Option<String>> {
+    pub fn resolve(&self, name: &str) -> Result<Option<String>> {
         let out = output(
             command(&self.directory),
             &["rev-parse", "--verify", "--quiet", name],
