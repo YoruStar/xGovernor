@@ -27,6 +27,7 @@ MODES.register(
         exclude_oracle_from_patch=True,
         configure_cli=configure_cli,
         snapshot_scoring_oracle=True,
+        verify_on_root=True,
         evaluation_checks=scorer.checks,
     )
 )

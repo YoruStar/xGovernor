@@ -113,6 +113,7 @@ class BenchmarkStrategy(BaseStrategy):
                     raise ExpansionFailed(f"Author revision produced an invalid oracle: {repo_path}")
                 if strip_testcases_version(updated) != strip_testcases_version(original):
                     revision = version + 1
+                    self._check_baseline(executor, updated, revision, number, attempt=0)
                     path = self.task.oracle_host_path
                     # Keep the scorer's file unchanged until the new snapshot exists.
                     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
@@ -120,8 +121,12 @@ class BenchmarkStrategy(BaseStrategy):
                         staged.write_bytes(updated)
                         stamp_testcases_version(staged, revision)
                         published = staged.read_bytes()
-                        host.file_write(branch_id, repo_path, published, timeout_ms=executor.operation_timeout_ms(),
-                                        idempotency_key=f"{scope}:oracle:v{revision}")
+                        written = host.file_write(
+                            branch_id, repo_path, published, timeout_ms=executor.operation_timeout_ms(),
+                            idempotency_key=f"{scope}:oracle:v{revision}",
+                        )
+                        if written != len(published):
+                            raise ExpansionFailed("Incomplete oracle revision")
                         next_state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(),
                                                    idempotency_key=f"{scope}:snapshot")["state_id"]
                         staged.replace(path)

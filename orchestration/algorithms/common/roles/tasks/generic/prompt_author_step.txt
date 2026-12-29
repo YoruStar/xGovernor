@@ -1,2 +1,5 @@
 Review the following solver findings and revise
 ./.xgovernor/verify.sh if necessary.
+Verify the findings against the original requirements and the clean repository.
+Keep independent checks for required existing behavior even if the Solver has
+changed the corresponding assertions.

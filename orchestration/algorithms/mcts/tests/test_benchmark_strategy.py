@@ -6,6 +6,7 @@ import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from xgovernor_sdk.host_api import RunContext
@@ -39,9 +40,15 @@ class Task:
         return "author: revise tests\n" + prior["memory"]
 
 
+class _RunJobs(dict):
+    def get(self, run_id, job_id=None):
+        return SimpleNamespace(**self[job_id]) if job_id else super().get(run_id)
+
+
 class ScriptedHost(FakeHostCapabilities):
     def __init__(self):
         super().__init__()
+        self.jobs = _RunJobs()
         self.counter = 0
         self.job_data = {}
         self.snapshots = {}
@@ -278,6 +285,22 @@ class BenchmarkStrategyTests(unittest.TestCase):
             self.assertEqual(failed[1]["oracle_sha256"], hashlib.sha256(b"three").hexdigest())
             self.assertNotIn("score", failed[1])
             self.assertEqual(list(node.measurements), [0])
+
+    def test_invalid_checker_reports_a_single_failed_retest_without_a_score(self):
+        from xgovernor_algorithm_common.engine.strategy import InvalidChecker
+        from xgovernor_tasks.common.benchmark_util import VerificationError
+
+        strategy = BenchmarkStrategy(Task(Path("testcases.py")))
+        executor = ExecutorStub(ScriptedHost())
+        node = Node("a", state_id="solution")
+        error = VerificationError("invalid_checker", "missing checks")
+        with patch.object(strategy, "_score_candidate", side_effect=error), self.assertRaises(InvalidChecker) as raised:
+            strategy.measure(executor, None, node, node.state_id, "scope", b"bad", "epoch_retest", 1)
+        node.record_retest_failure(1, raised.exception, "epoch_retest", executor.extension)
+        (name, failure), = executor.events
+        self.assertEqual((name, failure["error_kind"]), ("evaluation_failed", "invalid_checker"))
+        self.assertNotIn("score", failure)
+        self.assertFalse(node.measurements)
 
     def test_revision_during_scoring_keeps_the_observed_script_and_version(self):
         with tempfile.TemporaryDirectory() as tmp:

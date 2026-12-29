@@ -45,6 +45,15 @@ def wait_completed(receipt: dict[str, Any], wait_job: Callable[[Any], Any]) -> A
     return wait_job(receipt)
 
 
+class VerificationError(RuntimeError):
+    """No product verdict can be inferred from this execution."""
+
+    def __init__(self, kind: str, detail: str, *, partial_output: str | None = None):
+        self.kind = kind
+        self.partial_output = partial_output
+        super().__init__(f"{kind}: {detail}")
+
+
 class Evaluation(NamedTuple):
     score: float
     evidence: str
@@ -75,7 +84,10 @@ def push_testcases(host, branch_id: str, path: Path | bytes | None, *, repo_path
         data = path.read_bytes()
     else:
         return
-    host.file_write(branch_id, repo_path, data, timeout_ms=limits.operation_ms(), idempotency_key=operation_key(branch_id, "oracle", repo_path, hashlib.sha256(data).hexdigest()))
+    key = operation_key(branch_id, "oracle", repo_path, hashlib.sha256(data).hexdigest())
+    written = host.file_write(branch_id, repo_path, data, timeout_ms=limits.operation_ms(), idempotency_key=key)
+    if written != len(data):
+        raise VerificationError("execution_error", "incomplete checker installation")
 
 
 def login_script(script: str) -> list[str]:
@@ -100,10 +112,14 @@ def read_testcases_version(data_or_path: bytes | str | Path) -> int | None:
 def stamp_testcases_version(path: Path, version: int) -> None:
     if not path.is_file():
         raise RuntimeError(f"missing oracle: {path}")
-    text = path.read_text(encoding="utf-8", errors="replace")
+    path.write_bytes(versioned_testcases(path.read_bytes(), version))
+
+
+def versioned_testcases(data: bytes, version: int) -> bytes:
+    text = data.decode("utf-8", errors="replace")
     marker = f"{TESTCASES_VERSION_MARKER} {int(version)}\n"
     text = _TESTCASES_VERSION_RE.sub(marker.rstrip("\n"), text, count=1) if _TESTCASES_VERSION_RE.search(text) else marker + text
-    path.write_text(text, encoding="utf-8")
+    return text.encode()
 
 
 def strip_testcases_version(data: bytes) -> bytes:

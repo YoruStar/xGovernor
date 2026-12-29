@@ -147,6 +147,7 @@ class RunChallengeTests(unittest.TestCase):
         host = executor.host
         executor.wait_job = lambda _: {"output": "revised"}
         host.fork.return_value = {"branch_id": "revision"}
+        host.file_write.side_effect = lambda branch, path, data, **kw: len(data)
         host.agent_turn.return_value = {"job_id": "author-job"}
         host.file_read.side_effect = [strategy.oracle_bytes, b"#!/bin/sh\nexit 1\n"] * 2
         host.snapshot.side_effect = ProtocolError("snapshot rejected", method="host.snapshot", code=-32603)

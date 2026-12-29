@@ -9,6 +9,10 @@ Repository: .
 
 Write the verification entrypoint at ./.xgovernor/verify.sh that checks whether the product code satisfies the task.
 
+Design checks independently on the clean repository. For each existing behavior
+the task requires preserving, check the product directly against the expected
+behavior. Do not rely on assertions the Solver can change in a candidate.
+
 Read only the evidence needed to design the checks. Create the script's parent directory if needed and write only the verification script.
 
 # Note (important)
@@ -23,7 +27,12 @@ Read only the evidence needed to design the checks. Create the script's parent d
 - The product is expected to be unfinished or wrong at this stage, so a correct
   checker will normally print FAIL lines and exit 1. That is the expected, correct
   result; do NOT weaken any check just to make it exit 0.
-- Run the verification script once to validate its mechanism.
+- Run the verification script once to validate its mechanism. Reproduce the
+  target problem on the unmodified repository whenever possible. If every
+  check passes there, review coverage and fill any gaps. If the original
+  behavior meets the requirements, keep the passing checks.
+- If the environment cannot run the checks (for example, the test runner
+  is unavailable), exit 126. Never report this as a product failure.
 - Fix errors in the verification script itself. Missing product features,
   unavailable interfaces, and product failures are valid FAIL results.
 - Do not implement or simulate the expected product solution to validate
@@ -32,6 +41,8 @@ Read only the evidence needed to design the checks. Create the script's parent d
 - For each check, print exactly one line:
   `PASS <name>` when it passes, or
   `FAIL <name> <diagnostic>` when it fails.
+- Use a unique, whitespace-free name per check and a single verdict per line.
+  Keep diagnostics after the name on failure lines.
 - Give the Solver enough evidence to diagnose each failure without access to
   the checker. State the expected behavior and what actually happened. Include
   the failing operation or product source location when available.

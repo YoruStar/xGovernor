@@ -95,13 +95,16 @@ class Paired(unittest.TestCase):
                 data = base64.b64decode(p["content_base64"])
                 result = dict(written_bytes=len(data))
                 if key.startswith("oracle:"):
-                    events.append(("script", hashlib.sha256(data).hexdigest()))
+                    kind = "baseline_script" if branches[p["branch_id"]] == clean else "script"
+                    events.append((kind, hashlib.sha256(data).hexdigest()))
             else:
                 self.assertIn(method, ("host.agent_turn", "host.exec"))
                 result = dict(job_id=uid, status="accepted")
                 job = dict(run_id=run, job_id=uid, sequence=2, usage={}, output="PASS ok")
                 if method == "host.exec":
                     job["exit_code"] = 0
+                    if key.startswith("generic-test:"):
+                        job["output"] = "[stdout]" + base64.b64encode(b"PASS ok").decode() + "![stderr]"
                     if key.endswith(":paired-input"):
                         job["exit_code"] = fingerprint_exit
                         job["output"] = "" if fingerprint_exit else ("b" if mismatch else "a") * 64
@@ -163,7 +166,15 @@ class Paired(unittest.TestCase):
                 evaluations = [e for k, e in events if k == "evaluation"]
                 self.assertEqual(len(evaluations), 2)
                 self.assertEqual([e["oracle_sha256"] for e in evaluations], [paired["oracle_sha256"]] * 2)
-                self.assertEqual([e for k,e in events if k == "script"], [paired["oracle_sha256"]] * 2)
+                self.assertEqual([e for k, e in events if k == "script"], [paired["oracle_sha256"]] * 2)
+                baselines = [e for k, e in events if k == "baseline_script"]
+                if paired["source"] == "author":
+                    self.assertEqual(len(baselines), 2)
+                    self.assertEqual(baselines[-1], paired["oracle_sha256"])
+                    self.assertEqual(turns.count("author-init"), 2)
+                else:
+                    self.assertEqual(baselines, [])
+                    self.assertNotIn("author-init", turns)
                 self.assertEqual(dict(events)["selection_review"]["shortlisted"], 2)
                 self.assertTrue(dict(events)["selection_review"]["repair"])
                 for index in (1, 2):
@@ -171,7 +182,7 @@ class Paired(unittest.TestCase):
                     self.assertEqual(actions, ["reserved", "submitted", "finished"])
                 self.assertEqual(dict(events)["solver_input"]["parent_revision"], 0 if name == "mcts" else None)
             self.assertEqual(len(hashes), 1)
-            self.assertEqual(roles.count("author-init"), 1)
+            self.assertEqual(roles.count("author-init"), 2)
             self.assertFalse({"author-step", "memory-merge"}.intersection(roles))
             turns, _ = self.arm(pair, "mcts", production=True)
             self.assertIn("author-step", turns)

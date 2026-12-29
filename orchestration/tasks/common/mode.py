@@ -69,6 +69,7 @@ class ModeSpec:
     configure_cli: Callable[[Any], None] | None = None
 
     snapshot_scoring_oracle: bool = False
+    verify_on_root: bool = False
     evaluation_checks: Callable[[str], list[dict]] | None = None
 
     def loader(self) -> Loader:
