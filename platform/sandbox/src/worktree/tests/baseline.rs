@@ -1,9 +1,9 @@
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
-const ROOT: &str = "app/assets";
+pub(super) const ROOT: &str = "app/assets";
 
-fn checkout() -> Fixture {
+pub(super) fn checkout() -> Fixture {
     let fixture = Fixture::new();
     let source = &fixture.config.source_repository;
     fs::write(source.join(".gitignore"), "/app/assets/\n").unwrap();
@@ -28,7 +28,10 @@ async fn capture(
         .await
 }
 
-async fn freeze(fixture: &Fixture, provider: &WorktreeProvider) -> ProviderCreateRequest {
+pub(super) async fn freeze(
+    fixture: &Fixture,
+    provider: &WorktreeProvider,
+) -> ProviderCreateRequest {
     let (commit, index) = capture(fixture, provider, &format!("{ROOT}/"))
         .await
         .unwrap();
@@ -38,7 +41,7 @@ async fn freeze(fixture: &Fixture, provider: &WorktreeProvider) -> ProviderCreat
     request
 }
 
-fn private_blobs(provider: &WorktreeProvider) -> std::collections::BTreeSet<String> {
+pub(super) fn private_blobs(provider: &WorktreeProvider) -> std::collections::BTreeSet<String> {
     let repo = provider.repository().directory;
     git_at(
         &repo,
@@ -172,6 +175,7 @@ async fn source_import_and_checkpoint_never_store_installed_blobs() {
     fixture.commit = commit_fixture(source);
     git_at(source, &["rm", "--cached", path]);
     fs::write(source.join(path), "fresh ignored installation").unwrap();
+    symlink("payload", source.join(ROOT).join("link")).unwrap();
     let oid = git_at(source, &["hash-object", path]);
     let provider = fixture.provider();
     let instance = provider
@@ -187,6 +191,9 @@ async fn source_import_and_checkpoint_never_store_installed_blobs() {
     assert!(!before.contains(&oid));
     make_snapshot(&provider, &instance).await;
     assert_eq!(blobs(), before);
+    let env = provider.config.state_dir.join("environment");
+    assert!(!env.join("deltas").exists());
+    assert!(!env.join("staging").exists());
 }
 
 #[tokio::test]
@@ -252,7 +259,9 @@ async fn cross_device_clone_falls_back_to_an_independent_complete_copy() {
     Baseline::open(state)
         .unwrap()
         .unwrap()
-        .materialize_with(branch.path(), |_, _| Err(rustix::io::Errno::XDEV))
+        .materialize_with(branch.path(), &Default::default(), |_, _| {
+            Err(rustix::io::Errno::XDEV)
+        })
         .unwrap();
     let file = branch.path().join(name);
     assert_eq!(fs::read(&file).unwrap(), bytes);

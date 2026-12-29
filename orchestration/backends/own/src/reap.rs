@@ -82,7 +82,7 @@ impl OwnBackend {
         else {
             return Ok(None);
         };
-        if !provider.has_repository().map_err(internal)?
+        if !provider.has_private_resources().map_err(internal)?
             && backend.remaining_resources().await?.is_empty()
         {
             return Ok(None);

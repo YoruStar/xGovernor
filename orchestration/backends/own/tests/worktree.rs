@@ -790,6 +790,9 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
     let directory = provider.run_directory().to_path_buf();
     drop(backend);
 
+    fs::remove_dir_all(root.0.join("source")).unwrap();
+    let environment = directory.join("worktree/environment");
+    fs::create_dir_all(environment.join("baseline")).unwrap();
     let db = rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap();
     expire_worktree_lease(&db);
     let receipt = OwnBackend::reap_local_run(
@@ -806,6 +809,41 @@ async fn reap_settles_branch_and_snapshot_after_worker_interruption() {
     assert!(receipt.remaining.is_empty());
     assert!(provider.list_instances().await.unwrap().is_empty());
     assert!(!directory.join("worktree/repository").exists());
+    assert!(!environment.exists());
+}
+
+#[tokio::test]
+async fn reap_retries_when_only_environment_assets_remain() {
+    let root = TestDirectory::new();
+    let (backend, provider, request) =
+        diff_fixture(&root.0, Arc::new(TestAgent::default()), false).await;
+    let directory = provider.run_directory();
+    drop(backend);
+    expire_worktree_lease(&rusqlite::Connection::open(directory.join("backend.sqlite")).unwrap());
+    let reap = || async {
+        OwnBackend::reap_local_run(
+            directory,
+            &root.0.join("xgovernor.db"),
+            &request.context.run_id,
+            "fixture",
+            Arc::new(TestAgent::default()),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(reap().await.unwrap().status, ReclaimStatus::Complete);
+    assert!(!directory.join("worktree/repository").exists());
+    fs::remove_dir_all(root.0.join("source")).unwrap();
+    let environment = directory.join("worktree/environment");
+    for part in ["baseline", "staging/unfinished", "deltas/unused"] {
+        let path = environment.join(part);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("payload"), "asset").unwrap();
+    }
+    let receipt = reap().await.unwrap();
+    assert_eq!(receipt.status, ReclaimStatus::Complete, "{receipt:?}");
+    assert!(!environment.exists());
+    assert!(reap().await.is_none());
 }
 
 fn expire_worktree_lease(db: &rusqlite::Connection) {

@@ -40,6 +40,9 @@ pub(super) struct Record {
     pub resource: Resource,
     pub phase: Phase,
     pub commit: Option<String>,
+    pub environment_baseline_id: Option<String>,
+    // Only the snapshot owns this directory. A restored instance gets a copy.
+    pub environment_delta_id: Option<Id>,
     pub created_at_ms: u64,
 }
 
@@ -105,7 +108,7 @@ impl Ledger {
     pub fn initialize(&self, source: &Path, source_exists: bool) -> Result<()> {
         self.db
             .execute_batch(
-                "CREATE TABLE IF NOT EXISTS source (id INTEGER PRIMARY KEY CHECK (id=1), path TEXT NOT NULL);
+                "CREATE TABLE IF NOT EXISTS source (id INTEGER PRIMARY KEY CHECK (id=1), path TEXT NOT NULL, cleanup_owner TEXT);
                  CREATE TABLE IF NOT EXISTS resources (id TEXT PRIMARY KEY, body TEXT NOT NULL);",
             )
             .map_err(io)?;
@@ -124,7 +127,7 @@ impl Ledger {
             )),
             None if source_exists => {
                 self.db
-                    .execute("INSERT INTO source VALUES(1, ?1)", [source])
+                    .execute("INSERT INTO source(id, path) VALUES(1, ?1)", [source])
                     .map_err(io)?;
                 Ok(())
             }
@@ -139,6 +142,37 @@ impl Ledger {
             })
             .map(Into::into)
             .map_err(io)
+    }
+
+    pub fn owned_records(&self, owner: &str) -> Result<Vec<Record>> {
+        let records = self.list()?;
+        if self
+            .cleanup_owner()?
+            .is_some_and(|previous| previous != owner)
+            || records
+                .iter()
+                .any(|r| r.owner != owner || r.backend.0 != super::KIND)
+        {
+            return Err(conflict(
+                "worktree resource belongs to a different run owner",
+            ));
+        }
+        Ok(records)
+    }
+
+    pub fn cleanup_owner(&self) -> Result<Option<String>> {
+        self.db
+            .query_row("SELECT cleanup_owner FROM source WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .map_err(io)
+    }
+
+    pub fn set_cleanup_owner(&self, owner: Option<&str>) -> Result<()> {
+        self.db
+            .execute("UPDATE source SET cleanup_owner = ?1 WHERE id = 1", [owner])
+            .map_err(io)?;
+        Ok(())
     }
 
     pub fn get(&self, id: Id) -> Result<Option<Record>> {
