@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:xgovernor:crosssolve:run-config:1",
+  "type": "object",
+  "required": ["task", "max_concurrent", "entropy_weight", "weighting"],
+  "properties": {
+    "max_concurrent": {"type": "integer", "minimum": 1, "default": 3},
+    "fork_policy": {"enum": ["fixed", "pre_write"], "default": "fixed"},
+    "early_stop": {"enum": ["both", "all_pass", "all_equal", "off"], "default": "both"},
+    "entropy_weight": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5},
+    "weighting": {"enum": ["bounded", "entropy"], "default": "bounded"},
+    "max_matrix_runs": {"type": "integer", "minimum": 9},
+    "roles": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/roles", "propertyNames": {"$ref": "#/$defs/roleName"}},
+    "task": {"$ref": "urn:xgovernor:common:parameters:1#/$defs/task"}
+  },
+  "additionalProperties": false
+}

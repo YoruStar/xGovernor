@@ -1,0 +1,1 @@
+Work in the repository independently. Reproduce the issue, implement a complete solution and run verification. Keep the product changes in the workspace. The coordinator will export the product patch.

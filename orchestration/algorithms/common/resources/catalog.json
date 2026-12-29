@@ -11,6 +11,13 @@
       "display": "tree", "triggers": ["MCTS", "蒙特卡洛树搜索"],
       "roles": ["author-init", "author-step", "solver-init", "solver-step", "submission-selector", "memory-merge", "fork-judge"]
     },
+    "crosssolve": {
+      "package": "xgovernor_crosssolve", "module": "xgovernor_crosssolve.managed",
+      "version": "1", "schema": "urn:xgovernor:crosssolve:run-config:1", "events": "urn:xgovernor:crosssolve:events:1",
+      "budget": "fixed-6", "prompt_profile": false, "preset": false, "auto_follow": true,
+      "display": "tree", "triggers": ["CrossSolve", "交叉验证搜索"],
+      "roles": ["solver-init", "solver-step"]
+    },
     "bon": {
       "package": "xgovernor_bon", "module": "xgovernor_bon.managed",
       "version": "1", "schema": "urn:xgovernor:bon:run-config:1", "events": "urn:xgovernor:bon:events:1",

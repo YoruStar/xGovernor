@@ -131,12 +131,12 @@ esac
         import preflight
         from xgovernor_bon import managed
         with patch.object(managed, "load_validator", side_effect=ValueError("broken schema")):
-            errors = list(preflight.algorithm_errors(["bon", "mcts"]))
+            errors = list(preflight.algorithm_errors(["bon", "crosssolve", "mcts"]))
         self.assertEqual(len(errors), 1)
         self.assertIn("bon", errors[0])
         with patch("xgovernor_algorithm_common.bridge.launch_spec.resolve_profile_source",
                    side_effect=FileNotFoundError()):
-            self.assertEqual(len(list(preflight.algorithm_errors(["bon", "mcts"]))), 2)
+            self.assertEqual(len(list(preflight.algorithm_errors(["bon", "crosssolve", "mcts"]))), 3)
 
     def test_preflight_reports_missing_dependencies_without_writing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -216,7 +216,7 @@ $3"
             subprocess.run(command, check=True, env=env, capture_output=True)
             settings = json.loads(config.read_bytes())
             entries = Path(settings["algorithms_dir"])
-            self.assertEqual({p.parent.name for p in entries.glob("*/__main__.py")}, {"bon", "mcts"})
+            self.assertEqual({p.parent.name for p in entries.glob("*/__main__.py")}, {"bon", "crosssolve", "mcts"})
             mcts = settings["algorithm_parameters"]["mcts"]
             self.assertIs(mcts["early_stop"], True)
             self.assertEqual(mcts["early_stop_patience"], 3)

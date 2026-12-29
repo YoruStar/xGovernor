@@ -20,7 +20,13 @@ class Model(BaseHTTPRequestHandler):
             ("bash" if "bash" in tools else "shell", {"command": "cat alpha.txt > shell.txt"}, None),
         ]
         valid = True
-        if hasattr(self.server, "models"):
+        if hasattr(self.server, "command"):
+            if "Use a file editing" in prompt and "wait for continuation" in prompt:
+                steps = [steps[1]]
+            else:
+                command = self.server.command(prompt, messages[:user], results)
+                steps = [(steps[-1][0], {"command": command}, None)]
+        elif hasattr(self.server, "models"):
             self.server.models.append((prompt, request["model"]))
             command = "mkdir -p .xgovernor && echo 'echo PASS' > .xgovernor/verify.sh && echo changed > alpha.txt"
             steps = [(steps[-1][0], {"command": command}, None)]
