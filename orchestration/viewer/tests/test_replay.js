@@ -33,10 +33,21 @@ test("projecting successive pages preserves the same tree as replaying the compl
   assert.deepEqual(state, R.project(record));
 });
 
-test("a retest without a separate score supplies the current best", () => {
+test("an unversioned decision cannot supply a current score", () => {
+  const state = R.project({ events: [mcts("selection_decision", {
+    node_id: "a", revision: null, valid: true, eligible: true, score: 1,
+  })] });
+  assert.equal(R.nodeScore(state.nodes.get("a")), null);
+});
+
+test("only eligible scores at the latest revision survive late results", () => {
   const record = { events: require("./retest-events.json") };
-  const { best } = R.summarize(record, R.project(record), true);
+  const state = R.project(record, 4);
+  const { best } = R.summarize(record, state, false);
   assert.deepEqual([best.node, best.value], ["n", 0.9]);
+  R.projectEvents(state, record.events.slice(4));
+  assert.equal(R.nodeScore(state.nodes.get("n")), null);
+  assert.equal(R.summarize(record, state, true).best, null);
 });
 
 const stateFile = (patch_view = { status: "unregistered" }) => JSON.stringify({ run_id: "r", status: "completed", patch_view });
@@ -150,7 +161,9 @@ test("flat sampling shares node tones and turn bindings without tree choices", (
   assert.equal(state.choices.length, 0);
   const { readTurnTraces } = require("../static/turn-traces.js");
   assert.equal(readTurnTraces(input, { node_id: "a" })[0].job_id, "j");
-  R.projectEvents(state, [ev("score", { node_id: "a", metrics: { score: 0 } }),
+  R.projectEvents(state, [
+    detail("evaluation", { node_id: "a", revision: 0, valid: true, eligible: true, score: 0 }),
+    ev("score", { node_id: "a", metrics: { score: 0 } }),
     ev("selection", { candidate_ids: ["a"] })]);
   assert.deepEqual(state.selection.candidates, ["a"]);
   assert.equal(R.nodeScore(state.nodes.get("a")).value, 0);

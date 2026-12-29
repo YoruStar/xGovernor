@@ -26,15 +26,15 @@
 
 ## 评分与选择
 
-顶部摘要栏、搜索树图、事件列表和结果面板均由通用事件载荷构建：lifecycle、node、score、selection、artifact 和 execution。节点按首个已知父节点定位，其余父节点以虚线边绘制；选中的候选节点及其所有祖先节点会高亮显示。[实时跟随显示](../mcp/src/follow.rs)与[回放前端](static/replay.js)对 [MCTS 事件](../algorithms/mcts/resources/events-v1.schema.json)采用相同的解析规则：
+[实时跟随显示](../contract/query/src/follow.rs)与[回放前端](static/replay.js)使用 [MCTS](../algorithms/mcts/resources/events-v1.schema.json) 和 [BoN](../algorithms/bon/resources/events-v1.schema.json) 上报的整数评分版本 `revision`。发布新版本或收到更高版本的测量时，当前分数会清空，迟到的旧版本事件只保留在历史记录中。
 
 | 事件 | 对节点当前评分的影响 |
 | --- | --- |
-| `score` | 使用 `score` 指标或按名称排序的首个指标，并附带 `evaluation_version`。指标为空时清空评分。 |
-| `mcts.evaluation`（`solver`） | 仅展示详情，评分由独立的 `score` 事件提供。 |
-| `mcts.evaluation`（`parent_retest`、`epoch_retest` 或 `challenge_retest`） | 当修订号为整数时，以上报的分数替换当前评分，版本记为 `oracle-v<revision>`。 |
+| `evaluation`、`selection_decision` | 当前版本的测量有效（`valid`）且具备终选资格（`eligible`）时展示分数，否则清除该节点的当前分数。没有整数版本的记录不更新评分。 |
+| `evaluation_failed` | 清除该节点在当前版本的分数。 |
+| `score` | 保留原始指标和版本标签，供查看历史事件。 |
 
-当前评分最高者胜出，平局时取最小节点 ID。一旦出题者发布新修订版本，只有冒号分隔的最后一段版本号匹配该 `oracle-v<revision>` 的评分才计入最佳候选。
+摘要显示当前合格候选的最高分。同分时摘要显示节点 ID 最小的候选，最终选中结果以 `selection` 事件为准。
 
 查看器与 OpenCode 均使用 `replay.js`。MCP 进度视图则基于同一组事件在 `Follow` 中绘制完整的文本搜索树。
 

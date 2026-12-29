@@ -108,6 +108,30 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(set(pool.starts), set(durations))
         self.assertEqual(coord.expansion_count, 2)
 
+    def test_publication_during_parent_ranking_restarts_choice_before_reservation(self):
+        for mode in ("batch", "async"):
+            with self.subTest(mode=mode):
+                choices = []
+                def observe(name, **data):
+                    if name == "parent_choice":
+                        choices.append(data["node_id"])
+
+                def step(parent, child, host):
+                    return scored(float(child.node_id == "root/c1"), revision=coord.latest_revision or 0)
+
+                coord = make_coord(step, scheduling_policy=mode, max_expansions=2, observe=observe)
+                original = Node.uct
+                def publish(node):
+                    if node.node_id == "root/c1" and coord.latest_revision is None:
+                        coord.note_revision(1)
+                    return original(node)
+
+                durations = {f"root/c{i}": 1 for i in range(2)}
+                durations.update({f"root/c{i}/c{j}": 1 for i in range(2) for j in range(2)})
+                with patch.object(Node, "uct", publish):
+                    VirtualPool(durations).run(coord)
+                self.assertEqual(choices, ["root", "root/c0"])
+
     def test_submission_failure_releases_entire_reservation(self):
         coord = make_coord(lambda *args: scored())
         with patch.object(engine.ThreadPoolExecutor, "submit", side_effect=RuntimeError("pool closed")):

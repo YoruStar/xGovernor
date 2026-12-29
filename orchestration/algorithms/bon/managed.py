@@ -116,7 +116,8 @@ class Sampler(RunExecutor):
                     future.result()
 
     def finish_search(self):
-        return SearchOutcome(self.candidates, 0, "node_budget", self.failure)
+        revision = self.strategy.align_scores(self, self.candidates)
+        return SearchOutcome(self.candidates, revision, "node_budget", self.failure)
 
 
 def load_validator():

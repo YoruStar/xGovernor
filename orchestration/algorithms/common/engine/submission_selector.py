@@ -52,20 +52,16 @@ def candidate_rank(node: Candidate) -> tuple[int, bool, int]:
     return node.depth, node.is_leaf, node.progress_sequence
 
 
+def latest_revision(nodes: list[Candidate]) -> int | None:
+    return max((node.oracle_version for node in nodes if node.oracle_version is not None), default=None)
+
+
 def candidate_eligible(node: Candidate, required_revision: int | None = None) -> bool:
-    if getattr(node, "failed", False):
+    revision = node.oracle_version if required_revision is None else required_revision
+    if not node.valid_at(revision):
         return False
-    failures = getattr(node, "retest_failures", {})
-    if required_revision is not None:
-        if required_revision not in node.evaluations or required_revision in failures:
-            return False
-    elif failures and (node.oracle_version is None or max(failures) >= node.oracle_version):
-        return False
-    if not getattr(node, "stop_reason", None):
-        return True
-    version = node.oracle_version if required_revision is None else required_revision
-    evaluation = node.evaluations.get(version)
-    return evaluation is not None and evaluation[2] is True
+    passed = node.evaluations[revision][2] if revision is not None else None
+    return node.accepts_score(passed)
 
 
 def collect_candidates(
@@ -74,6 +70,8 @@ def collect_candidates(
     on_exclusion=None, required_revision: int | None = None, emit=None, check=None, decisions=None,
 ) -> list[ReviewMaterial]:
     report = on_exclusion or (lambda _: None)
+    if required_revision is None:
+        required_revision = latest_revision(nodes)
     unique: dict[str, ReviewMaterial] = {}
     for node in nodes:
         if (not node.state_id or not candidate_eligible(node, required_revision)

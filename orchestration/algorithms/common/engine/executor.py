@@ -19,7 +19,7 @@ from .strategy import (
     AuthorWorkerFailed, BenchmarkStrategy, HostJobFailed, InitialAuthorFailed,
     NoCandidates, RunCancelled, SearchAborted, _failure_output, _first_failure_line,
 )
-from .submission_selector import candidate_eligible, candidate_rank, select_node
+from .submission_selector import candidate_eligible, candidate_rank, latest_revision, select_node
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,7 @@ class SearchOutcome:
     stop_reason: str
     first_failure: tuple[str, Exception] | None = None
     stop_details: dict = field(default_factory=dict)
+    discarded: dict[str, Candidate] = field(default_factory=dict)
 
 
 class RunExecutor(ABC):
@@ -345,44 +346,51 @@ class RunExecutor(ABC):
                 author_thread.join(timeout=0.1)
             outcome = self.finish_search()
             self.check()
-            required_revision = outcome.required_revision
+            revision = outcome.required_revision
+            if revision is None:
+                revision = latest_revision(outcome.candidates)
             nodes = []
             selection_notes = []
+            decisions = {}
             for node in outcome.candidates:
-                if not node.state_id:
-                    continue
-                node.use_latest_evaluation()
-                if candidate_eligible(node, required_revision):
-                    node.use_latest_evaluation(required_revision)
+                valid = revision is not None and node.valid_at(revision)
+                eligible = valid and bool(node.state_id) and candidate_eligible(node, revision)
+                if eligible:
                     nodes.append(node)
-                elif required_revision is not None and (required_revision not in node.evaluations
-                                                        or required_revision in node.retest_failures):
-                    reason = node.retest_failures.get(required_revision, "not evaluated")
-                    selection_notes.append(f"Candidate {node.node_id} excluded at oracle v{required_revision}: {reason}")
-                elif node.retest_failures and (node.oracle_version is None or max(node.retest_failures) >= node.oracle_version):
-                    revision = max(node.retest_failures)
-                    selection_notes.append(f"Candidate {node.node_id} excluded at oracle v{revision}: {node.retest_failures[revision]}")
-                elif node.stop_reason:
+                    reason = "lower_score"
+                elif revision in node.retest_failures:
+                    reason = "retest_failed"
+                    selection_notes.append(
+                        f"Candidate {node.node_id} excluded at oracle v{revision}: {node.retest_failures[revision]}"
+                    )
+                elif valid and node.stop_reason and node.evaluations[revision][2] is not True:
+                    reason = "stopped_without_pass"
                     selection_notes.append(
                         f"Candidate {node.node_id} excluded: {node.stop_reason} "
-                        f"without a passing evaluation for oracle v{node.oracle_version}"
+                        f"without a passing evaluation for oracle v{revision}"
                     )
+                else:
+                    reason = "discarded" if valid else "no_measurement"
+                    if node.state_id and not node.failed:
+                        selection_notes.append(f"Candidate {node.node_id} excluded at oracle v{revision}: not evaluated")
+                decisions[node.node_id] = dict(
+                    node_id=node.node_id, depth=node.depth, revision=revision, valid=valid, eligible=eligible,
+                    score=node.score if valid else None, measurement=node.measurements.get(revision),
+                    reason=reason, submitted_chars=0, label=None, group=None, representative=None,
+                )
             stopped_author = isinstance(strategy.author_error, ExpansionStopped)
             if strategy.author_error is not None and not (stopped_author or isinstance(strategy.author_error, HostJobFailed)):
                 raise strategy.author_error
-            decisions = {
-                n.node_id: dict(node_id=n.node_id, depth=n.depth, eligible=False,
-                                reason="retest_failed" if n.retest_failures else "no_measurement",
-                                submitted_chars=0, label=None, group=None, representative=None)
-                for n in outcome.candidates
-            }
             for node_id, depth in self._dispatched.items():
                 if node_id not in decisions:
-                    decisions[node_id] = dict(node_id=node_id, depth=depth, eligible=False, reason="discarded",
-                                              submitted_chars=0, label=None, group=None, representative=None)
-            for n in nodes:
-                decisions[n.node_id].update(eligible=True, reason="lower_score",
-                                            measurement=n.measurements.get(n.oracle_version))
+                    node = outcome.discarded.get(node_id)
+                    valid = node is not None and revision is not None and node.valid_at(revision)
+                    decisions[node_id] = dict(
+                        node_id=node_id, depth=depth, revision=revision, valid=valid, eligible=False,
+                        score=node.score if valid else None, reason="discarded",
+                        measurement=node.measurements.get(revision) if valid else None,
+                        submitted_chars=0, label=None, group=None, representative=None,
+                    )
             if not nodes:
                 for row in decisions.values():
                     self.extension("selection_decision", **row)
@@ -414,7 +422,7 @@ class RunExecutor(ABC):
                         selector_parent_state_id=base_state_id if fixed else selector_parent_state_id,
                         selector_inherit_history=True,
                         selector_branch_id=None if fixed else getattr(strategy, "author_branch_id", None),
-                        required_revision=required_revision,
+                        required_revision=revision,
                         check=self.check, decisions=decisions, review=review, observe=self.extension,
                     )
                     selection_reason = "highest score; submission selector with stable fallback"

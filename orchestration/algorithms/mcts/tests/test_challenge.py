@@ -86,7 +86,7 @@ class RunChallengeTests(unittest.TestCase):
             strategy._published_oracle = (1, b"verify-v2", "state-author")
             return True
         strategy._sync_author = fake_sync_author
-        strategy._rescore_all = lambda executor, root, revision: ["root/c0", "root/c1"]
+        strategy._rescore_all = lambda executor, root: (1, ["root/c0", "root/c1"])
 
         executor = self._executor(coordinator, strategy)
         success, passed = strategy.run_challenge(executor, 7)
@@ -97,6 +97,31 @@ class RunChallengeTests(unittest.TestCase):
         self.assertIn("challenge_started", names)
         self.assertIn("challenge_result", names)
         self.assertTrue(coordinator.challenge_satisfied)
+
+    def test_revision_published_during_rescore_keeps_the_new_frontier_expandable(self):
+        coordinator, root = make_coord(challenge=True)
+        root.children = [Node(str(i), parent=root, batch_id=7, state_id=f"s{i}") for i in (1, 2)]
+        strategy = self._strategy()
+        executor = self._executor(coordinator, strategy)
+        strategy._challenge_evidence = Mock(return_value="evidence")
+
+        def publish(revision):
+            strategy._published_oracle = (revision, f"verify-{revision}".encode(), "state-author")
+            coordinator.note_revision(revision)
+            return True
+
+        def rescore(executor, node, revision, *, purpose):
+            if revision == 1:
+                publish(2)
+            return 0.5, "checked", False, revision
+
+        strategy._sync_author = lambda *args, **kwargs: publish(1)
+        strategy.rescore_node = rescore
+        strategy.run_challenge(executor, 7)
+        self.assertEqual(coordinator.required_revision, 2)
+        coordinator.consume_revision(1)
+        self.assertIn(coordinator._choose_parent(), root.children)
+        self.assertEqual(coordinator.required_revision, 2)
 
     def test_repeated_challenges_isolate_branches_and_distinguish_unavailable_evidence(self):
         coordinator, root = make_coord(challenge=True)
