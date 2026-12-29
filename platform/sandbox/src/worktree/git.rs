@@ -349,6 +349,27 @@ impl Repository {
         text(checked(git(), &["write-tree"])?)
     }
 
+    // Only the committed tree proves which ordinary directories survive a
+    // checkout. A directory may contain just empty children or skipped files.
+    pub fn verify_link_paths(&self, commit: &str, mut paths: BTreeSet<PathBuf>) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let tree = checked(
+            command(&self.directory),
+            &["ls-tree", "-rtz", "--name-only", commit],
+        )?;
+        for path in zpaths(&tree) {
+            paths.remove(path);
+        }
+        if !paths.is_empty() {
+            return Err(invalid(
+                "environment symlink depends on an unsaved checkout path",
+            ));
+        }
+        Ok(())
+    }
+
     fn collect_source(
         &self,
         workspace: &Path,

@@ -138,6 +138,8 @@ pub struct WorktreeProvider {
     config: Arc<WorktreeConfig>,
     bwrap: Option<Arc<isolation::Bwrap>>,
     recovery_only: bool,
+    delta_limits: EnvironmentLimits,
+    environment_secrets: Arc<Mutex<(String, Vec<String>)>>,
     operations: Arc<Mutex<HashMap<Id, Weak<operations::WorktreeOperations>>>>,
 }
 
@@ -223,6 +225,8 @@ impl WorktreeProvider {
                 pending.publish(source, &commit, || {
                     repository.update_ref(SOURCE_REF, &commit, previous.as_deref())
                 })?;
+                // Keep the admission values only in memory, bound to this baseline.
+                *provider.environment_secrets.lock().unwrap() = (commit.clone(), known_secrets);
             } else {
                 repository.publish(SOURCE_REF, &commit)?;
             }
@@ -301,6 +305,8 @@ impl WorktreeProvider {
             config: Arc::new(config),
             bwrap: None,
             recovery_only: true,
+            delta_limits: EnvironmentLimits::default(),
+            environment_secrets: Default::default(),
             operations: Default::default(),
         }
     }
@@ -312,23 +318,27 @@ impl WorktreeProvider {
         let root = std::fs::canonicalize(root).map_err(io)?;
         let ledger = Ledger::open_existing(&root)?
             .ok_or_else(|| conflict("worktree resource ledger is missing"))?;
-        if ledger
-            .list()?
-            .iter()
-            .any(|record| record.owner != owner || record.backend.0 != KIND)
-        {
-            return Err(conflict(
-                "worktree resource belongs to a different run owner",
-            ));
-        }
+        ledger.owned_records(owner)?;
         Ok(Self::from_config(WorktreeConfig {
             state_dir: root,
             source_repository: ledger.source()?,
         }))
     }
 
-    pub fn has_repository(&self) -> Result<bool> {
-        is_directory(&self.repository().directory)
+    /// Bound the changed file and symlink payloads of each checkpoint.
+    pub fn with_environment_delta_limits(mut self, limits: EnvironmentLimits) -> Self {
+        self.delta_limits = limits;
+        self
+    }
+
+    pub fn has_private_resources(&self) -> Result<bool> {
+        let root = &self.config.state_dir;
+        if is_directory(&self.repository().directory)? || is_directory(&root.join("environment"))? {
+            return Ok(true);
+        }
+        let ledger = Ledger::open_existing(root)?
+            .ok_or_else(|| conflict("worktree resource ledger is missing"))?;
+        Ok(ledger.cleanup_owner()?.is_some() || !ledger.list()?.is_empty())
     }
 
     pub fn temporary_directory(&self, instance: &ProviderInstanceId) -> Result<PathBuf> {
@@ -353,7 +363,7 @@ impl WorktreeProvider {
             .expect("worktree run directory")
     }
 
-    /// Remove private Git resources after the caller has locked the run for cleanup.
+    /// Remove private Git and environment resources after the caller has locked the run for cleanup.
     pub async fn cleanup_run(run_dir: &Path, owner: &str) -> Result<bool> {
         let root = run_dir.join("worktree");
         let owner = owner.to_owned();
@@ -490,7 +500,12 @@ impl WorktreeProvider {
         Ok(())
     }
 
-    fn provision(&self, ledger: &Ledger, mut record: Record) -> Result<ProviderInstance> {
+    fn provision(
+        &self,
+        ledger: &Ledger,
+        mut record: Record,
+        delta: Option<Id>,
+    ) -> Result<ProviderInstance> {
         if let Some(old) = correlated(ledger, &record)? {
             if old.resource != record.resource || old.commit != record.commit {
                 return Err(conflict("worktree request reused with different arguments"));
@@ -502,22 +517,33 @@ impl WorktreeProvider {
             .commit
             .clone()
             .ok_or_else(|| invalid("a root commit is required"))?;
-        if record.resource
-            == (Resource::Instance {
-                restored_from: None,
-            })
-            && !self.repository().has_ref(SOURCE_REF, &commit)?
+        let baseline = Baseline::open(&self.config.state_dir)?;
+        let baseline_id = baseline.as_ref().map(|b| b.id.clone());
+        if matches!(
+            record.resource,
+            Resource::Instance {
+                restored_from: None
+            }
+        ) {
+            if !self.repository().has_ref(SOURCE_REF, &commit)? {
+                self.repository()
+                    .import(&self.config.source_repository, &commit)?;
+            }
+            record.environment_baseline_id = baseline_id;
+        } else if record.environment_baseline_id != baseline_id
+            || (delta.is_some() && baseline.is_none())
         {
-            self.repository()
-                .import(&self.config.source_repository, &commit)?;
+            return Err(conflict(
+                "snapshot environment baseline is missing or changed",
+            ));
         }
         ledger.put(&record)?;
         let result = (|| {
             self.repository().publish(&record.git_ref(), &commit)?;
             self.repository()
                 .add_worktree(&self.workspace(record.id), &commit)?;
-            if let Some(baseline) = Baseline::open(&self.config.state_dir)? {
-                baseline.materialize(&self.workspace(record.id))?;
+            if let Some(baseline) = baseline {
+                baseline.restore(&self.config.state_dir, &self.workspace(record.id), delta)?;
             }
             ensure_directory(&self.scratch(record.id))?;
             ensure_directory(&self.scratch(record.id).join("tmp"))?;
@@ -568,15 +594,25 @@ impl WorktreeProvider {
             self.verify_ready(&old)?;
             return Ok(self.snapshot(&old, branch.id));
         }
+        let state = &self.config.state_dir;
+        let baseline = Baseline::open(state)?;
+        if baseline.as_ref().map(|b| &b.id) != branch.environment_baseline_id.as_ref() {
+            return Err(conflict(
+                "worktree environment baseline is missing or changed",
+            ));
+        }
+        // Reserve the snapshot's own UUID before writing any staging files.
+        // A crash on either side of the rename is recoverable with this record.
+        record.environment_baseline_id = branch.environment_baseline_id;
+        record.environment_delta_id = baseline.as_ref().map(|_| record.id);
         ledger.put(&record)?;
-        let scratch = self.config.state_dir.join("scratch");
+        let scratch = state.join("scratch");
         let result = (|| {
             let parent = branch
                 .commit
                 .as_deref()
                 .ok_or_else(|| conflict("missing worktree commit"))?;
             let index = scratch.join(format!("{}.index", record.id));
-            let baseline = Baseline::open(&self.config.state_dir)?;
             let (commit, _) = self.repository().commit(
                 &self.workspace(branch.id),
                 &index,
@@ -584,6 +620,22 @@ impl WorktreeProvider {
                 git::SnapshotInput::Candidate(baseline.as_ref().map(|b| &b.roots)),
             )?;
             git::remove_index(&scratch, &record.id)?;
+            if let Some(baseline) = baseline {
+                let secrets = self.environment_secrets.lock().unwrap();
+                let values = if secrets.0 == baseline.id {
+                    secrets.1.as_slice()
+                } else {
+                    &[]
+                };
+                record.environment_delta_id = baseline.capture_delta(
+                    state,
+                    &self.workspace(branch.id),
+                    record.id,
+                    &commit,
+                    self.delta_limits,
+                    values,
+                )?;
+            }
             record.commit = Some(commit.clone());
             ledger.put(&record)?;
             self.repository().publish(&record.git_ref(), &commit)?;
@@ -633,9 +685,7 @@ fn retire(
 ) -> Result<()> {
     let scratch = root.join("scratch").join(record.id.to_string());
     let repository = repository(root);
-    if !is_directory(&repository.directory)? {
-        return Err(conflict("private worktree repository is missing"));
-    }
+    let has_repository = is_directory(&repository.directory)?;
     let _lease = if is_instance(&record) && is_directory(&scratch)? {
         Some(idle_lease(&scratch, operation)?)
     } else {
@@ -643,7 +693,11 @@ fn retire(
     };
     let workspace = root.join("worktrees").join(record.id.to_string());
     let registration = if is_instance(&record) {
-        let registration = repository.worktree_registration(&workspace)?;
+        let registration = if has_repository {
+            repository.worktree_registration(&workspace)?
+        } else {
+            None
+        };
         if is_directory(&workspace)? && registration.is_none() {
             return Err(conflict(
                 "worktree directory has no matching private Git registration",
@@ -655,7 +709,7 @@ fn retire(
     };
     record.phase = Phase::Deleting;
     ledger.put(&record)?;
-    if let Some(commit) = record.commit.as_deref() {
+    if let Some(commit) = record.commit.as_deref().filter(|_| has_repository) {
         repository.retire(&record.git_ref(), commit)?;
     }
     if let Some(registration) = registration {
@@ -668,22 +722,28 @@ fn retire(
         remove_directory(&scratch)?;
     }
     git::remove_index(&root.join("scratch"), &record.id)?;
+    if let Some(id) = record.environment_delta_id {
+        if is_instance(&record) || id != record.id {
+            return Err(conflict("environment delta does not belong to snapshot"));
+        }
+        environment::remove_delta(root, id)?;
+    }
     ledger.remove(record.id)
 }
 
 fn cleanup(root: &Path, ledger: &Ledger, owner: &str) -> Result<bool> {
-    for record in ledger.list()? {
-        if record.owner != owner || record.backend.0 != KIND {
-            return Err(conflict(
-                "worktree resource belongs to a different run owner",
-            ));
-        }
+    let records = ledger.owned_records(owner)?;
+    // Retain the run cleanup intent even after the last snapshot is gone.
+    ledger.set_cleanup_owner(Some(owner))?;
+    for record in records {
         retire(root, ledger, record, None)?;
     }
     let directory = repository(root).directory;
-    let removed = is_directory(&directory)?;
-    remove_directory(&root.join("environment"))?;
+    let environment = root.join("environment");
+    let removed = is_directory(&directory)? || is_directory(&environment)?;
+    remove_directory(&environment)?;
     remove_directory(&directory)?;
+    ledger.set_cleanup_owner(None)?;
     Ok(removed)
 }
 
@@ -715,7 +775,7 @@ impl ProviderLifecycle for WorktreeProvider {
                 },
                 Some(commit),
             );
-            provider.provision(ledger, record)
+            provider.provision(ledger, record, None)
         })
         .await
     }
@@ -734,7 +794,7 @@ impl ProviderLifecycle for WorktreeProvider {
                 return Err(conflict("snapshot belongs to a different owner"));
             }
             provider.verify_ready(&source)?;
-            let branch = new_record(
+            let mut branch = new_record(
                 request.backend_id,
                 request.owner_ref,
                 request.correlation,
@@ -743,7 +803,8 @@ impl ProviderLifecycle for WorktreeProvider {
                 },
                 source.commit,
             );
-            provider.provision(ledger, branch)
+            branch.environment_baseline_id = source.environment_baseline_id;
+            provider.provision(ledger, branch, source.environment_delta_id)
         })
         .await
     }
@@ -931,6 +992,8 @@ fn new_record(
         resource,
         phase: Phase::Creating,
         commit,
+        environment_baseline_id: None,
+        environment_delta_id: None,
         created_at_ms: now_ms(),
     }
 }

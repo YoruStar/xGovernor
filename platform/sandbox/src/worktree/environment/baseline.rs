@@ -1,8 +1,8 @@
 //! A run owns one immutable copy of the admitted tree, outside Git.
 
 use super::{
-    check_git, content::Scanner, directory, enumerate, open_file, require_spelling,
-    source_directory, validate_roots, EnvironmentLimits, EnvironmentRoots,
+    check_git, content::Scanner, directory, enumerate, locate_root, open_file, require_spelling,
+    source_directory, validate_roots, EnvironmentLimits, EnvironmentRoots, RootLocation,
 };
 use crate::worktree::{
     conflict, invalid, io, is_directory, remove_directory, repository, Result, SOURCE_REF,
@@ -11,24 +11,24 @@ use rustix::fs::{mkdirat, openat, statat, symlinkat, AtFlags, Mode, OFlags, Stat
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
-struct Entry {
+pub(super) struct Entry {
     mode: u32,
     #[serde(flatten)]
-    kind: Kind,
+    pub(super) kind: Kind,
     #[serde(skip)]
     original: Stamp,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum Kind {
+pub(super) enum Kind {
     Directory,
     File {
         bytes: u64,
@@ -39,6 +39,18 @@ enum Kind {
         bytes: u64,
         sha256: String,
     },
+}
+
+impl Entry {
+    // Branches receive writable copies, even for read-only installations.
+    pub(super) fn branch_mode(&self) -> u32 {
+        self.mode & 0o777
+            | match self.kind {
+                Kind::Directory => 0o700,
+                Kind::File { .. } => 0o600,
+                Kind::Symlink { .. } => 0,
+            }
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -126,6 +138,7 @@ pub struct Pending {
     env: PathBuf,
     pub roots: EnvironmentRoots,
     capture: Capture,
+    requires_secrets: bool,
     committed: bool,
 }
 
@@ -153,8 +166,8 @@ impl Pending {
             .open(self.env.join("manifest"))
             .map_err(io)?;
         let mut writer = BufWriter::new(file);
-        // Checkpoints need only the first record, independent of asset count.
-        serde_json::to_writer(&mut writer, &(commit, &self.roots)).map_err(io)?;
+        serde_json::to_writer(&mut writer, &(commit, &self.roots, self.requires_secrets))
+            .map_err(io)?;
         writer.write_all(b"\n").map_err(io)?;
         serde_json::to_writer(&mut writer, &self.capture.entries).map_err(io)?;
         writer.flush().map_err(io)?;
@@ -182,9 +195,11 @@ impl Pending {
 }
 
 pub struct Baseline {
+    pub id: String,
+    pub(super) requires_secrets: bool,
     pub roots: EnvironmentRoots,
     dir: File,
-    manifest: BufReader<File>,
+    pub(super) manifest: BufReader<File>,
 }
 
 impl Baseline {
@@ -208,6 +223,7 @@ impl Baseline {
             },
             env,
             roots,
+            requires_secrets: secrets.iter().any(|s| !s.is_empty()),
             committed: false,
         };
         let capture = &mut pending.capture;
@@ -255,7 +271,8 @@ impl Baseline {
         let mut manifest = BufReader::new(file);
         let mut header = String::new();
         manifest.read_line(&mut header).map_err(io)?;
-        let (commit, paths): (String, Vec<String>) = serde_json::from_str(&header).map_err(io)?;
+        let (commit, paths, requires_secrets): (String, Vec<String>, bool) =
+            serde_json::from_str(&header).map_err(io)?;
         if commit != source {
             return Ok(None);
         }
@@ -264,21 +281,21 @@ impl Baseline {
             return Err(invalid("missing frozen environment roots"));
         }
         Ok(Some(Self {
+            id: commit,
+            requires_secrets,
             roots,
             dir,
             manifest,
         }))
     }
 
-    pub fn materialize(self, workspace: &Path) -> Result<()> {
-        self.materialize_with(workspace, reflink)
-    }
-
     pub fn materialize_with(
         self,
         workspace: &Path,
+        removed: &BTreeSet<PathBuf>,
         clone: fn(&File, &File) -> rustix::io::Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
+        let mut links = Vec::new();
         let entries: BTreeMap<PathBuf, Entry> =
             serde_json::from_reader(self.manifest).map_err(io)?;
         let source = directory(&self.dir, Path::new("baseline"))?;
@@ -287,23 +304,29 @@ impl Baseline {
             if !matches!(entries.get(root).map(|e| &e.kind), Some(Kind::Directory)) {
                 return Err(invalid("missing environment root in manifest"));
             }
+            // Git may have replaced an ancestor with a regular file, but a
+            // redirected parent or an occupied root is never safe to restore.
+            if removed.contains(root)
+                && !matches!(locate_root(workspace, root)?, RootLocation::Absent)
+            {
+                return Err(invalid(
+                    "unexpected checkout entry at removed environment root",
+                ));
+            }
         }
         // Path ordering visits parents first. Only ancestors above an asset
         // root may be shared with the Git checkout.
         for (path, entry) in entries {
-            if !path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-                || !path.ancestors().any(|p| self.roots.contains(p))
-            {
-                return Err(invalid("invalid environment manifest path"));
+            self.roots.validate_entry(&path)?;
+            if removed.contains(&path) {
+                continue;
             }
             let parent = path.parent().unwrap();
             let name = path.file_name().unwrap();
             let dest = descend(&destination, parent, self.roots.contains(&path))?;
             // Give the branch owner write access, keeping executable bits but
             // never transferring set-id or other special permissions.
-            let mode = entry.mode & 0o777;
+            let mode = entry.branch_mode();
             match entry.kind {
                 Kind::Directory => {
                     mkdirat(&dest, name, Mode::RWXU).map_err(io)?;
@@ -311,40 +334,53 @@ impl Baseline {
                         require_spelling(&dest, name)?;
                     }
                     directory(&dest, Path::new(name))?
-                        .set_permissions(Permissions::from_mode(mode | 0o700))
+                        .set_permissions(Permissions::from_mode(mode))
                         .map_err(io)?;
                 }
                 Kind::File { bytes, .. } => {
                     let src = descend(&source, parent, false)?;
                     let input = open_file(src, Path::new(name))?;
-                    let output = File::from(
-                        openat(
-                            dest,
-                            name,
-                            OFlags::WRONLY
-                                | OFlags::CREATE
-                                | OFlags::EXCL
-                                | OFlags::NOFOLLOW
-                                | OFlags::CLOEXEC,
-                            Mode::RUSR | Mode::WUSR,
-                        )
-                        .map_err(io)?,
-                    );
+                    let output = create_file(&dest, Path::new(name))?;
                     duplicate(&input, &output, bytes, clone)?;
                     output
-                        .set_permissions(Permissions::from_mode(mode | 0o600))
+                        .set_permissions(Permissions::from_mode(mode))
                         .map_err(io)?;
                 }
                 Kind::Symlink { target, .. } => {
-                    symlinkat(target.as_str(), dest, name).map_err(io)?
+                    symlinkat(target.as_str(), dest, name).map_err(io)?;
+                    links.push(path);
                 }
             }
+        }
+        Ok(links)
+    }
+}
+
+impl EnvironmentRoots {
+    pub(super) fn validate_entry(&self, path: &Path) -> Result<()> {
+        if !path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+            || !path.ancestors().any(|p| self.contains(p))
+        {
+            return Err(invalid("invalid environment manifest path"));
         }
         Ok(())
     }
 }
 
-fn descend(anchor: &File, path: &Path, create: bool) -> Result<File> {
+pub(super) fn create_file(parent: &File, name: &Path) -> Result<File> {
+    openat(
+        parent,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map(File::from)
+    .map_err(io)
+}
+
+pub(super) fn descend(anchor: &File, path: &Path, create: bool) -> Result<File> {
     let mut dir = anchor.try_clone().map_err(io)?;
     for part in path {
         if create {
@@ -360,16 +396,16 @@ fn descend(anchor: &File, path: &Path, create: bool) -> Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn reflink(output: &File, input: &File) -> rustix::io::Result<()> {
+pub(super) fn reflink(output: &File, input: &File) -> rustix::io::Result<()> {
     rustix::fs::ioctl_ficlone(output, input)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn reflink(_: &File, _: &File) -> rustix::io::Result<()> {
+pub(super) fn reflink(_: &File, _: &File) -> rustix::io::Result<()> {
     Err(Errno::NOTSUP)
 }
 
-fn duplicate(
+pub(super) fn duplicate(
     input: &File,
     mut output: &File,
     bytes: u64,

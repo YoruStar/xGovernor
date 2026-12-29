@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 
 mod baseline;
 mod content;
+mod delta;
 
 pub(super) use baseline::Baseline;
+pub(super) use delta::remove_delta;
 
 /// Limits count regular files and link targets, across all declared roots.
 #[derive(Default, Clone, Copy)]
@@ -41,20 +43,7 @@ impl EnvironmentRoots {
     // checkpoint walker while the frozen spelling still resolves.
     pub(super) fn check_candidate(&self, workspace: &Path) -> Result<()> {
         for root in &self.0 {
-            let mut parent = directory(rustix::fs::CWD, workspace)?;
-            let mut parts = root.iter().peekable();
-            while let Some(name) = parts.next() {
-                let stat = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) => stat,
-                    Err(rustix::io::Errno::NOENT) => break,
-                    Err(error) => return Err(io(error)),
-                };
-                require_spelling(&parent, name)?;
-                if parts.peek().is_none() || !FileType::from_raw_mode(stat.st_mode).is_dir() {
-                    break;
-                }
-                parent = directory(&parent, Path::new(name))?;
-            }
+            locate_root(workspace, root)?;
         }
         Ok(())
     }
@@ -104,6 +93,36 @@ impl EnvironmentRoots {
         }
         Ok(())
     }
+}
+
+enum RootLocation {
+    Present(File),
+    Absent,
+    Redirected,
+}
+
+// A missing or replaced ancestor hides the root. Never follow a link
+// in its place, even to determine whether the old assets still exist.
+fn locate_root(workspace: &Path, root: &Path) -> Result<RootLocation> {
+    let mut parent = directory(rustix::fs::CWD, workspace)?;
+    let mut parts = root.iter().peekable();
+    while let Some(name) = parts.next() {
+        let stat = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(RootLocation::Absent),
+            Err(error) => return Err(io(error)),
+        };
+        require_spelling(&parent, name)?;
+        if parts.peek().is_none() {
+            return Ok(RootLocation::Present(parent));
+        }
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => return Ok(RootLocation::Absent),
+            FileType::Directory => parent = directory(&parent, Path::new(name))?,
+            _ => return Ok(RootLocation::Redirected),
+        }
+    }
+    Err(invalid("empty environment root"))
 }
 
 #[derive(Debug)]
