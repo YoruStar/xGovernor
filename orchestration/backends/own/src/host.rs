@@ -187,6 +187,7 @@ impl OwnBackend {
                         return Err(error(ErrorCode::InvalidParams, "HTTPS repository and immutable Git commit required").into());
                     }
                     let mut options = json!({});
+                    let mut source_index = None;
                     match b.0.environment {
                         Environment::E2b => {
                             let template = match &request.root.environment {
@@ -204,8 +205,9 @@ impl OwnBackend {
                         Environment::Worktree => {
                             let source = b.0.worktree.as_ref().expect("worktree source");
                             let start = if Path::new(repository).is_absolute() {
-                                source.provider.snapshot_checkout(commit.clone()).await
-                                    .map_err(internal)?
+                                let (start, index) = source.provider.snapshot_checkout(commit.clone()).await.map_err(internal)?;
+                                source_index = Some(index);
+                                start
                             } else {
                                 commit.clone()
                             };
@@ -216,16 +218,18 @@ impl OwnBackend {
                         &branch, &request.root.working_directory, options, b.0.llm.clone(), deadline,
                     ).await?;
                     if b.0.worktree.is_none() {
-                    // An offline template contains the repository and dependencies.
-                    // Missing objects fail offline; only an admitted online root may fetch.
-                    let backend = b.0.manager.backend_for(&branch).map_err(internal)?;
-                    let script = r#"import os,shutil,subprocess,sys
-repo,commit,online=sys.argv[1:]
+                        // Only an admitted online root may fetch missing objects.
+                        let backend = b.0.manager.backend_for(&branch).map_err(internal)?;
+                        let script = concat!(include_str!("../../../tasks/common/workspace_paths.py"), r#"
+import shutil,sys
+repo,commit,online=sys.argv[1:4]
+options=json.loads(read_policy_input(*sys.argv[4:]))
 def git(*args): return subprocess.run(['git',*args],capture_output=True)
 if git('cat-file','-e',commit+'^{commit}').returncode:
  if online!='true' or git('fetch','--no-tags',repo,commit).returncode: raise SystemExit(2)
 if git('checkout','--detach','--force',commit).returncode: raise SystemExit(3)
 if git('rev-parse','HEAD').stdout.decode().strip().lower()!=commit.lower(): raise SystemExit(4)
+print(json.dumps(freeze_policy(options)))
 def fail(error): raise error
 for parent, dirs, files in os.walk('.', onerror=fail):
  if '.git' in dirs:
@@ -235,9 +239,30 @@ for parent, dirs, files in os.walk('.', onerror=fail):
   else: shutil.rmtree(path)
  if '.git' in files: os.unlink(os.path.join(parent,'.git'))
 
-"#;
-                    let result = backend.exec().exec(OperationExecRequest { command: "python3".into(), args: vec!["-c".into(), script.into(), repository.clone(), commit.clone(), (b.0.policy == NetworkPolicy::AllowInternet).to_string()], cwd: Some(BackendPath(request.root.working_directory.clone())), timeout_ms: request.context.call.timeout_ms, ..Default::default() }).await.map_err(internal)?;
-                    if result.exit_code != Some(0) || result.timed_out { return Err(error(ErrorCode::InvalidParams, "environment Git commit preparation failed").into()); }
+"#);
+                        let input = b.policy_input(&branch, &backend, b.artifact_options().into_bytes()).await?;
+                        let result = input.exec(backend.as_ref(), OperationExecRequest {
+                            command: "python3".into(),
+                            args: vec![
+                                "-I".into(), "-B".into(), "-c".into(), script.into(),
+                                repository.clone(), commit.clone(),
+                                (b.0.policy == NetworkPolicy::AllowInternet).to_string(),
+                            ],
+                            cwd: Some(BackendPath(request.root.working_directory.clone())),
+                            timeout_ms: request.context.call.timeout_ms,
+                            ..Default::default()
+                        }).await?;
+                        if result.exit_code != Some(0) || result.timed_out {
+                            return Err(error(ErrorCode::InvalidParams, "environment Git commit preparation failed").into());
+                        }
+                        let policy: String = serde_json::from_slice(&result.stdout).map_err(internal)?;
+                        b.0.store.insert("artifact_policy", "run", &policy)?;
+                    } else {
+                        let (tracked, repositories) = match &source_index {
+                            Some(index) => (Some(index.tracked.as_slice()), index.repositories.as_slice()),
+                            None => (None, &[][..]),
+                        };
+                        b.freeze_artifact_policy(&branch, deadline, tracked, repositories).await?;
                     }
                 }
             }
@@ -444,6 +469,9 @@ for parent, dirs, files in os.walk('.', onerror=fail):
         }
         let mut remaining = self.remaining_resources().await?;
         remaining.extend(retained());
+        if cleanup_confirmed && remaining.is_empty() {
+            self.0.store.remove("artifact_policy", "run")?;
+        }
         if self.0.environment == Environment::Worktree && !cleanup_confirmed && remaining.is_empty()
         {
             remaining.push(ResourceIdentity {
@@ -529,33 +557,39 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             _ => Err(internal("invalid export result")),
         }
     }
+    pub(super) async fn worktree_temporary(&self, branch: &str) -> BackendResult<LocalTemporary> {
+        let source = self
+            .0
+            .worktree
+            .as_ref()
+            .ok_or_else(|| internal("worktree required"))?;
+        let instance = self
+            .0
+            .manager
+            .recorded_instance(branch)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| internal("worktree instance is missing"))?;
+        let directory = source
+            .provider
+            .temporary_directory(&instance.instance_id)
+            .map_err(internal)?;
+        let command_dir = source
+            .provider
+            .command_temporary_directory(&instance.instance_id)
+            .map_err(internal)?;
+        let name = format!("workspace-{}", id());
+        LocalTemporary::new(directory.join(&name), command_dir.join(name))
+    }
+
     async fn export_tar(
         &self,
         branch: &str,
         request: &ExportWorkspaceRequest,
     ) -> BackendResult<WorkspaceExported> {
         let backend = self.0.manager.backend_for(branch).map_err(internal)?;
-        let archive = if let Some(source) = &self.0.worktree {
-            let instance = self
-                .0
-                .manager
-                .recorded_instance(branch)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| internal("worktree archive instance is missing"))?;
-            let directory = source
-                .provider
-                .temporary_directory(&instance.instance_id)
-                .map_err(internal)?;
-            let command_dir = source
-                .provider
-                .command_temporary_directory(&instance.instance_id)
-                .map_err(internal)?;
-            let name = format!("workspace-{}.tar", id());
-            Some(LocalArchive::new(
-                directory.join(&name),
-                command_dir.join(name),
-            )?)
+        let archive = if self.0.worktree.is_some() {
+            Some(self.worktree_temporary(branch).await?)
         } else {
             None
         };
@@ -564,34 +598,34 @@ for parent, dirs, files in os.walk('.', onerror=fail):
             "\n",
             include_str!("workspace_tar.py"),
         );
-        let result = backend
-            .exec()
-            .exec(OperationExecRequest {
-                command: "python3".into(),
-                args: [
-                    "-I".into(),
-                    "-B".into(),
-                    "-c".into(),
-                    script.into(),
-                    request
-                        .max_bytes
-                        .map(|limit| limit.to_string())
-                        .unwrap_or_default(),
-                    request.include_vcs_metadata.to_string(),
-                ]
-                .into_iter()
-                .chain(
-                    archive
-                        .as_ref()
-                        .map(|archive| archive.command_path.to_string_lossy().into_owned()),
-                )
-                .collect(),
-                cwd: Some(backend.paths().workspace_root().clone()),
-                timeout_ms: request.context.call.timeout_ms,
-                ..Default::default()
-            })
-            .await
-            .map_err(internal)?;
+        let input = self
+            .policy_input(branch, &backend, self.artifact_policy()?.into_bytes())
+            .await?;
+        let result = input
+            .exec(
+                backend.as_ref(),
+                OperationExecRequest {
+                    command: "python3".into(),
+                    args: vec![
+                        "-I".into(),
+                        "-B".into(),
+                        "-c".into(),
+                        script.into(),
+                        request
+                            .max_bytes
+                            .map(|limit| limit.to_string())
+                            .unwrap_or_default(),
+                        archive
+                            .as_ref()
+                            .map(|archive| archive.command_path.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    ],
+                    cwd: Some(backend.paths().workspace_root().clone()),
+                    timeout_ms: request.context.call.timeout_ms,
+                    ..Default::default()
+                },
+            )
+            .await?;
         if result.exit_code == Some(42) {
             return Err(error(
                 ErrorCode::ExportTooLarge,
@@ -675,13 +709,13 @@ for parent, dirs, files in os.walk('.', onerror=fail):
     }
 }
 
-struct LocalArchive {
-    command_path: std::path::PathBuf,
+pub(super) struct LocalTemporary {
+    pub(super) command_path: std::path::PathBuf,
     path: std::path::PathBuf,
-    file: std::fs::File,
+    pub(super) file: std::fs::File,
 }
 
-impl LocalArchive {
+impl LocalTemporary {
     fn new(path: std::path::PathBuf, command_path: std::path::PathBuf) -> BackendResult<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
@@ -699,7 +733,7 @@ impl LocalArchive {
     }
 }
 
-impl Drop for LocalArchive {
+impl Drop for LocalTemporary {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }

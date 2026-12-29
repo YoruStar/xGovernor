@@ -34,7 +34,8 @@ def config_schema(path, name):
             if field["$ref"] != f'{common["$id"]}#/$defs/{key}':
                 raise ValueError(f"unknown schema reference: {key}")
             schema["properties"][key] = definitions[key] | {k: v for k, v in field.items() if k != "$ref"}
-    schema["$defs"] = {"roleSetting": definitions["roleSetting"], "roleName": {"enum": spec["roles"]}}
+    schema["$defs"] = {"artifactPath": definitions["artifactPath"], "roleSetting": definitions["roleSetting"],
+                       "roleName": {"enum": spec["roles"]}}
     _require_local_references(schema)
     return schema
 

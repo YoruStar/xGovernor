@@ -68,6 +68,9 @@ pub struct Manifest {
     pub warnings: Vec<Notice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uninitialized_submodules: Vec<String>,
+    /// Nested Git roots, retained even though packages omit repository metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repository_roots: Vec<String>,
 }
 
 /// Persist this only after displaying the complete manifest and obtaining consent.
@@ -216,6 +219,7 @@ fn pack(
     let mut excluded = Vec::new();
     let mut warnings = Vec::new();
     let mut uninitialized_submodules = Vec::new();
+    let mut repository_roots = Vec::new();
     let mut content_bytes = 0;
     let mut builder = tar::Builder::new(BoundedArchive(Vec::new(), limits.archive_max_bytes));
     root.recheck()?;
@@ -248,6 +252,7 @@ fn pack(
                     });
                 }
             }
+            Entry::Repository => repository_roots.push(path.clone()),
             Entry::UninitializedSubmodule => uninitialized_submodules.push(path.clone()),
             Entry::Excluded(reason) => excluded.push(Notice {
                 path: path.clone(),
@@ -272,6 +277,7 @@ fn pack(
         excluded,
         warnings,
         uninitialized_submodules,
+        repository_roots,
     };
     Ok(PreparedPack {
         root,
@@ -310,6 +316,7 @@ enum Entry {
     File { record: FileRecord, stamp: Stamp },
     Excluded(Reason),
     UninitializedSubmodule,
+    Repository,
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -336,6 +343,12 @@ fn inventory(root: &Root, limits: WorkspaceLimits) -> Result<BTreeMap<String, En
         .uninitialized
         .into_iter()
         .map(|path| (path, Entry::UninitializedSubmodule))
+        .chain(
+            names
+                .repositories
+                .into_iter()
+                .map(|path| (path, Entry::Repository)),
+        )
         .collect();
     let (mut count, mut total) = (0, 0);
     root.recheck()?;
@@ -565,6 +578,13 @@ pub fn validate_with_limits(
                 .content_max_bytes
                 .is_none_or(|limit| manifest.content_bytes <= limit),
         "manifest limits exceeded"
+    );
+    ensure!(
+        manifest
+            .repository_roots
+            .iter()
+            .all(|path| safe_path(path) && !sensitive(path)),
+        "unsafe repository root"
     );
     let expected: BTreeMap<_, _> = manifest
         .files

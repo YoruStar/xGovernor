@@ -16,9 +16,11 @@ Agent 回合与命令执行先返回回执，随后按序发送 `host.job.*` 通
 
 `RenewRunLease` 在置备根节点前建立租约，并按正数 `ttl_ms` 周期性续期。每次续期使用新的幂等键；重试旧键返回其原始过期时间。租约过期后，后端独立停止作业并回收全部运行资源。`ReclaimRun` 在释放前等待在途作业停止，返回 `complete`、`unknown` 或 `failed`；`unknown` 和 `failed` 会保留资源标识，`complete` 则无残留。已导出到运行目录的产物在回收后继续保留。不支持租约的后端不声明 `RenewRunLease`；准入阶段核对运行需求，绝不静默忽略必需的租约。trait 默认实现将这些新增能力显式拒绝为 `Unsupported`。
 
-`ExportWorkspace` 接受归属本次运行的快照或分支、经管理器授权的运行目录、相对目标路径和字节上限，写出一致且完整的 tar 归档（包含已跟踪文件与新增文件，默认排除 `.git`，传入 `include_vcs_metadata` 时显式包含仓库元数据）。路径必须停留在运行目录内且不得通过符号链接逃逸，发布须原子完成且不得覆盖其他操作的目标文件。返回归档大小、普通文件数量和小写 SHA-256。超出归档上限时返回 `ExportTooLarge`（线协议为 invalid params，`data.code=export_too_large`），且不留下残缺目标文件。既有 `diff` 继续负责提供补丁。
+`ExportWorkspace` 接受归属本次运行的快照或分支、经管理器授权的运行目录、相对目标路径和字节上限，写出一致且完整的 tar 归档（按任务的产品路径规则归档，始终排除 `.git`）。路径必须停留在运行目录内且不得通过符号链接逃逸，发布须原子完成且不得覆盖其他操作的目标文件。返回归档大小、普通文件数量和小写 SHA-256。超出归档上限时返回 `ExportTooLarge`（线协议为 invalid params，`data.code=export_too_large`），且不留下残缺目标文件。
 
 以上四项入口均采用变更上下文，遵循既有幂等性、超时、归属校验与结果未知对账规则。其方法标识分别为 `host.prepare_root`、`host.renew_run_lease`、`host.reclaim_run` 和 `host.export_workspace`；带类型的成功对账结果包含在 `MutationResult` 中，且不改变已有方法的行为。
+
+`host.diff` 返回产品补丁。`host.inspect` 的 `product_files` 视图要求 `inspect` 和 `file_read` 能力，返回的 `content` 是 JSON 字符串数组，列出相对于工作区根目录的普通产品文件路径。二者与归档使用相同的[产物路径配置](../../docs/configuration.md#产物路径)，候选不能重新指定规则。
 
 算法线协议使用 `rpc::WireCapability`（含 `job_progress`），后端能力声明使用 `execution::Capability`。仅宿主使用的根节点、租约、回收和导出能力绝不进入算法握手。仅当宿主实际推送进度时才声明 `job_progress`，其载荷与算法注册表的用量和批次统计保持一致；输出增量要求流名称非空。后端取消状态区分 `cancelling`、`stopped`、`completed` 和 `failed`；线协议将 `stopped` 映射为 `failed`（已确认取消），对已先期完成的作业保留 `completed`，且绝不发送 `stopped`。
 

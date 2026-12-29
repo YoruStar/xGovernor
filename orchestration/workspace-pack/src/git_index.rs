@@ -26,6 +26,7 @@ pub(super) fn snapshot(root: &Root, limits: WorkspaceLimits) -> Result<(TempDir,
 pub(super) struct Inventory {
     pub(super) files: BTreeSet<String>,
     pub(super) uninitialized: BTreeSet<String>,
+    pub(super) repositories: BTreeSet<String>,
 }
 
 fn collect(
@@ -82,6 +83,12 @@ fn collect(
         }
     }
     for child in children {
+        inventory.repositories.insert(
+            child
+                .to_str()
+                .context("non-UTF-8 repository root")?
+                .to_owned(),
+        );
         collect(root, &child, view, budget, limits, inventory)?;
     }
     Ok(())

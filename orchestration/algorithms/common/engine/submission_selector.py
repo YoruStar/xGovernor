@@ -45,7 +45,7 @@ def _read_artifact(node, task, host, base_state_id, *, emit=None, check=None) ->
         idempotency_key=f"selector:{node.node_id}:artifact-release", emit=emit, check=check,
     ):
         patch = host.diff(branch_id, base_state_id, timeout_ms=limits.host_operation_ms())
-        return task_patch(task.spec, patch)
+        return task_patch(task.spec, patch, prefiltered=True)
 
 
 def candidate_rank(node: Candidate) -> tuple[int, bool, int]:

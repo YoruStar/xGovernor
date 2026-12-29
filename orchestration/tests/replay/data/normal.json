@@ -228,7 +228,6 @@
       "method": "export_workspace",
       "request": {
         "idempotency_key": "manager-export",
-        "include_vcs_metadata": false,
         "max_bytes": 268435456,
         "path": "workspace.tar",
         "plugin_id": "replay-sample",

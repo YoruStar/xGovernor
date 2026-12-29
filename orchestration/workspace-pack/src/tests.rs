@@ -162,5 +162,6 @@ fn packages_checked_out_submodules_under_the_same_path_rules() -> Result<()> {
         .keys()
         .any(|path| path.ends_with("/.git") || path.ends_with("/ignored.txt")));
     assert!(manifest.uninitialized_submodules.is_empty());
+    assert_eq!(manifest.repository_roots, ["vendor", "vendor/leaf"]);
     Ok(())
 }

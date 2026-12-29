@@ -5,14 +5,17 @@ use tokio::{
     process::Command as ChildCommand,
 };
 
+pub(super) const KEY: &str = "XGOVERNOR_E2B_FIXTURE_KEY";
 pub(super) const ADDRESS: &str = "XGOVERNOR_E2B_FIXTURE_ADDRESS";
 pub(super) const JOURNAL_ROOT: &str = "XGOVERNOR_E2B_FIXTURE_ROOT";
 
 // Give only the test subprocess a loopback proxy for synthetic envd hostnames.
 pub(super) async fn run(test: &str, fixture_source: &str, timeout: Duration) {
+    let key = id();
     let mut fixture = ChildCommand::new("python3")
         .args(["-I", "-B", "-c", fixture_source])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_diff.py"))
+        .env(KEY, &key)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -30,6 +33,7 @@ pub(super) async fn run(test: &str, fixture_source: &str, timeout: Duration) {
         timeout,
         ChildCommand::new(std::env::current_exe().unwrap())
             .args(["--exact", test])
+            .env(KEY, &key)
             .env(ADDRESS, &address)
             .env(JOURNAL_ROOT, &root)
             .env("HTTP_PROXY", &address)

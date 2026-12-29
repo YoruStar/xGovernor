@@ -6,13 +6,30 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuntimeError {
-    InvalidRequest { code: String, message: String },
-    NotFound { runtime_id: String },
-    Conflict { code: String, message: String },
-    UnsupportedCapability { capability: String },
-    WorkerUnavailable { message: String, retryable: bool },
-    StateCorrupt { message: String },
-    Internal { message: String },
+    InvalidRequest {
+        code: String,
+        message: String,
+    },
+    NotFound {
+        runtime_id: String,
+    },
+    Conflict {
+        code: String,
+        message: String,
+    },
+    UnsupportedCapability {
+        capability: String,
+    },
+    WorkerUnavailable {
+        message: String,
+        retryable: bool,
+    },
+    StateCorrupt {
+        message: String,
+    },
+    Internal {
+        message: String,
+    },
     #[serde(skip)]
     DeadlineExceeded {
         message: String,

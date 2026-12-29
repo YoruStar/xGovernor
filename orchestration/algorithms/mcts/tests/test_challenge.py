@@ -107,13 +107,16 @@ class RunChallengeTests(unittest.TestCase):
         host = executor.host
         host.fork.side_effect = [{"branch_id": "a"}, OSError("fork failed"),
                                  {"branch_id": "b"}, OSError("fork failed")]
-        host.diff.side_effect = ["", ProtocolError("rejected", method="host.diff", code=-32603)]
+        private = "--- /dev/null\n+++ b/.xgovernor/verify.sh\n@@ -0,0 +1 @@\n+private\n"
+        host.diff.side_effect = [private, ProtocolError("rejected", method="host.diff", code=-32603)]
         for batch in (1, 2):
             strategy.run_challenge(executor, batch)
         for op, count in ((host.fork, 4), (host.release, 2)):
             self.assertEqual(len({c.kwargs["idempotency_key"] for c in op.call_args_list}), count)
         first, second = [c.args[1] for c in strategy._sync_author.call_args_list]
-        self.assertNotEqual(first, second)
+        self.assertIn("(no product change)", first)
+        self.assertNotIn("verify.sh", first)
+        self.assertIn("(evidence unavailable: diff failed)", second)
         self.assertEqual(executor.emit.call_count, 3)
 
     def test_evidence_stops_on_cancellation_or_transport_and_protocol_errors(self):

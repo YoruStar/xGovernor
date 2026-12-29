@@ -739,7 +739,7 @@ class BenchmarkStrategy:
                     child.branch_id, self.search_root_state_id, timeout_ms=executor.operation_timeout_ms(),
                 )
             oracle = excluded_oracle(self.task.spec) or self.task.spec.oracle_rel_path
-            if not filter_workspace_patch(patch, oracle=oracle):
+            if not filter_workspace_patch(patch, oracle=oracle, prefiltered=True):
                 raise ExpansionFailed(f"Solver stopped with {child.stop_reason} without a product change")
         remaining = executor.operation_timeout_ms()
         if not self.oracle_ready.wait(timeout=None if remaining is None else remaining / 1000):

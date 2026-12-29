@@ -138,7 +138,16 @@ impl OwnBackend {
                     return Err(MutationFailure::Definite(failure));
                 }
                 let snapshot = b
-                    .capture_prepared_root(&branch, b.save_snapshot(&branch))
+                    .capture_prepared_root(&branch, async {
+                        b.freeze_artifact_policy(
+                            &branch,
+                            deadline,
+                            None,
+                            &manifest.repository_roots,
+                        )
+                        .await?;
+                        b.save_snapshot(&branch).await
+                    })
                     .await;
                 b.stop_branch(&branch).await?;
                 Ok(MutationResult::PrepareRoot(snapshot?))

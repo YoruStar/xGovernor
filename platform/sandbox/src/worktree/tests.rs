@@ -194,6 +194,12 @@ async fn worktree_expands_checked_out_and_new_nested_repositories() {
     fs::write(source.join("tracked.txt"), "root worktree edit").unwrap();
     fs::remove_file(source.join("removed.txt")).unwrap();
     fs::write(source.join("new.txt"), "root untracked file").unwrap();
+    let excludes = fixture._root.path().join("personal-ignore");
+    fs::write(&excludes, "new.txt\n").unwrap();
+    git_at(
+        source,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
     let module = source.join("modules/outer");
     fs::write(module.join("file.txt"), "user edit").unwrap();
     fs::write(module.join(".gitignore"), "file.txt\nignored.txt\n").unwrap();
@@ -207,7 +213,15 @@ async fn worktree_expands_checked_out_and_new_nested_repositories() {
         WorktreeProvider::uninitialized_submodules(source).unwrap(),
         ["missing"]
     );
-    let checkout = provider.snapshot_checkout(head).await.unwrap();
+    let (checkout, index) = provider.snapshot_checkout(head).await.unwrap();
+    assert_eq!(
+        index.repositories,
+        ["modules/outer", "modules/outer/leaf", "unregistered"]
+    );
+    let tracked = index.tracked;
+    assert!(tracked.iter().any(|p| p == "removed.txt"));
+    assert!(tracked.iter().any(|p| p == "modules/outer/file.txt"));
+    assert!(!tracked.iter().any(|p| p == "new.txt"));
     let mut request = fixture.create_request();
     request.provider_options = json!({"commit": checkout});
     let root = provider.create(request).await.unwrap();
@@ -304,6 +318,8 @@ async fn candidate_snapshot_ignores_nested_git_config_and_gitfiles() {
     let copy = workspace(&restored);
     for (path, content) in [
         ("nested/ordinary", "content"),
+        ("nested/build/output", "ignored"),
+        ("nested/ignored.txt", "ignored"),
         ("nested/child/data", "more"),
         ("tracked.txt", "still tracked"),
         (":literal", "colon"),
@@ -314,13 +330,7 @@ async fn candidate_snapshot_ignores_nested_git_config_and_gitfiles() {
         fs::read_link(copy.join("nested/link")).unwrap(),
         Path::new("ordinary")
     );
-    for path in [
-        "nested/.git",
-        "nested/child/.git",
-        "nested/build",
-        "nested/ignored.txt",
-        "removed.txt",
-    ] {
+    for path in ["nested/.git", "nested/child/.git", "removed.txt"] {
         assert!(copy.join(path).symlink_metadata().is_err(), "{path}");
     }
     assert_eq!(

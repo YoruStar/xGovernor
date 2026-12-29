@@ -21,6 +21,7 @@ from xgovernor_sdk.protocol import ProtocolError, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key, stamp_testcases_version, strip_testcases_version
 from xgovernor_tasks.common.paths import paths_for
+from xgovernor_tasks.common.patch_export import task_patch
 
 from ..bridge.launch_spec import configure_profiles
 from ..bridge.event_validator import load_validator
@@ -282,7 +283,8 @@ class BenchmarkStrategy(BaseStrategy):
                 ):
                     patch = host.diff(
                         branch["branch_id"], base, timeout_ms=executor.operation_timeout_ms(),
-                    ).strip()
+                    )
+                    patch = task_patch(self.task.spec, patch, prefiltered=True).strip()
             except (BranchReleaseFailed, RunCancelled, ExpansionStopped, ConnectionError, TimeoutError):
                 raise
             except Exception as exc:

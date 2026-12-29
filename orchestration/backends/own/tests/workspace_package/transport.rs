@@ -8,6 +8,7 @@ use platform_contracts_operation::{
     capability::{
         exec::{ExecRequest, ExecResult},
         filesystem::{ReadBytesRequest, TempPathRequest, WriteBytesOutcome, WriteBytesRequest},
+        path::ResolvePathRequest,
         OperationExec, OperationExport, OperationFileSystem, OperationPathResolver,
         OperationSearch,
     },
@@ -33,6 +34,7 @@ use std::{
 #[derive(Default)]
 struct Receiver {
     writes: Mutex<Vec<Vec<u8>>>,
+    inputs: Mutex<std::collections::HashMap<String, Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -121,7 +123,7 @@ impl OperationBackend for Receiver {
         unreachable!()
     }
     fn paths(&self) -> &dyn OperationPathResolver {
-        unreachable!()
+        self
     }
     fn files(&self) -> &dyn OperationFileSystem {
         self
@@ -144,8 +146,48 @@ impl OperationBackend for Receiver {
 }
 
 #[async_trait]
+impl OperationPathResolver for Receiver {
+    fn workspace_root(&self) -> &BackendPath {
+        static ROOT: std::sync::LazyLock<BackendPath> =
+            std::sync::LazyLock::new(|| BackendPath("/workspace/repo".into()));
+        &ROOT
+    }
+    fn home_dir(&self) -> Option<&BackendPath> {
+        None
+    }
+    async fn resolve_path(&self, _: ResolvePathRequest) -> Result<BackendPath, OperationError> {
+        unreachable!()
+    }
+}
+
+#[async_trait]
 impl OperationExec for Receiver {
     async fn exec(&self, request: ExecRequest) -> Result<ExecResult, OperationError> {
+        if request.command == "python3" {
+            assert_eq!(request.cwd.as_ref(), Some(self.workspace_root()));
+            let workspace = TestDirectory::new();
+            fs::write(workspace.0.join("source"), "approved fixture").unwrap();
+            let payload = TestDirectory::new();
+            let mut args = request.args;
+            for arg in &mut args {
+                if let Some(data) = self.inputs.lock().unwrap().remove(arg) {
+                    let input = payload.0.join("input");
+                    fs::write(&input, data).unwrap();
+                    *arg = input.to_str().unwrap().to_owned();
+                }
+            }
+            let result = std::process::Command::new(request.command)
+                .args(args)
+                .current_dir(&workspace.0)
+                .output()
+                .unwrap();
+            return Ok(ExecResult {
+                stdout: result.stdout,
+                stderr: result.stderr,
+                exit_code: result.status.code(),
+                timed_out: false,
+            });
+        }
         assert!(matches!(request.command.as_str(), "mkdir" | "sh" | "rm"));
         Ok(ExecResult {
             stdout: vec![],
@@ -168,8 +210,14 @@ impl OperationFileSystem for Receiver {
         &self,
         request: WriteBytesRequest,
     ) -> Result<WriteBytesOutcome, OperationError> {
-        assert!(request.path.0.ends_with("/workspace.tar"));
-        self.writes.lock().unwrap().push(request.content);
+        if request.path.0.ends_with("/workspace.tar") {
+            self.writes.lock().unwrap().push(request.content);
+        } else {
+            self.inputs
+                .lock()
+                .unwrap()
+                .insert(request.path.0.clone(), request.content);
+        }
         Ok(WriteBytesOutcome {
             path: request.path,
             created: true,

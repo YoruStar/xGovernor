@@ -142,7 +142,6 @@ impl Worker<'_> {
                 run_directory: self.directory.to_string_lossy().into(),
                 path: "workspace.tar".into(),
                 max_bytes: self.config.export_max_bytes,
-                include_vcs_metadata: false,
             };
             let backend = self.backend.clone();
             let exported = self
