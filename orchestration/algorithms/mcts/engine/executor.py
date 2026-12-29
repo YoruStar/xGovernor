@@ -16,6 +16,7 @@ from xgovernor_algorithm_common.engine.strategy import (
     BenchmarkStrategy as BaseStrategy, RunCancelled, SearchAborted, _branch_message, digest,
     _oracle_is_valid, _read_oracle, _turn_binding,
 )
+from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible
 from xgovernor_algorithm_common.engine.turn import job_field, turn_stop
 from xgovernor_sdk.protocol import ProtocolError, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
@@ -239,22 +240,6 @@ class BenchmarkStrategy(BaseStrategy):
                     sources.update(item.pop("_source_nodes", []))
             self._sync_author(executor, json.dumps(versions, ensure_ascii=False), sorted(sources))
 
-    def rescore_node(self, executor: "RunExecutor", node: Node, revision: int, *, purpose="epoch_retest"):
-        """Re-evaluate a completed node and return the version actually scored."""
-        with self._oracle_lock:
-            if getattr(self.task.spec, "snapshot_scoring_oracle", False):
-                revision, scoring_oracle, _ = self._published_oracle
-            else:
-                if self.author_state_id is not None:
-                    revision = self.oracle_version
-                scoring_oracle = self.oracle
-            result = self.measure(
-                executor, executor.host, node, node.state_id,
-                f"{executor.context.run_id}:{node.node_id}:v{revision}:epoch-rescore", scoring_oracle, purpose, revision,
-            )
-        score, feedback = float(result[0]), str(result[1])
-        return score, feedback, getattr(result, "passed", None), revision
-
     def _challenge_evidence(self, executor: "RunExecutor", root: Node, batch_id: int, revision: int) -> str:
         """Collect every completed leaf's diff so the author can hunt blind spots."""
         host = executor.host
@@ -298,26 +283,16 @@ class BenchmarkStrategy(BaseStrategy):
             blocks.append(f"Candidate {node.node_id}, evaluation {node.feedback}\n{artifact}")
         return "\n".join(blocks)
 
-    def _rescore_all(self, executor: "RunExecutor", root: Node, revision: int) -> list[str]:
-        """Re-score the whole tree with the current oracle; return passing node ids."""
+    def _rescore_all(self, executor: "RunExecutor", root: Node) -> tuple[int, list[str]]:
+        """Return the aligned revision and its passing nodes."""
         nodes = [
             node for node in iter_tree(root)
             if node is not root and not node.failed and node.state_id
         ]
-        passed_nodes: list[str] = []
-        for node in nodes:
-            try:
-                score, feedback, passed, scored_revision = self.rescore_node(
-                    executor, node, revision, purpose="challenge_retest",
-                )
-            except ExpansionFailed as exc:
-                node.record_retest_failure(revision, exc, "challenge_retest", executor.extension)
-                continue
-            node.record_evaluation(scored_revision, score, feedback, passed)
-            if scored_revision == revision and score >= 1.0:
-                passed_nodes.append(node.node_id)
-        recompute_values(root)
-        return passed_nodes
+        revision = self.align_scores(executor, nodes, purpose="challenge_retest")
+        recompute_values(root, revision)
+        passed = [node.node_id for node in nodes if candidate_eligible(node, revision) and node.score >= 1.0]
+        return revision, passed
 
     def run_challenge(self, executor: "RunExecutor", batch_id: int):
         """Saturation challenge: force author revision, rescore the whole tree, judge."""
@@ -334,23 +309,51 @@ class BenchmarkStrategy(BaseStrategy):
             executor.extension("challenge_result", parent_id=parent.node_id, success=False,
                                mode=executor.challenge_mode, passed_nodes=[], reason="author_revision_failed")
             return False, []
-        new_revision = self.oracle_version
-        if new_revision == previous:
+        if self.oracle_version == previous:
             return False, []
-        passed_nodes = self._rescore_all(executor, coordinator.root, new_revision)
-        coordinator.consume_revision(new_revision)
-        nodes = [
-            node for node in iter_tree(coordinator.root)
-            if node is not coordinator.root and not node.failed and node.state_id
-        ]
-        if executor.challenge_mode == "any_pass":
+        while True:
+            revision, passed_nodes = self._rescore_all(executor, coordinator.root)
             success = bool(passed_nodes)
-        else:
-            success = bool(nodes) and len(passed_nodes) == len(nodes)
-        executor.extension("challenge_result", parent_id=parent.node_id, success=success,
-                           mode=executor.challenge_mode, passed_nodes=passed_nodes)
-        coordinator.finish_challenge(success)
-        return success, passed_nodes
+            if success and executor.challenge_mode == "all_pass":
+                total = sum(1 for node in iter_tree(coordinator.root)
+                            if node is not coordinator.root and not node.failed and node.state_id)
+                success = len(passed_nodes) == total
+            with self._oracle_lock:
+                if not coordinator.consume_revision(revision, challenge_satisfied=success):
+                    continue
+                executor.extension("challenge_result", parent_id=parent.node_id, success=success,
+                                   mode=executor.challenge_mode, passed_nodes=passed_nodes)
+                return success, passed_nodes
+
+    def _retest_parent(self, executor, host, parent, child, solver):
+        def retest():
+            # A sibling can finish before this request enters the gate.
+            with self._parent_lock:
+                if parent.oracle_version is not None and parent.oracle_version >= revision:
+                    return
+            try:
+                result = self.measure(
+                    executor, host, parent, parent.state_id,
+                    f"{executor.context.run_id}:{child.node_id}:v{revision}:parent-retest",
+                    oracle, "parent_retest", revision, solver=solver,
+                )
+            except (ExpansionFailed, ExpansionStopped) as exc:
+                with self._parent_lock:
+                    parent.record_retest_failure(revision, exc, "parent_retest", executor.extension)
+                raise
+            else:
+                with self._parent_lock:
+                    parent.record_evaluation(revision, float(result[0]), str(result[1]),
+                                             getattr(result, "passed", None))
+            finally:
+                if coordinator := getattr(executor, "coordinator", None):
+                    coordinator.values_dirty.set()
+
+        with self.scoring_oracle() as (revision, oracle):
+            if self._retest_gate is None:
+                retest()
+            else:
+                self._retest_gate.run(parent.state_id, revision, retest)
 
     def expand(self, executor: "RunExecutor", parent: Node, child: Node, host: Any) -> Expansion | SolverInput:
         executor.check()
@@ -362,56 +365,30 @@ class BenchmarkStrategy(BaseStrategy):
             and parent.parent is None and child.fork_source is None
         )
         event_driven = coordinator is not None and coordinator.should_fork is not None
-        snapshot_oracle = getattr(self.task.spec, "snapshot_scoring_oracle", False)
-        def build_prompt():
-            blind = parent.parent is None and not parent.solution
-            return (self._prompt(parent), None if blind else parent.oracle_version,
-                    None if blind else digest((parent.pytest_output or parent.feedback).encode()))
-
         replay = child.solver_input
         if replay is None:
-            current_version, oracle_bytes, _ = self._published_oracle
-            with self._parent_lock:
-                needs_retest = parent.parent is not None and parent.state_id and parent.oracle_version != current_version
-                if not needs_retest:
-                    prompt, parent_revision, feedback_hash = build_prompt()
-            if needs_retest:
+            if parent.parent is not None and parent.state_id and parent.oracle_version != self.oracle_version:
                 child.stage = "parent_retest"
-
-                def retest_parent():
-                    return self.measure(
-                        executor, host, parent, parent.state_id,
-                        f"{executor.context.run_id}:{child.node_id}:parent-retest",
-                        oracle_bytes if snapshot_oracle else self.task.oracle_host_path,
-                        "parent_retest", current_version, solver=solver,
-                    )
-
-                gate = self._retest_gate
-                try:
-                    result = gate.run(parent.state_id, current_version, retest_parent) if gate is not None else retest_parent()
-                except ExpansionFailed as exc:
-                    with self._parent_lock:
-                        parent.record_retest_failure(current_version, exc, "parent_retest", executor.extension)
-                    raise
-                score, evidence = result[:2]
-                with self._parent_lock:
-                    parent.record_evaluation(current_version, float(score), str(evidence), getattr(result, "passed", None))
-                    prompt, parent_revision, feedback_hash = build_prompt()
+                self._retest_parent(executor, host, parent, child, solver)
+            with self._parent_lock:
+                blind = parent.parent is None and not parent.solution
+                if parent.parent is not None and not candidate_eligible(parent):
+                    child.stage = "parent_retest"
+                    raise ExpansionFailed(f"Parent {parent.node_id} has no eligible evaluation at v{parent.oracle_version}")
+                prompt = self._prompt(parent)
+                parent_revision = None if blind else parent.oracle_version
+                feedback_hash = None if blind else digest((parent.pytest_output or parent.feedback).encode())
             # Keep the checker out of Solver worktrees and replay snapshots.
             # The scorer installs it on a separate fork of the solution.
-            solver_profile = (
-                self.solver_init_profile
-                if parent.parent is None and not parent.solution
-                else self.solver_profile
-            )
+            solver_profile = self.solver_init_profile if blind else self.solver_profile
             if event_driven:
                 child.stage = "snapshotting"
                 with candidate_rpc("host.snapshot"):
                     head = host.snapshot(child.branch_id, timeout_ms=executor.operation_timeout_ms(),
                                          idempotency_key=f"{executor.context.run_id}:{child.node_id}:solver-head")
-                child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, current_version, parent_revision, feedback_hash)
+                child.solver_input = SolverInput(head["state_id"], prompt, solver_profile, parent_revision, feedback_hash)
         else:
-            prompt, solver_profile, current_version = replay.text, replay.profile, replay.oracle_version
+            prompt, solver_profile = replay.text, replay.profile
             parent_revision, feedback_hash = replay.parent_revision, replay.feedback_sha256
         executor.extension("solver_input", node_id=child.node_id, parent_revision=parent_revision,
                            feedback_sha256=feedback_hash)
@@ -443,8 +420,8 @@ class BenchmarkStrategy(BaseStrategy):
             executor.event("node", node_id=child.node_id, parents=[parent.node_id],
                            role="solver", status=child.stage)
             return SolverInput(head["state_id"], "Continue from the previous reads. Writes are now allowed.",
-                               solver_profile, current_version)
-        return self.finish_solver(executor, child, host, job, current_version, solver=solver,
+                               solver_profile)
+        return self.finish_solver(executor, child, host, job, solver=solver,
                                   feedback=self.ingest_memory if solver is None and self.initial_policy is None else None)
 
 
@@ -595,9 +572,12 @@ class RunExecutor(BaseExecutor):
         self.check()
         # A revision can be published after the last expansion finishes.
         self.coordinator._drain_epoch_if_ready((), {})
+        candidates = [node for node in iter_tree(root) if node is not root]
         required_revision = self.coordinator.required_revision
-        if self.search_policy == "versioned":
-            required_revision = self.coordinator.latest_revision
+        if isinstance(strategy, BenchmarkStrategy) and strategy.author_state_id is not None:
+            required_revision = strategy.align_scores(self, candidates)
+            self.coordinator.consume_revision(required_revision)
+            recompute_values(root, required_revision)
         stop_details = {"oracle_version": required_revision} if required_revision is not None else {}
         if self.coordinator.challenge_satisfied:
             stop_reason = "challenge_satisfied"
@@ -613,8 +593,9 @@ class RunExecutor(BaseExecutor):
         else:
             stop_reason = "node_budget"
         return SearchOutcome(
-            [node for node in iter_tree(root) if node is not root], required_revision,
+            candidates, required_revision,
             stop_reason, self.coordinator.first_node_failure, stop_details,
+            discarded=self.coordinator.discarded,
         )
 
     def _search_stopped(self, reason, **details):
@@ -772,6 +753,9 @@ class RunExecutor(BaseExecutor):
                 )
                 lines.append(f"    {child_id} score={score:.3f}{suffix}")
 
+        def display_score(node):
+            return f"{node.score:.3f}" if candidate_eligible(node, self.coordinator.required_revision) else "—"
+
         lines.extend(["", "▶ tree"])
         for node in iter_tree(root):
             indent = "  " * node.depth
@@ -782,14 +766,14 @@ class RunExecutor(BaseExecutor):
                 continue
             lines.append(
                 f"{indent}{node.node_id}"
-                f"    score={node.score:.3f}  visits={node.visits}  value={node.value:.3f}"
+                f"    score={display_score(node)}  visits={node.visits}  value={node.value:.3f}"
             )
 
         lines.extend(
             [
                 "",
                 "▶ first_layer  "
-                + "  ".join(f"{c.node_id}={c.score:.3f}" for c in root.children),
+                + "  ".join(f"{c.node_id}={display_score(c)}" for c in root.children),
                 "▶ selected  "
                 + (
                     f"node={selected.node_id} score={selected.score:.3f}"

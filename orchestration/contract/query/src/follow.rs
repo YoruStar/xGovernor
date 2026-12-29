@@ -29,7 +29,7 @@ pub struct Follow {
     #[serde(skip)]
     compact: bool,
     active: BTreeMap<String, String>,
-    scores: BTreeMap<String, (String, f64)>,
+    scores: BTreeMap<String, f64>,
     revision: Option<i64>,
     selected: Vec<String>,
     nodes: BTreeMap<String, TreeNode>,
@@ -306,6 +306,31 @@ impl Follow {
         })
     }
 
+    fn advance_revision(&mut self, revision: i64) {
+        if Some(revision) > self.revision {
+            self.revision = Some(revision);
+            self.scores.clear();
+        }
+    }
+
+    fn update_score(&mut self, node: &str, data: &Value) {
+        let Some(revision) = data["revision"].as_i64() else {
+            return;
+        };
+        if node.is_empty() || Some(revision) < self.revision {
+            return;
+        }
+        self.advance_revision(revision);
+        let score = data["score"]
+            .as_f64()
+            .filter(|_| data["valid"] == true && data["eligible"] == true);
+        if let Some(score) = score {
+            self.scores.insert(node.into(), score);
+        } else {
+            self.scores.remove(node);
+        }
+    }
+
     fn tree_event(&mut self, name: &str, id: &str, data: &Value) {
         match name {
             "challenge_started" | "challenge_result" => {
@@ -432,17 +457,11 @@ impl Follow {
                 evaluation_version,
             } => {
                 self.node(&node_id);
-                let display =
-                    if let Some(score) = metrics.get("score").or_else(|| metrics.values().next()) {
-                        self.scores
-                            .insert(node_id.clone(), (evaluation_version.clone(), *score));
-                        format!("{score:?}")
-                    } else {
-                        self.scores.remove(&node_id);
-                        "—".into()
-                    };
-                let version = score_version(&evaluation_version);
-                format!("{node_id} scored {display} ({version})")
+                let display = metrics
+                    .get("score")
+                    .or_else(|| metrics.values().next())
+                    .map_or_else(|| "—".into(), |score| format!("{score:?}"));
+                format!("{node_id} scored {display} ({evaluation_version})")
             }
             EventPayload::Extension {
                 namespace,
@@ -473,14 +492,16 @@ impl Follow {
                 let node = data["node_id"].as_str().unwrap_or("");
                 self.tree_event(&name, node, &data);
                 if name == "oracle" && node == "author" {
-                    self.revision = data["revision"].as_i64();
+                    if let Some(revision) = data["revision"].as_i64() {
+                        self.advance_revision(revision);
+                    }
                 } else if name == "author_round" {
                     if data["phase"] == "started" {
                         self.active.insert(node.into(), "writing oracle".into());
                     } else {
                         self.active.remove(node);
                         if let Some(revision) = data["revision"].as_i64() {
-                            self.revision = Some(revision);
+                            self.advance_revision(revision);
                         }
                     }
                 } else if name == "node_stage" {
@@ -500,19 +521,11 @@ impl Follow {
                             self.active.insert(node.into(), stage.into());
                         }
                     }
-                } else if name == "evaluation"
-                    && matches!(
-                        data["purpose"].as_str(),
-                        Some("parent_retest" | "epoch_retest" | "challenge_retest")
-                    )
-                    && !node.is_empty()
-                {
-                    if let (Some(score), Some(version)) =
-                        (data["score"].as_f64(), data["revision"].as_i64())
-                    {
-                        self.scores
-                            .insert(node.into(), (format!("oracle-v{version}"), score));
-                    }
+                } else if matches!(
+                    name.as_str(),
+                    "evaluation" | "evaluation_failed" | "selection_decision"
+                ) {
+                    self.update_score(node, &data);
                 }
                 extension(&name, &data)?
             }
@@ -606,8 +619,8 @@ impl Follow {
                 }
                 let node = &self.nodes[id];
                 let mut line = format!("{prefix}{branch}{id}  {}", label(&node.status));
-                if let Some((version, score)) = self.scores.get(id) {
-                    line.push_str(&format!("  {score} {}", score_version(version)));
+                if let (Some(revision), Some(score)) = (self.revision, self.scores.get(id)) {
+                    line.push_str(&format!("  {score} v{revision}"));
                 }
                 for other in &node.parents {
                     if other != id && Some(other) != parent && visible(other) {
@@ -640,18 +653,12 @@ impl Follow {
     }
 
     fn best_score(&self) -> Option<(&str, f64)> {
-        let suffix = self.revision.map(|v| format!("oracle-v{v}"));
         self.scores
             .iter()
-            .filter(|(_, (version, _))| {
-                suffix
-                    .as_deref()
-                    .is_none_or(|s| version.rsplit(':').next() == Some(s))
-            })
-            .max_by(|(left_id, (_, left)), (right_id, (_, right))| {
+            .max_by(|(left_id, left), (right_id, right)| {
                 left.total_cmp(right).then_with(|| right_id.cmp(left_id))
             })
-            .map(|(id, (_, score))| (id.as_str(), *score))
+            .map(|(id, score)| (id.as_str(), *score))
     }
 
     fn current(&self, page: &StatusResponse, terminal: bool) -> String {
@@ -1031,11 +1038,6 @@ pub async fn status(client: &impl RunClient, request: StatusRequest) -> Result<V
     Ok(value)
 }
 
-fn score_version(version: &str) -> &str {
-    let tail = version.rsplit(':').next().unwrap_or(version);
-    tail.strip_prefix("oracle-").unwrap_or(tail)
-}
-
 fn label(status: &str) -> &str {
     match status {
         "prepared" => "就绪",
@@ -1149,12 +1151,17 @@ fn partial_usage_follows_the_visible_cursor() {
 }
 
 #[test]
-fn retest_without_a_separate_score_supplies_the_current_best() {
+fn only_eligible_scores_at_the_latest_revision_survive_late_results() {
     let events: Vec<RunEvent> =
         serde_json::from_str(include_str!("../../../viewer/tests/retest-events.json")).unwrap();
     let mut follow = Follow::default();
-    for event in events {
+    let mut events = events.into_iter();
+    for event in events.by_ref().take(4) {
         follow.consume(event);
     }
     assert_eq!(follow.best_score(), Some(("n", 0.9)));
+    for event in events {
+        follow.consume(event);
+    }
+    assert_eq!(follow.best_score(), None);
 }

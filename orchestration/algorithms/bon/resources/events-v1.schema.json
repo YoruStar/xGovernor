@@ -20,13 +20,21 @@
         },
         {
           "if": {"properties": {"name": {"const": "selection_decision"}}},
-          "then": {"properties": {"data": {"required":["node_id","eligible","reason","submitted_chars","group","representative","label"]}}}
+          "then": {"properties": {"data": {
+            "required":["node_id","revision","valid","eligible","score","reason","submitted_chars","group","representative","label"],
+            "properties": {"revision":{"type":["integer","null"]},"eligible":{"type":"boolean"}},
+            "oneOf": [
+              {"properties":{"revision":{"type":"integer"},"valid":{"const":true},"score":{"type":"number"}}},
+              {"properties":{"valid":{"const":false},"eligible":{"const":false},"score":{"type":"null"}}}
+            ]
+          }}}
         },
         {
           "if": {"properties": {"name": {"const": "evaluation"}}},
           "then": {"properties": {"data": {
-            "required":["node_id","oracle_sha256","scorer_version","state_ref","purpose","revision","score","passed","elapsed_ms"],
-            "properties": {"oracle_sha256":{"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
+            "required":["node_id","oracle_sha256","scorer_version","state_ref","purpose","revision","score","passed","elapsed_ms","valid","eligible"],
+            "properties": {"revision":{"type":"integer"},"valid":{"const":true},"eligible":{"type":"boolean"},
+                           "oracle_sha256":{"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
                            "passed":{"type":["boolean","null"]},"elapsed_ms":{"type":"integer","minimum":0}}
           }}}
         },
@@ -45,8 +53,9 @@
         {
           "if": {"properties":{"name":{"const":"evaluation_failed"}}},
           "then": {"properties":{"data":{
-            "required":["node_id","revision","purpose","reason"],
-            "properties":{"error_code":{"type":"string"},"partial_output":{"type":"string"},"reason":{"type":"string"}}
+            "required":["node_id","revision","purpose","reason","valid","eligible"],
+            "properties":{"revision":{"type":"integer"},"valid":{"const":false},"eligible":{"const":false},
+                          "error_code":{"type":"string"},"partial_output":{"type":"string"},"reason":{"type":"string"}}
           }}}
         },
         {

@@ -1,18 +1,16 @@
 """Coalesce concurrent retest work for identical parent snapshots.
 
-When a parent node's oracle is newer than the cached oracle an expansion was
-built against, every sibling retests that same parent.  With concurrent
-expansion workers this can fork the same state and run the same scorer several
-times in parallel.  ``RetestGate`` lets the first caller run the retest while
-the rest wait on the same result; completed results are intentionally not
-cached so a later iteration may retest again with fresh evidence.
+The first sibling publishes the outcome on the parent before the gate opens.
+Later siblings read the recorded evaluation or failure for that revision.
 """
 
 from __future__ import annotations
 
 import threading
 from concurrent.futures import Future
-from typing import Callable
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
 
 
 class RetestGate:
@@ -32,8 +30,8 @@ class RetestGate:
         self,
         state_id: str,
         version: int | None,
-        compute: Callable[[], tuple[float, str]],
-    ) -> tuple[float, str]:
+        compute: Callable[[], T],
+    ) -> T:
         """Run ``compute`` once per key; concurrent callers share the result."""
 
         key = (state_id, version)

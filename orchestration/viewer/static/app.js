@@ -404,9 +404,11 @@
       const challenge = state.challenges.filter((item) => item.parent === id).at(-1);
       if (challenge) marks.push(challenge.result?.reason === "author_revision_failed" ? "挑战未完成"
         : challenge.result ? (challenge.result.success ? "挑战达成" : "挑战未过") : "挑战中");
-      const evaluated = node.evaluations.at(-1);
-      if (evaluated && evaluated.revision != null) marks.push(`评分 v${evaluated.revision}`);
-      else if (node.oracleRevision !== null && node.oracleRevision !== undefined && !challenge) marks.push(`评分脚本 v${node.oracleRevision}`);
+      const evaluated = node.currentEvaluation;
+      if (evaluated?.revision != null) {
+        const status = !evaluated.valid ? "无有效分" : evaluated.eligible ? "评分" : "无终选资格";
+        marks.push(`${status} v${evaluated.revision}`);
+      } else if (node.role === "author" && node.oracleRevision != null && !challenge) marks.push(`评分脚本 v${node.oracleRevision}`);
       if (node.failure !== null) marks.push("回合失败");
       if (marks.length) group.append(svg("text", { class: "marker", x: 12, y: 53, text: marks.join(" · ") }));
       if (score) {

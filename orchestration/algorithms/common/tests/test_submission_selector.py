@@ -5,8 +5,25 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
+from xgovernor_algorithm_common.bridge.managed import load_validator
+from xgovernor_algorithm_common.catalog import ALGORITHMS
 from xgovernor_algorithm_common.engine.candidate import Candidate
 from xgovernor_algorithm_common.engine.submission_selector import collect_candidates, select_node
+
+
+class SelectionEventTests(unittest.TestCase):
+    def test_decision_without_a_revision_cannot_have_a_valid_score(self):
+        root = Path(__file__).resolve().parents[2]
+        for name, spec in ALGORITHMS.items():
+            with self.subTest(algorithm=name):
+                validator = load_validator(root / name / "resources" / "events-v1.schema.json")
+                data = dict(node_id="a", revision=None, valid=False, eligible=False, score=None,
+                            reason="discarded", submitted_chars=0, group=None, representative=None, label=None)
+                event = dict(type="extension", payload=dict(namespace=name, version=spec["version"],
+                             schema=spec["events"], name="selection_decision", data=data))
+                validator.validate(event)
+                data.update(valid=True, eligible=True, score=1)
+                self.assertFalse(validator.is_valid(event))
 
 
 class SubmissionSelectorParsingTests(unittest.TestCase):

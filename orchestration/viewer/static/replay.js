@@ -27,7 +27,6 @@
   };
   const STAGE_TEXT = { preparing: "准备", materializing: "写入", snapshotting: "保存快照", retrying: "重试",
     author_revision: "修订", stopped: "停止", discarded: "丢弃", fork_failed: "分叉失败", forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };
-  const RETEST_PURPOSES = new Set(["parent_retest", "epoch_retest", "challenge_retest"]);
   const PURPOSE_TEXT = { solver: "解题评分", parent_retest: "父节点复测", epoch_retest: "整树重测", challenge_retest: "挑战复测" };
   const PHASE_TEXT = { started: "开始", completed: "完成", failed: "失败", unchanged: "未改动" };
   const MODE_TEXT = { all_pass: "全部通过", any_pass: "任一通过" };
@@ -221,6 +220,12 @@
     }
   }
 
+  function advanceRevision(state, revision) {
+    if (!Number.isInteger(revision) || (state.revision != null && revision <= state.revision)) return;
+    state.revision = revision;
+    for (const node of state.nodes.values()) node.currentEvaluation = null;
+  }
+
   function addParents(node, parents) {
     for (const parent of parents) if (typeof parent === "string" && !node.parents.includes(parent)) node.parents.push(parent);
   }
@@ -345,6 +350,10 @@
     if (id && Object.hasOwn(detailLabels, name)) {
       const node = nodeOf(state, id, sequence);
       node.details.push(event);
+      if (Number.isInteger(data.revision) && ["evaluation", "evaluation_failed", "selection_decision"].includes(name)) {
+        advanceRevision(state, data.revision);
+        if (data.revision === state.revision) node.currentEvaluation = data;
+      }
       node.sequences.push(sequence);
       if (name === "dispatch") {
         node.depth = data.depth;
@@ -372,7 +381,7 @@
         node.role = "author";
         if (data.base_revision == null) node.status = data.phase === "started" ? "running" : data.phase;
         else node.status ??= "completed";
-        if (data.revision != null) state.revision = data.revision;
+        advanceRevision(state, data.revision);
       } else if (name === "node_stage") {
         if (typeof data.parent_id === "string") addParents(node, [data.parent_id]);
         if (data.error_class) node.failure = data.error_class;
@@ -394,10 +403,6 @@
           purpose: data.purpose ?? null, revision: data.revision ?? null, score: data.score ?? null,
           feedback: data.feedback ?? null, checks: Array.isArray(data.checks) ? data.checks : [], truncated: data.truncated === true,
         }, at));
-        // Solver scores also arrive as public `score` events; retests only arrive here.
-        if (RETEST_PURPOSES.has(data.purpose) && Number.isInteger(data.revision) && typeof data.score === "number") {
-          node.scores.push({ sequence, metrics: { score: data.score }, version: `oracle-v${data.revision}`, purpose: data.purpose });
-        }
       } else if (name === "branch_message") {
         node.messages.push(Object.assign({ round: data.round ?? null, attempt: data.attempt ?? 0, summary: data.summary ?? "",
           query: data.query ?? null, tools: Array.isArray(data.tools) ? data.tools : [], stop: data.stop_reason ?? null, truncated: data.truncated === true }, at));
@@ -418,7 +423,7 @@
       node.oracleRevision = data.revision === undefined ? null : data.revision;
       node.sequences.push(sequence);
       if (id === "author") {
-        state.revision = node.oracleRevision;
+        advanceRevision(state, node.oracleRevision);
         if (!state.explicitRounds) authorRevision(state, node, node.oracleRevision, event.timestamp || null, sequence);
       }
       return true;
@@ -533,10 +538,9 @@
   }
 
   function nodeScore(node) {
-    const last = node.scores[node.scores.length - 1];
-    if (!last) return null;
-    const primary = primaryScore(last.metrics);
-    return primary ? Object.assign({ version: last.version }, primary) : null;
+    const current = node.currentEvaluation;
+    if (!current?.valid || !current.eligible || typeof current.score !== "number") return null;
+    return { name: "score", value: current.score, version: `oracle-v${current.revision}` };
   }
 
   // Ancestors of the selected candidates through every recorded parent.
@@ -637,9 +641,9 @@
     let best = null;
     for (const id of state.order) {
       const score = nodeScore(state.nodes.get(id));
-      if (score && (state.revision == null || String(score.version).split(":").pop() === `oracle-v${state.revision}`) && (!best || score.value > best.value || (score.value === best.value && id < best.node))) best = Object.assign({ node: id }, score);
+      if (score && (!best || score.value > best.value || (score.value === best.value && id < best.node))) best = Object.assign({ node: id }, score);
     }
-    const scored = state.order.filter((id) => state.nodes.get(id).scores.length).length;
+    const scored = state.order.filter((id) => state.nodes.get(id).evaluations.length).length;
     const result = atEnd ? record.result : null;
     const stop = (result && result.stop_reason) || (state.stopped && state.stopped.reason) || null;
     const selected = state.selection ? state.selection.candidates : (result && result.selected_candidate_id ? [result.selected_candidate_id] : []);

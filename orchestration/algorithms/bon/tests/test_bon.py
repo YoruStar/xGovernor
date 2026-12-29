@@ -198,6 +198,34 @@ class Sampling(unittest.TestCase):
         self.assertEqual(failed["error_kind"], "execution_error")
         self.assertEqual(failed["partial_output"], "PASS x")
 
+    def test_final_selection_revisits_samples_when_publication_changes_during_alignment(self):
+        run = self.executor(2)
+        strategy = run.strategy
+        self.host.scores["root/c0"] = True
+        sample = run.sample
+        measured = []
+
+        def publish(revision):
+            strategy._published_oracle = (revision, b"updated", strategy.author_state_id)
+
+        def sample_then_publish():
+            sample()
+            publish(1)
+
+        def rescore(executor, node, revision, *, purpose):
+            measured.append((node.node_id, revision))
+            if revision == 1:
+                publish(2)
+                return 1.0, "superseded", True, revision
+            score = 0.75 if node.node_id == "root/c1" else 0.25
+            return score, "current", False, revision
+
+        with patch.object(run, "sample", sample_then_publish), patch.object(strategy, "rescore_node", rescore):
+            run.run()
+        winner, = self.terminal()["result"]["candidates"]
+        self.assertEqual(measured, [("root/c0", 1), ("root/c0", 2), ("root/c1", 2)])
+        self.assertEqual((winner["candidate_id"], winner["score"]), ("root/c1", 0.75))
+
     def test_no_evaluation(self):
         self.host.errors["r:root/c0:fork:job"] = True
         self.executor(1).run()
@@ -240,6 +268,11 @@ class Sampling(unittest.TestCase):
         self.host.scores["root/c1"] = True
         self.executor(2).run()
         self.assertEqual(self.terminal()["result"]["selected_candidate_id"], "root/c1")
+        decision, = [p["data"] for _, data in self.events
+                     if (p := data.get("event", {}).get("payload", {})).get("name") == "selection_decision"
+                     and p["data"]["node_id"] == "root/c0"]
+        self.assertEqual((decision["valid"], decision["eligible"], decision["score"], decision["reason"]),
+                         (True, False, 0, "stopped_without_pass"))
 
     def test_duplicate_material_keeps_first(self):
         self.host.duplicate = True

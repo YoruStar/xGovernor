@@ -15,6 +15,7 @@ class ExpansionFailed(RuntimeError):
 
 class ExpansionStopped(RuntimeError):
     """A path that could not finish after an incomplete Agent turn."""
+    evaluation_reported = False
 
 
 @contextmanager
@@ -53,7 +54,7 @@ class Candidate:
     branch_id: str | None = None
     job_id: str | None = None
     oracle_version: int | None = None
-    score: float = 0.0
+    score: float | None = 0.0
     progress_sequence: int = 0
     dispatch_index: int = 0
     measurements: dict = field(default_factory=dict)
@@ -69,30 +70,55 @@ class Candidate:
 
     def record_evaluation(self, version: int | None, score: float, feedback: str,
                           passed: bool | None) -> None:
-        if version is None:
-            self.score, self.feedback = score, feedback
-        else:
-            self.retest_failures.pop(version, None)
+        if version is not None:
             self.evaluations[version] = (score, feedback, passed)
-            self.use_latest_evaluation()
+        if self.oracle_version is not None and (version is None or version < self.oracle_version):
+            return
+        if version in self.retest_failures:
+            return
+        self.oracle_version, self.score = version, score
+        self.feedback = self.pytest_output = feedback
 
-    def use_latest_evaluation(self, version: int | None = None) -> None:
-        if self.evaluations:
-            if version is None:
-                version = max(self.evaluations)
-            score, feedback, _ = self.evaluations[version]
-            self.oracle_version, self.score, self.feedback = version, score, feedback
-            self.pytest_output = feedback
+    def valid_at(self, revision: int | None) -> bool:
+        if self.score is None or self.oracle_version != revision:
+            return False
+        return revision is None or (revision in self.evaluations and revision not in self.retest_failures)
 
-    def record_retest_failure(self, revision: int, error: ExpansionFailed, purpose: str, observe) -> None:
+    def accepts_score(self, passed: bool | None) -> bool:
+        return not self.failed and (not self.stop_reason or passed is True)
+
+    def ensure_evaluation(self, revision, rescore, purpose, observe) -> bool:
+        """Return True only for a newly completed measurement at this revision."""
+        if revision in self.retest_failures or revision in self.evaluations:
+            return False
+        try:
+            result = rescore(self, revision)
+        except (ExpansionFailed, ExpansionStopped) as exc:
+            self.record_retest_failure(revision, exc, purpose, observe)
+            if isinstance(exc, ExpansionStopped):
+                raise
+            return False
+        if result is None:  # Publication overtook the request before scoring.
+            return False
+        score, feedback, passed, actual = result
+        self.record_evaluation(actual, score, feedback, passed)
+        return self.valid_at(revision)
+
+    def record_retest_failure(self, revision: int, error: ExpansionFailed | ExpansionStopped,
+                              purpose: str, observe) -> None:
+        if isinstance(error, ExpansionStopped) and not error.evaluation_reported:
+            return
         lines = str(error).strip().splitlines()
         reason = lines[0] if lines else type(error).__name__
         self.retest_failures[revision] = reason
+        if self.oracle_version is None or revision >= self.oracle_version:
+            self.oracle_version, self.score = revision, None
+            self.feedback = self.pytest_output = reason
         if error.evaluation_reported:
             return
         if observe:
             observe("evaluation_failed", node_id=self.node_id, revision=revision,
-                    purpose=purpose, reason=reason)
+                    purpose=purpose, reason=reason, valid=False, eligible=False)
 
 
 @contextmanager

@@ -671,32 +671,72 @@ class BenchmarkStrategy:
         except Exception as exc:
             kind, diagnostics = _scoring_failure(exc)
             executor.extension("evaluation_failed", **key, **diagnostics, error_kind=kind,
+                               valid=False, eligible=False,
                                elapsed_ms=(time.monotonic_ns() - start) // 1_000_000)
             if isinstance(exc, VerificationError):
                 failure = InvalidChecker if kind == "invalid_checker" else ExpansionFailed
                 error = failure(str(exc))
                 error.evaluation_reported = True
                 raise error from exc
-            if isinstance(exc, ExpansionFailed):
+            if isinstance(exc, (ExpansionFailed, ExpansionStopped)):
                 exc.evaluation_reported = True
             raise
         checks = getattr(getattr(self.task, "spec", None), "evaluation_checks", None)
         node.measurements[revision] = key
+        passed = getattr(result, "passed", None)
         executor.extension("evaluation", **key, score=float(score), feedback=str(feedback),
-                           passed=getattr(result, "passed", None),
+                           passed=passed, valid=True, eligible=node.accepts_score(passed),
                            elapsed_ms=(time.monotonic_ns() - start) // 1_000_000,
                            **({"candidate": {**candidate, "status": "scored"}} if candidate else {}),
                            **({"checks": checks(str(feedback))} if checks else {}))
         return result
 
+    @contextmanager
+    def scoring_oracle(self):
+        """Capture the publication at scoring time. Only a mutable path needs a read lock."""
+        if getattr(self.task.spec, "snapshot_scoring_oracle", False):
+            revision, script, _ = self._published_oracle
+            yield revision, script
+        elif isinstance(self.oracle, (str, Path)):
+            with self._oracle_lock:
+                yield self.oracle_version, self.oracle
+        else:
+            yield self.oracle_version, self.oracle
+
+    def rescore_node(self, executor, node: Candidate, revision: int, *, purpose="epoch_retest"):
+        """Bind success and failure to the requested publication, or skip a superseded request."""
+        # An epoch can be queued while the publisher still holds the lock,
+        # just before it replaces the published snapshot.
+        with self._oracle_lock, self.scoring_oracle() as (current, oracle):
+            if revision != current:
+                return None
+            result = self.measure(
+                executor, executor.host, node, node.state_id,
+                f"{executor.context.run_id}:{node.node_id}:v{revision}:{purpose}", oracle, purpose, revision,
+            )
+        return float(result[0]), str(result[1]), getattr(result, "passed", None), revision
+
+    def align_scores(self, executor, nodes, *, purpose="epoch_retest"):
+        """Complete the latest publication, revisiting earlier nodes if it changes."""
+        rescore = partial(self.rescore_node, executor, purpose=purpose)
+        while True:
+            revision = self.oracle_version
+            for node in nodes:
+                if revision != self.oracle_version:
+                    break
+                if node.state_id and not node.failed:
+                    executor.check()
+                    node.ensure_evaluation(revision, rescore, purpose, executor.extension)
+            if revision == self.oracle_version:
+                return revision
+
     def expand(self, executor, parent: Candidate, child: Candidate, host) -> Expansion:
         """Run an independent attempt from the prepared root."""
-        revision = self.oracle_version
         prompt = self.solver_prompt(parent, initial=True)
         executor.extension("solver_input", node_id=child.node_id, parent_revision=None, feedback_sha256=None)
         receipt = self.start_solver(executor, child, host, prompt, self.solver_init_profile)
         job = executor.wait_job(receipt)
-        return self.finish_solver(executor, child, host, job, revision)
+        return self.finish_solver(executor, child, host, job)
 
     def start_solver(self, executor, child, host, prompt, solver_profile, *, tool_policy=None):
         child.stage = "solving"
@@ -713,7 +753,7 @@ class BenchmarkStrategy:
         _turn_binding(executor, receipt, child.node_id)
         return receipt
 
-    def finish_solver(self, executor, child, host, job, current_version, *, solver=None, feedback=None):
+    def finish_solver(self, executor, child, host, job, *, solver=None, feedback=None):
         child.stop_reason = turn_stop(job)
         harvested = {} if child.stop_reason else harvest_triplet(job)
         _branch_message(executor, job, child.node_id, reason=child.stop_reason, query=harvested.get("query", ""))
@@ -748,17 +788,17 @@ class BenchmarkStrategy:
             raise self.author_error
         child.stage = "scoring"
         executor.extension("node_stage", node_id=child.node_id, stage="scoring")
-        scoring_oracle = self.oracle
-        if getattr(self.task.spec, "snapshot_scoring_oracle", False):
-            current_version, scoring_oracle, _ = self._published_oracle
-        evaluation = self.measure(
-            executor, host, child, solution_snapshot["state_id"],
-            f"{executor.context.run_id}:{child.node_id}:score", scoring_oracle,
-            "solver", current_version, solver=solver, candidate=candidate,
-        )
+        with self.scoring_oracle() as (current_version, scoring_oracle):
+            evaluation = self.measure(
+                executor, host, child, solution_snapshot["state_id"],
+                f"{executor.context.run_id}:{child.node_id}:score", scoring_oracle,
+                "solver", current_version, solver=solver, candidate=candidate,
+            )
         score, evidence = evaluation[:2]
         executor.emit("plugin.progress", {"summary": f"Evaluated {child.node_id}: {score}"})
         passed = getattr(evaluation, "passed", None)
+        # A measured snapshot can be ineligible even if the attempt never commits.
+        child.record_evaluation(current_version, float(score), str(evidence), passed)
         if child.stop_reason and passed is not True:
             raise ExpansionFailed(f"Solver stopped with {child.stop_reason} and its deliverable did not pass evaluation")
         if not child.stop_reason and feedback is not None:

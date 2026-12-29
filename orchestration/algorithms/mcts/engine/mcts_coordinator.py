@@ -22,7 +22,6 @@ class SolverInput:
     state_id: str
     text: str
     profile: str | None
-    oracle_version: int | None
     parent_revision: int | None = None
     feedback_sha256: str | None = None
 
@@ -57,12 +56,14 @@ def backprop(node: Node, reward: float) -> None:
     while node: node.update(reward); node = node.parent
 
 
-def recompute_values(root: Node) -> None:
+def recompute_values(root: Node, revision: int) -> None:
     """Recompute ``value`` from current scores, keeping ``visits`` untouched."""
     def walk(node: Node) -> float:
         if node.failed:
             return 0.0
-        total = node.score
+        total = 0.0
+        if node is not root and candidate_eligible(node, revision):
+            total = node.evaluations[revision][0]
         for child in node.children:
             total += walk(child)
         node.value = total
@@ -118,6 +119,7 @@ class Coordinator:
         self.check = check
         self.on_completed = on_completed
         self.on_discarded = on_discarded
+        self.discarded: dict[str, Node] = {}
         self.should_fork = should_fork
         self.search_policy = search_policy
         self.fork_policy = fork_policy
@@ -143,11 +145,12 @@ class Coordinator:
         self._child_indices: dict[str, int] = {}
         self._path_counts: dict[str, int] = {}
         self._epoch_lock = threading.Lock()
+        self.values_dirty = threading.Event()
         self.latest_revision: int | None = None
         self.required_revision: int | None = None
         self._pending_epoch_revision: int | None = None
         self.epoch_in_progress = False
-        self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None, int]] | None = None
+        self.rescore_fn: Callable[[Node, int], tuple[float, str, bool | None, int] | None] | None = None
         self.on_challenge: Callable[[int], None] | None = None
         self._next_batch_counter = 0
         self.batch_scores: dict[int, list[tuple[str, float]]] = {}
@@ -192,33 +195,60 @@ class Coordinator:
             revision = self.early_stop_revision()
             self._poll_author = revision is None and self.root.visits >= self.early_stop_patience
             if revision is not None and self._pending_epoch_revision is None:
-                self.early_stop_nodes = self._full_score_group(revision)
-                if self.early_stop_nodes:
-                    self.required_revision = revision
-                    return True
+                group = self._full_score_group(revision)
+                if group:
+                    with self._epoch_lock:
+                        if self.latest_revision is not None and self.latest_revision > revision:
+                            return False
+                        self.early_stop_nodes = group
+                        self.required_revision = revision
+                        return True
         return False
 
     def check_solver_stop(self):
         if self.solver_stop.is_set():
             raise ExpansionStopped("early_stop")
 
-    def _choose_parent(self):
-        if self._early_stop_ready():
-            return None
+    def _rank_parents(self):
+        with self._epoch_lock:
+            revision = self.latest_revision
+            refresh = self.values_dirty.is_set()
+            if refresh:
+                self.values_dirty.clear()
+        if refresh and revision is not None:
+            recompute_values(self.root, revision)
+        if self.pipelined:
+            return revision, self._frontier()
         leaves = self._eligible_leaves(self.root)
-        if not self.observe:
-            return next(leaves, None)
-        return self._select(list(leaves))
+        if self.observe:
+            return revision, list(leaves)
+        parent = next(leaves, None)
+        return revision, [parent] if parent is not None else []
 
-    def _select(self, candidates):
-        parent = next(iter(candidates), None)
+    def _ranking_current(self, revision):
+        return (revision == self.latest_revision and self._pending_epoch_revision is None
+                and not self.values_dirty.is_set())
+
+    def _choose_parent(self):
+        while True:
+            self._drain_epoch_if_ready((), ())
+            if self._early_stop_ready():
+                return None
+            revision, candidates = self._rank_parents()
+            with self._epoch_lock:
+                if not self._ranking_current(revision):
+                    continue
+                parent = candidates[0] if candidates else None
+            self._report_choice(parent, candidates)
+            return parent
+
+    def _report_choice(self, parent, candidates):
         if parent is not None and self.observe:
             self.observe("parent_choice", node_id=parent.node_id, round=self.expansion_count + 1,
                          visits=parent.visits, uct=parent.uct() if parent.visits else None,
                          candidates=[{"node_id": n.node_id, "visits": n.visits,
                                       "uct": n.uct() if n.visits else None}
                                      for n in candidates])
-        return parent
 
     def _frontier(self):
         # Traverse through partially expanded ancestors. The DFS order preserves
@@ -292,15 +322,19 @@ class Coordinator:
                 if not remaining:
                     self._schedule_event("waiting", queue, futures, reason="budget")
                     return
-                candidates = self._frontier()
-                if not candidates:
-                    self._schedule_event("waiting", queue, futures, reason="no_candidate")
+                revision, candidates = self._rank_parents()
+                protected = sum(job.child.depth < candidates[0].depth for job in futures.values()) if candidates else 0
+                # Commit only the choice under the publication lock. Event output
+                # and branch reservations may block and must stay outside it.
+                with self._epoch_lock:
+                    if not self._ranking_current(revision):
+                        continue
+                    parent = candidates[0] if candidates and remaining > protected else None
+                if parent is None:
+                    reason = "shallower_pending" if candidates else "no_candidate"
+                    self._schedule_event("waiting", queue, futures, reason=reason)
                     return
-                protected = sum(job.child.depth < candidates[0].depth for job in futures.values())
-                if remaining <= protected:
-                    self._schedule_event("waiting", queue, futures, reason="shallower_pending")
-                    return
-                parent = self._select(candidates)
+                self._report_choice(parent, candidates)
                 if not self._reserve(queue, parent):
                     return
                 self._expanded.add(parent.node_id)
@@ -377,20 +411,24 @@ class Coordinator:
                 wait(tuple(futures), timeout=timeout, return_when=FIRST_COMPLETED)
                 for future in [f for f in futures if f.done()]:
                     job = futures.pop(future)
-                    self._dispatch(job, "discarded" if self.solver_stop.is_set() else "finished")
+                    discarded = self.solver_stop.is_set()
+                    if discarded and job.child.evaluations:
+                        # Branch release can finish after early stop, even on a failed attempt.
+                        self.discarded[job.child.node_id] = job.child
+                    self._dispatch(job, "discarded" if discarded else "finished")
                     job.parent.pending_children -= 1
                     try:
                         result = future.result()
                     except ExpansionStopped:
                         continue
                     except ExpansionFailed:
-                        if not self.solver_stop.is_set():
+                        if not discarded:
                             job.parent.children.append(job.child)
                         continue
                     except BaseException as exc:
                         self.record_error(exc)
                         continue
-                    if self.solver_stop.is_set():
+                    if discarded:
                         # The turn may have finished just before the stop, while
                         # the worker was still releasing its private branch.
                         if self.on_discarded:
@@ -465,42 +503,43 @@ class Coordinator:
         if revision is None:
             return
         with self._epoch_lock:
-            if self.latest_revision is None or revision > self.latest_revision:
-                self.latest_revision = revision
+            if self.latest_revision is not None and revision <= self.latest_revision:
+                return
+            self.latest_revision = revision
             if self.search_policy == "versioned":
-                if (self._pending_epoch_revision is None
-                        or revision > self._pending_epoch_revision):
-                    self._pending_epoch_revision = revision
+                self._pending_epoch_revision = revision
+            else:
+                self.required_revision = None
+                self.values_dirty.set()
 
-    def consume_revision(self, revision: int | None) -> None:
-        """Record an already-rescored revision without queuing another epoch.
-
-        Challenge forces a whole-tree rescore inline; it must not also leave a
-        pending epoch that would rescore the same revision again on the next
-        coordinator loop.
-        """
+    def consume_revision(self, revision: int | None, *, challenge_satisfied: bool = False) -> bool:
+        """Commit an aligned revision and its stop decision atomically with publication."""
         if revision is None:
-            return
+            return False
         with self._epoch_lock:
-            if self.latest_revision is None or revision > self.latest_revision:
-                self.latest_revision = revision
-            self.required_revision = revision
+            if self.latest_revision is not None and revision < self.latest_revision:
+                return False
+            self.latest_revision = self.required_revision = revision
             if self._pending_epoch_revision is not None and self._pending_epoch_revision <= revision:
                 self._pending_epoch_revision = None
+            if challenge_satisfied:
+                self.challenge_satisfied = True
+            return True
 
     def _drain_epoch_if_ready(self, queue, futures) -> None:
-        with self._epoch_lock:
-            if self._pending_epoch_revision is None:
-                return
-            if futures or queue:
-                return
-            revision = self._pending_epoch_revision
-            self._pending_epoch_revision = None
-            self.epoch_in_progress = True
-        try:
-            self._rebuild_epoch(revision)
-        finally:
-            self.epoch_in_progress = False
+        if futures or queue:
+            return
+        while True:
+            with self._epoch_lock:
+                revision = self._pending_epoch_revision
+                if revision is None:
+                    return
+                self._pending_epoch_revision = None
+                self.epoch_in_progress = True
+            try:
+                self._rebuild_epoch(revision)
+            finally:
+                self.epoch_in_progress = False
 
     def _rebuild_epoch(self, revision: int) -> None:
         if self.rescore_fn is None:
@@ -515,18 +554,12 @@ class Coordinator:
         started = time.monotonic()
         scored = 0
         for node in nodes:
-            if self.pipelined and self._pending_epoch_revision is not None:
-                # The next pass covers the entire tree. Avoid scoring remaining
-                # nodes twice with the newly published Oracle.
+            if self._pending_epoch_revision is not None:
                 break
-            try:
-                score, feedback, passed, scored_revision = self.rescore_fn(node, revision)
-            except ExpansionFailed as exc:
-                node.record_retest_failure(revision, exc, "epoch_retest", self.observe)
-                continue
-            node.record_evaluation(scored_revision, float(score), str(feedback), passed)
-            scored += scored_revision == revision
-        recompute_values(self.root)
+            if self.check:
+                self.check()
+            scored += node.ensure_evaluation(revision, self.rescore_fn, "epoch_retest", self.observe)
+        recompute_values(self.root, revision)
         if self.observe:
             self.observe(
                 "epoch",
@@ -656,7 +689,8 @@ class Coordinator:
         child.solution, child.query = exp.output, exp.query
         child.record_evaluation(exp.oracle_version, exp.score, exp.feedback, exp.passed)
         parent.children.append(child)
-        backprop(child, exp.score)
+        reward = exp.score if candidate_eligible(child, self.latest_revision) else 0.0
+        backprop(child, reward)
         if self.on_completed:
             self.on_completed(parent, child, exp)
         self._record_batch_score(child)
@@ -691,10 +725,6 @@ class Coordinator:
     def set_challenge_fn(self, fn: Callable[[int], None]) -> None:
         self.on_challenge = fn
 
-    def finish_challenge(self, success: bool) -> None:
-        if success:
-            self.challenge_satisfied = True
-
     def _stop_requested(self) -> bool:
         return self.first_error is not None or self.run_context.cancelled or self.challenge_satisfied or (
             self.abort_requested is not None and self.abort_requested()
@@ -717,7 +747,7 @@ class Coordinator:
         if children:
             for child in sorted(children, key=lambda item: item.uct(), reverse=True):
                 yield from self._eligible_leaves(child)
-        else:
+        elif node is self.root or candidate_eligible(node, self.required_revision):
             yield node
 
 HostCoordinator = Coordinator

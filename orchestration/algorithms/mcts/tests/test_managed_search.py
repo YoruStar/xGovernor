@@ -470,7 +470,7 @@ class ManagedSearchTests(unittest.TestCase):
 
         strategy = SimpleNamespace(prepare=lambda _: None, _author_init=lambda _: None,
                                    oracle_ready=threading.Event(), expand=expand)
-        strategy.run_challenge = lambda executor, batch: executor.coordinator.finish_challenge(True)
+        strategy.run_challenge = lambda executor, batch: executor.coordinator.consume_revision(0, challenge_satisfied=True)
         run = RunExecutor(_params(), None, emit, strategy=strategy, managed_parameters={
             "max_iters": 2, "branching": 2, "max_concurrent": 3, **options,
         })

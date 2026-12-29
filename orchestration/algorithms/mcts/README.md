@@ -43,7 +43,7 @@ python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 | `max_concurrent` | int，默认 `3` | `>= 1` | 同时运行的求解者（Solver）作业数上限。 |
 | `selection_max_candidates` | int，默认不限 | `>= 1` | 最高分候选按遍历顺序去重后，最多送审的份数。超过上限的候选会写入终选说明。 |
 | `scheduling_policy` | string，默认 `auto` | `auto`、`async`、`batch` | 兼容时对固定宽度扩展启用流水线调度，或使用 `batch` 强制采用原有批处理调度器。 |
-| `search_policy` | string，默认 `default` | `default`、`versioned` | `versioned` 在每次出题者（Author）/ Oracle 修订后用最新 Oracle 重评整棵树并重建 UCT；`default` 保持原有的逐节点评测，不全局重建。 |
+| `search_policy` | string，默认 `default` | `default`、`versioned` | `versioned` 在每次出题者（Author）发布新版 Oracle 后补齐整棵树的评分。`default` 在扩展时按需复测父节点，终选前补齐其余候选。两种模式都只用最新版本的合格分数计算树价值。 |
 | `fork_policy` | string，默认 `fixed` | `fixed`、`dynamic`、`pre_write` | `fixed` 每批调度 `branching` 个兄弟节点；`dynamic` 由分叉评审决定是否继续探索，宿主不支持 `job_progress` 时回退为 `fixed`；`pre_write` 让首批兄弟节点共享求解者的阅读历史。 |
 | `challenge` | bool，默认 `false` | `true`、`false` | 当一整批 `branching` 个叶子节点均得 1.0 时，强制触发出题者修订并重评整棵树。 |
 | `challenge_mode` | string，默认 `any_pass` | `any_pass`、`all_pass` | 挑战修订后，`any_pass` 只要任一重评节点得 1.0 即通过；`all_pass` 要求所有候选节点均得 1.0。 |
@@ -79,6 +79,10 @@ python3 -m unittest discover -s orchestration/algorithms/mcts/tests -v
 
 出题者从初始化、各轮修订到最终选择全程保持一条活跃分支。每次发布的 Oracle 都对应一个用于评分和恢复的快照。若修订无效或中断，受影响的会话会被丢弃，下一次修订或评审可从最近一次已发布的快照恢复。
 
-进入最终选择前，协调器会取消待处理的记忆任务、等待活跃的出题者回合结束，并完成剩余的 `versioned` 重测。选择器会在隔离分支上将每个候选与干净的搜索根节点做对比，对生成的产品差异去重，仅将去重后的补丁和任务说明发给出题者会话评审。评审规则由选择器角色配置提供。运行结束时释放出题者分支。
+进入最终选择前，协调器会取消待处理的记忆任务、等待活跃的出题者回合结束，并按最新发布的 Oracle 补齐评分。同一候选在同一版本下只测一次。复测失败会使旧分失效，达到回合上限的候选必须在新版验证中通过才有终选资格。
+
+`solver_input.parent_revision` 表示求解者收到的父节点反馈版本。`evaluation`、`evaluation_failed` 和 `selection_decision` 中的 `revision` 表示评分版本，`valid` 表示有有效测量，`eligible` 表示有资格参与该版本的终选排名。
+
+选择器会在隔离分支上将每个候选与干净的搜索根节点做对比，对生成的产品差异去重，仅将去重后的补丁和任务说明发给出题者会话评审。评审规则由选择器角色配置提供。运行结束时释放出题者分支。
 
 当搜索结束且存在合格候选时，按常规流程执行导出与正式评测。若没有合格候选，运行以 `failed` 结束。若存在失败节点，失败信息会指出搜索中观测到的首个失败及其原因的首行。
