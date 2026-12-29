@@ -170,7 +170,7 @@ impl E2bExecFailure {
         self.execution_state == Some(ExecutionState::NotStarted)
             || matches!(
                 self.operation_error,
-                Some(OperationError::NotFound { .. } | OperationError::PermissionDenied { .. })
+                Some(OperationError::PermissionDenied { .. })
             )
     }
 
@@ -348,7 +348,7 @@ async fn supervise_flight(
     tokio::pin!(lease_failed);
     let mut failure = None;
 
-    let (outcome, confirmed) = 'flight: loop {
+    let (mut outcome, confirmed) = 'flight: loop {
         let request = start.take();
         let initial = request.is_some();
         let connect_at = next_connect;
@@ -477,6 +477,12 @@ async fn supervise_flight(
     state.execution.complete(flight, confirmed);
     drop(_lease);
     if let Some(result) = result {
+        // A foreground exit receipt can precede the guard's final cleanup.
+        if let Err(error) = &mut outcome {
+            if confirmed && error.execution_state == Some(ExecutionState::RunningOrCompleted) {
+                error.execution_state = Some(ExecutionState::StopConfirmed);
+            }
+        }
         let _ = result.send(outcome);
     }
 }
@@ -636,7 +642,13 @@ async fn open_process_response(
             started_at.elapsed().as_millis(),
         );
         let operation_error = match status {
-            StatusCode::NOT_FOUND => OperationError::NotFound { path: message },
+            // Start launches the guard without a cwd. Connect cannot establish
+            // whether the original command ran.
+            StatusCode::NOT_FOUND if start => {
+                let mut error = E2bExecFailure::transport(failure);
+                error.execution_state = Some(ExecutionState::NotStarted);
+                return Err(error);
+            }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 OperationError::PermissionDenied { path: message }
             }

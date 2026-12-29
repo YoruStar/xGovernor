@@ -33,12 +33,18 @@ impl TerminalLimits {
     ) -> Result<Value, platform_contracts_operation::OperationError> {
         request.timeout_ms = self.timeout_ms;
         let result = backend.exec().exec(request).await?;
+        let exit_code = result
+            .exit_code
+            .ok_or_else(|| OperationError::ExecutionFailed {
+                message: "Missing terminal exit code".into(),
+            })?;
         Ok(self.output(
             result.stdout,
             result.stderr,
             requested_bytes,
             false,
-            json!({"exitCode":result.exit_code,"timedOut":result.timed_out}),
+            exit_code,
+            result.timed_out,
         ))
     }
 
@@ -48,7 +54,8 @@ impl TerminalLimits {
         stderr: Vec<u8>,
         requested_bytes: Option<u64>,
         interrupted: bool,
-        status: Value,
+        exit_code: i32,
+        timed_out: bool,
     ) -> Value {
         bytes.extend(stderr);
         let (mut output, mut truncated) = tool_output::bytes(
@@ -66,7 +73,19 @@ impl TerminalLimits {
             output.drain(..start);
             truncated |= start != 0;
         }
-        json!({"output":output,"truncated":truncated || interrupted,"exitStatus":status})
+        json!({
+            "output": output,
+            "truncated": truncated || interrupted,
+            "exitStatus": {
+                "exitCode": exit_code,
+                "_meta": {"org.openeuler.xgovernor/terminal": {
+                    "timedOut": timed_out,
+                    "timeoutSource": timed_out.then_some("sandbox"),
+                    "timeoutMs": self.timeout_ms.filter(|ms| *ms > 0),
+                    "stopConfirmed": true,
+                }},
+            },
+        })
     }
 }
 
@@ -153,38 +172,44 @@ impl TerminalLimits {
         self,
         requested_bytes: Option<u64>,
         result: Result<Value, OperationError>,
-        stopped: bool,
     ) -> TerminalOutcome {
         match result {
             Ok(output) => TerminalOutcome::Exited(output),
             Err(OperationError::ExecutionInterrupted {
-                state: ExecutionState::RunningOrCompleted,
+                state: ExecutionState::StopConfirmed,
                 stdout,
                 stderr,
                 exit_code: Some(exit_code),
-                timed_out,
+                timed_out: Some(timed_out),
                 ..
             }) => TerminalOutcome::Exited(self.output(
                 stdout,
                 stderr,
                 requested_bytes,
                 true,
-                json!({"exitCode":exit_code,"timedOut":timed_out}),
+                exit_code,
+                timed_out,
             )),
-            Err(
-                OperationError::Transport { .. }
-                | OperationError::ExecutionInterrupted {
-                    state: ExecutionState::RunningOrCompleted,
-                    ..
-                },
-            ) => TerminalOutcome::Unconfirmed,
             Err(OperationError::ExecutionInterrupted {
                 state: ExecutionState::NotStarted,
                 ..
-            }) if stopped => TerminalOutcome::Exited(
-                json!({"output":"","truncated":false,"exitStatus":{"exitCode":null}}),
+            }) => TerminalOutcome::Rejected(
+                Error::new(-32602, "Terminal command did not start")
+                    .data(json!({"reason": "not_started"})),
             ),
-            Err(error) => TerminalOutcome::Rejected(operation_error(error)),
+            Err(OperationError::NotFound { .. } | OperationError::NotDirectory { .. }) => {
+                TerminalOutcome::Rejected(
+                    Error::new(-32602, "Working directory missing or not a directory")
+                        .data(json!({"reason": "invalid_path"})),
+                )
+            }
+            Err(
+                error @ (OperationError::InvalidPath { .. }
+                | OperationError::PermissionDenied { .. }
+                | OperationError::SandboxPolicyDenied { .. }),
+            ) => TerminalOutcome::Rejected(operation_error(error)),
+            // Only an explicit pre-launch rejection permits release without an exit receipt.
+            Err(_) => TerminalOutcome::Unconfirmed,
         }
     }
 }
@@ -322,16 +347,13 @@ impl Operations for AcpOperations {
                 if turn.cancel.is_cancelled() {
                     return Err(Error::invalid_params());
                 }
-                let cancelled = stop.clone();
                 let task = tokio::spawn(with_operation_context(context, async move {
                     let result = limits
                         .execute(backend.as_ref(), exec, request.output_byte_limit)
                         .await;
-                    sender.send_replace(Some(limits.terminal_result(
-                        request.output_byte_limit,
-                        result,
-                        cancelled.is_cancelled(),
-                    )));
+                    sender.send_replace(Some(
+                        limits.terminal_result(request.output_byte_limit, result),
+                    ));
                 }));
                 terminals.insert(id.clone(), Terminal { result, task, stop });
                 Ok(json!({"terminalId":id}))

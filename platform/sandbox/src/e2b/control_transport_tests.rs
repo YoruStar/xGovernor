@@ -91,6 +91,11 @@ pub(super) enum StreamTail {
         allow_delete: Arc<std::sync::atomic::AtomicBool>,
     },
     Close,
+    StartNotFound,
+    MissingEnd(Arc<Notify>),
+    PartialOutput {
+        guard_exit: i32,
+    },
     ObserveStop(Arc<AtomicBool>),
     Download(Arc<Notify>),
     Lease(Arc<AtomicUsize>),
@@ -195,8 +200,16 @@ pub(super) async fn endpoint(
                         socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                         return;
                     }
+                    if path.ends_with("/Start") && matches!(tail, StreamTail::StartNotFound) {
+                        assert!(body["process"]["cwd"].is_null());
+                        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        return;
+                    }
                     if path.ends_with("/Connect") {
                         socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        if let StreamTail::MissingEnd(reconnected) = &tail {
+                            reconnected.notify_one();
+                        }
                         return;
                     }
                     if path.ends_with("/SendSignal") {
@@ -326,12 +339,21 @@ pub(super) async fn endpoint(
                     processes.lock().unwrap().remove(&tag);
                     let code = status.unwrap().code().unwrap_or(-1);
                     let _ = finished.send(code);
+                    let code = if let StreamTail::PartialOutput { guard_exit } = &tail {
+                        bytes.remove(0);
+                        *guard_exit
+                    } else {
+                        code
+                    };
                     let mut data = frame(
                         json!({"event":{"data":{"stdout":base64::engine::general_purpose::STANDARD.encode(bytes)}}}),
                     );
                     data.extend(frame(json!({"event":{"data":{"stderr":base64::engine::general_purpose::STANDARD.encode(errors)}}})));
                     let end = frame(json!({"event":{"end":{"exitCode":code}}}));
                     socket.write_all(&data).await.unwrap();
+                    if matches!(tail, StreamTail::MissingEnd(_)) {
+                        return;
+                    }
                     if let StreamTail::Reclaim {
                         written, closed, ..
                     } = &tail
@@ -592,6 +614,88 @@ async fn confirmed_remote_deadline_keeps_the_command_timeout_and_partial_output(
         }
         other => panic!("expected timeout receipt, got {other:?}"),
     }
+    assert!(state.execution.unconfirmed_tags().is_empty());
+    endpoint.abort();
+}
+
+#[tokio::test]
+async fn foreground_exit_requires_guard_cleanup_even_with_partial_output() {
+    for guard_exit in [0, 1] {
+        let (state, _, _, endpoint) = endpoint(StreamTail::PartialOutput { guard_exit }).await;
+        let error = E2bExec::new(state.clone())
+            .exec(ExecRequest {
+                command: "printf".into(),
+                args: vec!["hello".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        let expected = if guard_exit == 0 {
+            ExecutionState::StopConfirmed
+        } else {
+            ExecutionState::RunningOrCompleted
+        };
+        assert!(matches!(error, OperationError::ExecutionInterrupted {
+            state, exit_code: Some(0), timed_out: Some(false), stdout, ..
+        } if state == expected && stdout == b"ello"));
+        assert_eq!(
+            state.execution.unconfirmed_tags().is_empty(),
+            guard_exit == 0
+        );
+        endpoint.abort();
+    }
+}
+
+#[tokio::test]
+async fn connect_404_after_command_exit_leaves_cleanup_unconfirmed() {
+    let reconnected = Arc::new(Notify::new());
+    let (state, _, _, endpoint) = endpoint(StreamTail::MissingEnd(reconnected.clone())).await;
+    let exec = E2bExec::new(state.clone());
+    let request = ExecRequest {
+        command: "true".into(),
+        ..Default::default()
+    };
+    let cancel = request.cancel.clone();
+    let caller = tokio::spawn(async move { exec.exec(request).await });
+    tokio::time::timeout(Duration::from_secs(4), reconnected.notified())
+        .await
+        .unwrap();
+    cancel.cancel();
+    tokio::time::pause();
+    tokio::time::advance(crate::exec_control::CLEANUP_WAIT).await;
+    assert!(matches!(
+        caller.await.unwrap(),
+        Err(OperationError::ExecutionInterrupted {
+            state: ExecutionState::RunningOrCompleted,
+            exit_code: Some(0),
+            timed_out: Some(false),
+            ..
+        })
+    ));
+    assert_eq!(state.execution.unconfirmed_tags().len(), 1);
+    state.confirm_deleted().unwrap();
+    endpoint.abort();
+}
+
+#[tokio::test]
+async fn start_404_rejects_the_guard_without_a_working_directory_error() {
+    let (state, _, _, endpoint) = endpoint(StreamTail::StartNotFound).await;
+    let exec = E2bExec::new(state.clone());
+    let request = ExecRequest {
+        command: "pwd".into(),
+        cwd: Some(BackendPath("/tmp".into())),
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(Duration::from_secs(4), exec.exec(request))
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(OperationError::ExecutionInterrupted {
+            state: ExecutionState::NotStarted,
+            ..
+        })
+    ));
     assert!(state.execution.unconfirmed_tags().is_empty());
     endpoint.abort();
 }

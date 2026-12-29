@@ -34,9 +34,10 @@ function workspacePath(cwd, path) {
 class UnknownOutcome extends Error {}
 class TerminalRejected extends Error {}
 
-async function call(socket, method, params, signal) {
+async function call(socket, method, params, signal, effects) {
   signal?.throwIfAborted();
   const mutates = method === "fs/write_text_file" || method === "terminal/create";
+  if (mutates && effects.blocked) throw effects.blocked;
   let sent = false;
   const frame = await new Promise((resolve, reject) => {
     const stream = createConnection(socket);
@@ -59,6 +60,8 @@ async function call(socket, method, params, signal) {
     });
     stream.on("connect", () => {
       if (signal?.aborted) return abort();
+      // A concurrent terminal may have lost its cleanup receipt during connect.
+      if (mutates && effects.blocked) return stream.destroy(effects.blocked);
       // Closing this socket cannot cancel a request already forwarded to ACP.
       if (mutates) signal?.removeEventListener("abort", abort);
       sent = true;
@@ -70,7 +73,7 @@ async function call(socket, method, params, signal) {
   });
   if (frame?.error?.message && !(mutates && frame.error.code === -32800)) {
     if (method === "terminal/wait_for_exit" && frame.error.code === -32602 &&
-        ["permission_denied", "invalid_path"].includes(frame.error.data?.reason)) {
+        ["permission_denied", "invalid_path", "not_started"].includes(frame.error.data?.reason)) {
       throw new TerminalRejected(frame.error.message);
     }
     throw new Error(frame.error.message);
@@ -86,7 +89,16 @@ async function call(socket, method, params, signal) {
 function sideEffects() {
   let tail = Promise.resolve();
   let blocked;
-  return (signal, run) => new Promise((resolve, reject) => {
+  // Reads run concurrently, but their terminals can also lose a cleanup receipt.
+  const observe = async (run) => {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof UnknownOutcome) blocked ??= error;
+      throw error;
+    }
+  };
+  const schedule = (signal, run, mutates) => !mutates ? observe(run) : new Promise((resolve, reject) => {
     const cancel = () => reject(signal.reason);
     signal?.throwIfAborted();
     signal?.addEventListener("abort", cancel, { once: true });
@@ -95,15 +107,24 @@ function sideEffects() {
       if (signal?.aborted) return;
       if (blocked) return reject(blocked);
       try {
-        const result = await run();
+        const result = await observe(run);
         signal?.throwIfAborted();
         resolve(result);
       } catch (error) {
-        if (error instanceof UnknownOutcome) blocked = error;
         reject(error);
       }
     });
   });
+  return { schedule, get blocked() { return blocked; } };
+}
+
+function terminalMeta(status) {
+  const meta = status?._meta?.["org.openeuler.xgovernor/terminal"];
+  if (meta !== undefined && (meta?.stopConfirmed !== true || typeof meta.timedOut !== "boolean" ||
+      !Number.isInteger(status.exitCode))) {
+    throw new UnknownOutcome("Terminal cleanup unconfirmed");
+  }
+  return meta;
 }
 
 async function terminal(rpc, signal, command, args, cwd) {
@@ -111,12 +132,14 @@ async function terminal(rpc, signal, command, args, cwd) {
   let settled = false;
   try {
     ({ terminalId } = await rpc("terminal/create", { command, args, cwd }, signal));
-    const { exitCode } = await rpc("terminal/wait_for_exit", { terminalId }, signal);
+    const status = await rpc("terminal/wait_for_exit", { terminalId }, signal);
+    const meta = terminalMeta(status);
     settled = true;
-    const { output, truncated } = await rpc("terminal/output", { terminalId }, signal);
-    return { output, truncated, exitCode };
+    const { output, truncated, exitStatus } = await rpc("terminal/output", { terminalId }, signal);
+    const timeout = [meta, terminalMeta(exitStatus)].find(m => m?.timedOut);
+    return { output, truncated, exitCode: status.exitCode ?? exitStatus?.exitCode, timeout };
   } catch (error) {
-    // A rejected working directory prevents launch. Only the handle needs release.
+    // A rejected command never started. Only the handle needs release.
     if (error instanceof TerminalRejected) settled = true;
     throw error;
   } finally {
@@ -140,12 +163,19 @@ async function cleanup(rpc, id, settled) {
       try {
         await rpc("terminal/kill", id);
       } finally {
-        await rpc("terminal/wait_for_exit", id);
+        terminalMeta(await rpc("terminal/wait_for_exit", id));
       }
     }
   } finally {
     await rpc("terminal/release", id);
   }
+}
+
+function report({ exitCode, output, truncated, timeout }, pageText) {
+  const limit = timeout?.timeoutMs ? ` after ${timeout.timeoutMs} ms` : "";
+  const prefix = timeout ? `Command timed out${limit}, stopped. ` : "";
+  const body = pageText ?? output + (truncated ? "\n[truncated]" : "");
+  return `${prefix}exit=${exitCode ?? "unknown"}\n${body}`;
 }
 
 function page({ output, truncated }, start, limit, entries) {
@@ -214,7 +244,16 @@ async function execute(tool, args, cwd, rpc, signal, entries) {
   const path = resolve(cwd, args.path ?? ".");
   const read = async (range = {}) => (await rpc("fs/read_text_file", { path, ...range }, signal)).content;
   const write = (content) => rpc("fs/write_text_file", { path, content }, signal);
-  const run = (command, argv, dir = cwd) => terminal(rpc, signal, command, argv, dir);
+  const run = async (command, argv, dir = cwd) => {
+    const result = await terminal(rpc, signal, command, argv, dir);
+    // A timed-out probe must not drive a subsequent read or write, even on exit 0.
+    if (result.timeout && tool !== "shell") {
+      const start = Math.max(0, (args.offset ?? 1) - 1);
+      const paged = tool === "grep" || tool === "glob" || command === "ls";
+      throw new Error(report(result, paged ? page(result, start, args.limit, entries) : undefined));
+    }
+    return result;
+  };
   switch (tool) {
     case "read": {
       const { exitCode } = await run("test", ["-d", path]);
@@ -258,8 +297,7 @@ async function execute(tool, args, cwd, rpc, signal, entries) {
       if (args.background) throw new Error("Background commands are disabled");
       const shell = ["bash", "-c", args.command];
       const command = args.timeout > 0 ? ["timeout", `${args.timeout / 1000}s`, ...shell] : shell;
-      const { output, exitCode, truncated } = await run(command[0], command.slice(1), resolve(cwd, args.workdir ?? "."));
-      return `exit=${exitCode ?? "unknown"}\n${output}` + (truncated ? "\n[truncated]" : "");
+      return report(await run(command[0], command.slice(1), resolve(cwd, args.workdir ?? ".")));
     }
   }
 }
@@ -269,7 +307,7 @@ export default {
   async setup(ctx) {
     const socket = process.env.XG_OPENCODE_ACP_SOCKET;
     const cwd = process.env.XG_OPENCODE_REMOTE_ROOT ?? ctx.location.directory;
-    const enqueue = sideEffects();
+    const effects = sideEffects();
     const configured = process.env.XGOVERNOR_AGENT_SEARCH_ENTRIES;
     let entries = Infinity;
     if (configured !== undefined) {
@@ -312,7 +350,7 @@ export default {
               source: { type: "tool", messageID: context.messageID, id: context.id },
             });
             const rpc = (method, params, signal) =>
-              call(socket, method, { sessionId: context.sessionID, ...params }, signal);
+              call(socket, method, { sessionId: context.sessionID, ...params }, signal, effects);
             const input = { ...args };
             for (const key of ["path", "workdir"]) {
               const local = ctx.location.directory;
@@ -322,7 +360,7 @@ export default {
             }
             const run = () => execute(tool.id, input, cwd, rpc, context.signal, entries);
             const mutates = ["edit", "write", "shell"].includes(tool.id);
-            return { content: await (mutates ? enqueue(context.signal, run) : run()) };
+            return { content: await effects.schedule(context.signal, run, mutates) };
           };
         });
       }

@@ -64,6 +64,20 @@ for line in sys.stdin:
                 assert response["error"]["code"] == -32602
                 assert response["error"]["data"]["reason"] == "permission_denied"
             assert "result" in callback("terminal/release", **terminal)
+            for command, cwd, reason in (
+                ("pwd", "/missing", "invalid_path"),
+                ("pwd", "/file", "invalid_path"),
+                ("rejected", "/", "not_started"),
+                ("cancel_before_start", "/", "not_started"),
+            ):
+                terminal = callback("terminal/create", command=command, cwd=cwd)["result"]
+                if command == "cancel_before_start":
+                    assert "result" in callback("terminal/kill", **terminal)
+                for method in ("terminal/wait_for_exit", "terminal/output"):
+                    error = callback(method, **terminal)["error"]
+                    assert error["code"] == -32602 and error["data"]["reason"] == reason
+                    assert "private diagnostics" not in json.dumps(error)
+                assert "result" in callback("terminal/release", **terminal)
             assert callback("fs/read_text_file", path="/invalid")["error"]["code"] == -32602
             assert callback("fs/read_text_file", path="/offline")["error"]["code"] == -32603
         if scenario == "terminal_stops":
@@ -72,8 +86,19 @@ for line in sys.stdin:
             assert "result" in callback("terminal/kill", **terminal)
             assert callback("terminal/wait_for_exit", **terminal)["result"]["exitCode"] == 137
             assert "result" in callback("terminal/release", **terminal)
-            timed = callback("terminal/create", command="timeout")["result"]
-            assert callback("terminal/wait_for_exit", **timed)["result"]["timedOut"]
+            for command, code, timed_out in (("timeout", 143, True), ("timeout0", 0, True), ("exit143", 143, False)):
+                terminal = callback("terminal/create", command=command)["result"]
+                status = callback("terminal/wait_for_exit", **terminal)["result"]
+                output = callback("terminal/output", **terminal)["result"]
+                assert status == output["exitStatus"] and status["exitCode"] == code
+                meta = status["_meta"]["org.openeuler.xgovernor/terminal"]
+                assert meta["timedOut"] is timed_out and meta["stopConfirmed"] is True
+                assert meta["timeoutMs"] == 2500
+                if timed_out:
+                    assert meta["timeoutSource"] == "sandbox"
+                assert output["output"] == ("partial" if command == "timeout" else "output")
+                assert output["truncated"] is (command == "timeout")
+                assert "result" in callback("terminal/release", **terminal)
             assert "exitStatus" not in callback("terminal/output", **sibling)["result"]
             assert "result" in callback("terminal/release", **sibling)
             assert "result" in callback("fs/read_text_file", path="/exact")
@@ -84,9 +109,11 @@ for line in sys.stdin:
             pending = request["id"]
             continue
         if scenario == "lost_terminal":
-            terminal = callback("terminal/create", command="disconnect")["result"]
-            assert "error" in callback("terminal/kill", **terminal)
-            assert "error" in callback("terminal/release", **terminal)
+            for command in ("disconnect", "no_receipt", "unconfirmed_exit"):
+                terminal = callback("terminal/create", command=command)["result"]
+                for method in ("wait_for_exit", "output", "kill", "release", "output"):
+                    response = callback("terminal/" + method, **terminal)
+                    assert response["error"]["code"] == -32603 and "result" not in response
             assert "result" in callback("fs/read_text_file", path="/exact")
             tool(0, "completed")
         if scenario in ("withdraw_write", "lost_write"):
