@@ -25,7 +25,8 @@ class RpcHostCapabilities:
         self.granted = set(granted)
         self.jobs = jobs or JobRegistry()
         self.jobs.register_run(self.run_id)
-        self.peer = RpcPeer(transport, external_dispatch=external_dispatch, on_notification=self._on_notification)
+        self.peer = RpcPeer(transport, external_dispatch=external_dispatch, on_notification=self._on_notification,
+                            identity=(plugin_id, run_id))
         self.profile_policies: dict[str, dict[str, str]] = {}
 
     def _on_notification(self, message: dict[str, Any]) -> None:

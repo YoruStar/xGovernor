@@ -118,6 +118,18 @@ test("reads the standalone result from a run directory", () => {
   assert.equal(rec.result.answer, "a");
 });
 
+test("an interrupted replay distinguishes a missing challenge result from a live challenge", () => {
+  const rec = { run: { status: "interrupted" }, events: [mcts("challenge_started", { parent_id: "root", revision: 0 })] };
+  const state = R.project(rec);
+  assert.equal(R.summarize(rec, state, false).challenge.incomplete, false);
+  const challenge = R.summarize(rec, state, true).challenge;
+  assert.equal(challenge.text, "运行已中断，未收到挑战结果");
+  assert.equal(challenge.incomplete, true);
+  assert.equal(challenge.success, null);
+  rec.events.push(mcts("challenge_result", { parent_id: "root", success: true, passed_nodes: ["n"] }));
+  assert.equal(R.summarize(rec, R.project(rec), true).challenge.success, true);
+});
+
 test("a failed revision retains the published oracle and closes its challenge", () => {
   sequence = 0;
   const run = R.normalize({ ...header, events: [

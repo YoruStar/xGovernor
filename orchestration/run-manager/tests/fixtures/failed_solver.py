@@ -44,8 +44,9 @@ for line in sys.stdin:
     elif method == "session/prompt":
         first_turn = Path(__file__).with_name("first-turn")
         if Path(__file__).name == "lost-receipt" and not first_turn.exists():
-            lose_receipt(product)
+            # Losing the receipt can terminate this session before the callback returns.
             first_turn.write_text(str(product.parent))
+            lose_receipt(product)
         else:
             if Path(__file__).name == "lost-receipt":
                 assert not Path(first_turn.read_text()).exists()

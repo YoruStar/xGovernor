@@ -64,7 +64,7 @@ def _stop(child, grace_ms, pump):
 def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_fd=None,
                 *, stop_on_exit=False):
     if cancelled():
-        return None, False
+        return None, False, False
 
     try:
         child = subprocess.Popen(
@@ -73,7 +73,7 @@ def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_
         )
     except (OSError, ValueError) as error:
         output("stderr", str(error).encode())
-        return None, False
+        return None, False, False
     deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms else None
     streams = (child.stdout, child.stderr)
     with child.stdout, child.stderr, selectors.DefaultSelector() as selector:
@@ -99,7 +99,7 @@ def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_
                 else:
                     selector.unregister(key.fileobj)
 
-        timed_out = False
+        timed_out = stopped = False
         while True:
             # Keep the leader's PID owned until either reporting its exit or
             # using it to signal the command's process group.
@@ -114,7 +114,9 @@ def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_
                     _reap_available(child)
                 break
             timed_out = deadline is not None and time.monotonic() >= deadline
-            if timed_out or disconnected or cancelled():
+            # Once foreground exit is observed, descendant cleanup cannot change this receipt.
+            stopped = not timed_out and (disconnected or cancelled())
+            if timed_out or stopped:
                 _stop(child, grace_ms, pump)
                 break
             wait = POLL_INTERVAL if deadline is None else min(POLL_INTERVAL, deadline - time.monotonic())
@@ -132,4 +134,4 @@ def run_command(argv, cwd, env, timeout_ms, grace_ms, cancelled, output, cancel_
                     break
                 output(name, data)
                 remaining -= len(data)
-    return child.returncode, timed_out
+    return child.returncode, timed_out, stopped

@@ -28,6 +28,8 @@ Agent 回合与命令执行先返回回执，随后按序发送 `host.job.*` 通
 
 结果不确定的变更会在有界后端调用超时内按原标识对账。若仍未决，worker 会终止算法并在清理前记录运行失败及未决的操作/资源标识，不返回可能诱导换键重试的普通 RPC 错误。`RpcError::try_from` 拒绝 `OutcomeUnknown`，强制调用方显式处理。
 
+取消运行时，`plugin.cancel` 唤醒该运行仍在等待宿主回执的调用。已收到的回执仍然有效。尚未受理的请求可以返回 `CANCELLED`（-32005）。已发出且未收到回执的变更结果未知，Python SDK 在 `RunCancelled.operation` 中保留运行 ID、方法和幂等键。算法应停止提交，由宿主按原标识对账并回收资源。
+
 隔离级别满足顺序为 `none`、`workspace`、`container`、`sandbox`：裸 worktree 无安全隔离，Docker 与宿主机共享内核（`container`），E2B 提供沙箱边界（`sandbox`）。能力声明须如实反映部署保障。需求项包含 `can_reset_history`；若后端不支持该能力，准入阶段必须拒绝不继承历史的评分模式。
 
 已完成的作业携带可选的 `outcome`。缺省表示自然完成；`max_turns` 表示适配器拒绝了继续发起模型步进；`model_output_limit` 表示最终响应触及模型输出上限并携带 `truncated: true`。两者均保留 `output` 和 `usage`。未完整结束的回合仍可产出通过独立评分的不可变工作区交付物，最终选择会记录停止原因。失败的作业保留错误信息和用量，并可能通过 `partial_output` 附带失败前已收到的文本。

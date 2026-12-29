@@ -8,7 +8,7 @@ use platform_contracts_operation::{
         path::{ResolveBase, ResolvePathRequest},
         search::{GlobRequest, GrepMode, GrepRequest},
     },
-    BackendPath,
+    BackendPath, ExecutionState, OperationError,
 };
 use platform_contracts_sandbox::*;
 use platform_sandbox::execution::OperationExecutionExt;
@@ -187,9 +187,12 @@ async fn docker_lifecycle_operations_and_recovery() {
         backend.cancel_turn("old-turn").await?;
         assert!(!task.is_finished());
         backend.cancel_turn("cancelled-turn").await?;
-        let cancelled = task.await??;
-        assert_eq!(cancelled.exit_code, None);
-        assert!(!cancelled.timed_out);
+        assert!(matches!(task.await?, Err(OperationError::ExecutionInterrupted {
+            state: ExecutionState::StopConfirmed,
+            exit_code: Some(_),
+            timed_out: Some(false),
+            ..
+        })));
         backend.finish_turn("cancelled-turn").await?;
         let stale=platform_sandbox::execution::OPERATION_CONTEXT.scope(platform_contracts_operation::OperationContext {
             turn_id:"cancelled-turn".into(),operation_id:"late".into(),

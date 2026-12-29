@@ -41,17 +41,8 @@ def main():
         stream.flush()
         sizes[name] += len(data)
 
-    # run_command stops polling once it observes foreground exit. A signal
-    # received while reaping descendants cannot change the foreground result.
-    stopped = False
-
-    def cancelled():
-        nonlocal stopped
-        stopped = stop_requested
-        return stopped
-
-    code, timed_out = run_command(
-        sys.argv[6:], cwd or None, env, timeout_ms, grace_ms, cancelled, output,
+    code, timed_out, stopped = run_command(
+        sys.argv[6:], cwd or None, env, timeout_ms, grace_ms, lambda: stop_requested, output,
         stop_on_exit=True,
     )
     # A concurrent stop can arrive while Python restores signal handlers

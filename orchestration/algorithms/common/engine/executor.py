@@ -82,6 +82,8 @@ class RunExecutor(ABC):
             granted=self.context.granted_capabilities, external_dispatch=True,
             profile_prompt=renderer.role_prompt if renderer is not None else None,
         )
+        self._cancel_pending = self.host.peer.cancel
+        self.host.peer.on_cancel = self.cancel
         self.strategy = strategy
         self.thread = threading.Thread(target=self.run, name=f"{self.context.plugin_id}-{params['run_id']}", daemon=True)
         self.reason = "cancelled by host"
@@ -114,6 +116,7 @@ class RunExecutor(ABC):
     def cancel(self, reason):
         self.reason = reason
         self.context.cancelled = True
+        self._cancel_pending(reason)
 
     def check(self):
         if self.context.cancelled:

@@ -34,6 +34,7 @@ pub struct Follow {
     selected: Vec<String>,
     nodes: BTreeMap<String, TreeNode>,
     author_round: Option<(u64, String)>,
+    pending_challenges: Vec<String>,
 }
 
 #[derive(Default, serde::Deserialize, Serialize)]
@@ -336,6 +337,13 @@ impl Follow {
             "challenge_started" | "challenge_result" => {
                 if let Some(parent) = data["parent_id"].as_str().filter(|id| !id.is_empty()) {
                     self.node(parent);
+                    if name == "challenge_started" {
+                        self.pending_challenges.push(parent.into());
+                    } else if let Some(index) =
+                        self.pending_challenges.iter().position(|id| id == parent)
+                    {
+                        self.pending_challenges.remove(index);
+                    }
                 }
             }
             _ if id.is_empty() => {}
@@ -568,8 +576,20 @@ impl Follow {
         })
     }
 
+    fn challenge_notice(&self, status: RunStatus, terminal: bool) -> Option<&'static str> {
+        if !terminal || self.pending_challenges.is_empty() {
+            return None;
+        }
+        match status {
+            RunStatus::Interrupted => Some("运行已中断，未收到挑战结果"),
+            RunStatus::Cancelled => Some("运行已取消，未收到挑战结果"),
+            RunStatus::Failed => Some("运行失败，未收到挑战结果"),
+            _ => None,
+        }
+    }
+
     fn tree(&self, run: &str, page: &Update) -> String {
-        let phase = match self.phase.unwrap_or(page.status) {
+        let phase = match self.phase.filter(|_| page.has_more).unwrap_or(page.status) {
             RunStatus::Accepted => "已接受",
             RunStatus::Running => "运行中",
             RunStatus::Cancelling => "取消中",
@@ -579,6 +599,9 @@ impl Follow {
             RunStatus::Interrupted => "中断",
         };
         let mut header = format!("{run} · {phase}");
+        if let Some(notice) = self.challenge_notice(page.status, page.terminal) {
+            header.push_str(&format!(" · {notice}"));
+        }
         if let Some((round, state)) = &self.author_round {
             header.push_str(&format!(" · 出题第 {round} 轮 {}", label(state)));
         }
@@ -667,9 +690,9 @@ impl Follow {
             .best_score()
             .map(|(id, score)| format!("{score} {id}"))
             .unwrap_or_else(|| "—".into());
-        let phase = self
-            .phase
-            .or_else(|| (!page.has_more).then_some(page.run.status))
+        let phase = (!page.has_more)
+            .then_some(page.run.status)
+            .or(self.phase)
             .map(|phase| format!("{phase:?}"))
             .unwrap_or_else(|| "—".into());
         let elapsed = self.elapsed(page.has_more || terminal);
@@ -697,8 +720,13 @@ impl Follow {
             Some((n, false)) => n.to_string(),
             None => "—".into(),
         };
+        let notice = self
+            .challenge_notice(page.run.status, terminal)
+            .filter(|_| !self.compact)
+            .map(|text| format!(" · {text}"))
+            .unwrap_or_default();
         format!(
-            "Phase {phase} · Round {}{active}{oracle} · Best {best} · Elapsed {elapsed} · Tokens {tokens}",
+            "Phase {phase}{notice} · Round {}{active}{oracle} · Best {best} · Elapsed {elapsed} · Tokens {tokens}",
             self.round
                 .map(|r| r.to_string())
                 .unwrap_or_else(|| "—".into())
@@ -921,7 +949,11 @@ impl Follow {
                     body
                 }
             };
-            page.finished = Some(body);
+            // Interactive clients leave the progress screen before printing the report.
+            page.finished = Some(match self.challenge_notice(page.status, page.terminal) {
+                Some(notice) if self.compact => format!("{notice}\n{body}"),
+                _ => body,
+            });
         }
         Ok(page)
     }
@@ -1126,6 +1158,33 @@ fn search_stop_reasons_distinguish_budget_frontier_and_failures() {
             Some(format!("Search stopped: {label}"))
         );
     }
+}
+
+#[test]
+fn interrupted_challenge_notice_follows_the_visible_results() {
+    let mut follow = Follow::default();
+    let page: StatusResponse = serde_json::from_value(serde_json::json!({
+        "run":{"run_id":"r","status":"interrupted","summary":"","cleanup":"unknown"},
+        "events":[],"next_sequence":2,"has_more":false,"patch_view":{"status":"unregistered"},
+        "usage":{"tokens":0,"cost_microunits":0}
+    }))
+    .unwrap();
+    let event = |sequence: u64, name: &str| RunEvent {
+        run_id: "r".into(),
+        sequence,
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        source: orchestration_contract::event::EventSource {
+            source: "algorithm".into(),
+            source_sequence: sequence,
+        },
+        event: EventPayload::observation("mcts", name, serde_json::json!({"parent_id":"root"})),
+    };
+    follow.consume(event(1, "challenge_started"));
+    let notice = "运行已中断，未收到挑战结果";
+    assert!(!follow.current(&page, false).contains(notice));
+    assert!(follow.current(&page, true).contains(notice));
+    follow.consume(event(2, "challenge_result"));
+    assert!(!follow.current(&page, true).contains(notice));
 }
 
 #[test]

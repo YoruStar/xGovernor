@@ -264,7 +264,9 @@
     const record = ui.record;
     const state = R.project(record, ui.index > 0 ? currentSequence() : -1);
     const atEnd = ui.index >= record.events.length;
-    renderSummary(R.summarize(record, state, atEnd));
+    const summary = R.summarize(record, state, atEnd);
+    state.status = summary.status;
+    renderSummary(summary);
     renderGraph(state);
     renderCaption(state);
     updateEvents();
@@ -402,8 +404,7 @@
       if (retry) marks.push("补救 " + retry.attempt);
       if (node.forkSource) marks.push("补出");
       const challenge = state.challenges.filter((item) => item.parent === id).at(-1);
-      if (challenge) marks.push(challenge.result?.reason === "author_revision_failed" ? "挑战未完成"
-        : challenge.result ? (challenge.result.success ? "挑战达成" : "挑战未过") : "挑战中");
+      if (challenge) marks.push(R.challengeText(challenge.result, state.status));
       const evaluated = node.currentEvaluation;
       if (evaluated?.revision != null) {
         const status = !evaluated.valid ? "无有效分" : evaluated.eligible ? "评分" : "无终选资格";
@@ -763,7 +764,7 @@
       const result = challenge.result;
       parts.push(el("h2", { text: "满分挑战" }), fields([
         ["挑战前版本", `v${challenge.revision ?? "—"}`],
-        ["结果", result ? el("span", { class: "pill " + (result.success ? "ok" : "bad"), text: result.success ? "达成" : "未通过" }) : none("进行中或结果未知")],
+        ["结果", result ? el("span", { class: "pill " + (result.success ? "ok" : "bad"), text: result.success ? "达成" : "未通过" }) : none(R.challengeText(result, state.status))],
         ["通过规则", result ? (R.MODE_TEXT[result.mode] || value(result.mode)) : none()],
         ["通过节点", result && result.passed.length ? linkList(result.passed) : none("无")],
       ]));

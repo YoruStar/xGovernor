@@ -75,6 +75,14 @@ _COMPLETION_VALIDATOR = jsonschema.Draft202012Validator(
 )
 
 
+class RunCancelled(Exception):
+    """An interrupted mutation has an unknown outcome until the host reconciles it."""
+
+    def __init__(self, reason="cancelled by host", *, operation=None):
+        super().__init__(reason)
+        self.operation = operation
+
+
 class ProtocolError(ValueError):
     """Wire validation failure or explicit host rejection."""
 

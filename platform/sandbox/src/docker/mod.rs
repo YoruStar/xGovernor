@@ -155,7 +155,7 @@ fn validate_requested_workspace(value: &Value, root: &str) -> Result<(), Provide
 
 mod config;
 mod control;
-pub(super) const HELPER_PROTOCOL: u64 = 4;
+pub(super) const HELPER_PROTOCOL: u64 = 5;
 
 pub use config::{DockerConfig, DockerLimits, DEFAULT_TOOL_USER};
 use control::{Control, Journal};
@@ -1114,7 +1114,7 @@ case "$1" in
   stop|start) : ;;
   exec) request=$(cat)
         case "$request" in
-          *'"op":"hello"'*) echo '{"ok":true,"value":{"protocol":4,"uid":10001,"exec_stdin":true}}' ;;
+          *'"op":"hello"'*) echo '{"ok":true,"value":{"protocol":5,"uid":10001,"exec_stdin":true}}' ;;
           *'"op":"stat"'*) echo '{"ok":true,"value":{"exists":true,"kind":"directory"}}' ;;
           *) exit 1 ;;
         esac ;;
@@ -1268,6 +1268,32 @@ print(json.dumps(dict(ok=True, value=helper.handle(request))))
         assert_eq!(output.exit_code, Some(128 + libc::SIGTERM));
         assert_eq!(output.stdout, b"done");
         assert!(!output.timed_out);
+
+        let request = ExecRequest {
+            command: "printf partial; touch active; exec sleep 30".into(),
+            shell: Some("/bin/sh".into()),
+            ..Default::default()
+        };
+        let cancel = request.cancel.clone();
+        let command = backend.exec().exec(request);
+        tokio::pin!(command);
+        tokio::select! {
+            result = &mut command => panic!("command finished before cancellation: {result:?}"),
+            _ = async {
+                while !dir.join("active").exists() {
+                    tokio::task::yield_now().await;
+                }
+            } => cancel.cancel(),
+        }
+        assert!(matches!(
+            command.await,
+            Err(OperationError::ExecutionInterrupted {
+                state: ExecutionState::StopConfirmed,
+                stdout,
+                timed_out: Some(false),
+                ..
+            }) if stdout == b"partial"
+        ));
 
         let request = ExecRequest {
             command: dir.join("missing-command").to_string_lossy().into_owned(),

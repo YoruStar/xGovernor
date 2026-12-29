@@ -389,7 +389,7 @@ impl OperationExec for WorktreeOperations {
                 || matches!(
                     result,
                     Err(OperationError::ExecutionInterrupted {
-                        state: ExecutionState::NotStarted,
+                        state: ExecutionState::NotStarted | ExecutionState::StopConfirmed,
                         ..
                     })
                 );
@@ -485,14 +485,19 @@ fn read_command_receipt(
     output: std::process::Output,
 ) -> Result<ExecResult, OperationError> {
     let receipt = std::fs::read(path).and_then(|bytes| {
-        serde_json::from_slice::<(Option<i32>, bool)>(&bytes).map_err(std::io::Error::from)
+        serde_json::from_slice::<(Option<i32>, bool, bool)>(&bytes).map_err(std::io::Error::from)
     });
     match receipt {
-        Ok((None, false)) if output.stdout.is_empty() => Err(not_started_with_stderr(
+        Ok((None, false, _)) if output.stdout.is_empty() => Err(not_started_with_stderr(
             "worktree command rejected before launch",
             output.stderr,
         )),
-        Ok((exit_code, timed_out)) => Ok(ExecResult {
+        Ok((Some(code), false, true)) => Err(crate::exec_control::stopped_command(
+            output.stdout,
+            output.stderr,
+            code,
+        )),
+        Ok((exit_code, timed_out, _)) => Ok(ExecResult {
             stdout: output.stdout,
             stderr: output.stderr,
             exit_code: exit_code.map(crate::process_group::shell_exit_code),
