@@ -2,22 +2,30 @@
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
+import select
+import sys
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+
+KEY = os.environ.pop("XGOVERNOR_E2B_FIXTURE_KEY")
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path != "/sandboxes/fixture":
+        if self.headers.get("X-API-Key") != KEY or self.path != "/sandboxes/fixture":
             self.send_error(404)
             return
         self.server.attachments += 1
-        self.reply(b'{"state":"running"}', "application/json")
+        self.reply(json.dumps({"state": "running", "envdAccessToken": KEY}).encode(), "application/json")
 
     def do_POST(self):
+        if self.headers.get("X-Access-Token") != KEY and self.headers.get("X-API-Key") != KEY:
+            self.send_error(403)
+            return
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/sandboxes/fixture/timeout":
             self.reply(b"", "application/json", status=204)
@@ -25,6 +33,12 @@ class Handler(BaseHTTPRequestHandler):
 
         url = urlsplit(self.path)
         assert url.hostname == "49983-fixture.fixture.invalid"
+        if url.path == "/files":
+            target = Path(parse_qs(url.query)["path"][0])
+            assert target.parent == self.server.workspace
+            target.write_bytes(body)
+            self.reply(b"{}", "application/json")
+            return
         assert url.path == "/process.Process/Start"
         assert body[0] == 0 and int.from_bytes(body[1:5], "big") == len(body) - 5
         start = json.loads(body[5:])
@@ -34,21 +48,14 @@ class Handler(BaseHTTPRequestHandler):
         assert process["cmd"] == "python3" and guard_args[:2] == ["-Iu", "-c"]
         prefix = bytes.fromhex(guard_args[3])
         assert prefix == f"\0XGOVERNOR-GUARD:{start['tag']}\0".encode()
-        assert int(guard_args[4]) > 0
-        assert guard_args[6] == "/custom/repo"
-        args = guard_args[8:]
-        assert args[:4] == ["python3", "-I", "-B", "-c"]
-        assert args[4] == self.server.diff_script.read_text()
         assert self.server.attachments in (1, 2)
         directory = self.server.workspace / str(self.server.attachments)
-        names = ["tracked.txt", "z-link"]
-        size = sum((directory / name).lstat().st_size for name in names)
-        assert args[5:] in (["manifest", ""], ["read", str(size), *names])
-        result = subprocess.check_output(
-            [sys.executable, "-I", "-B", str(self.server.diff_script), *args[5:]],
-            cwd=directory,
-            timeout=3,
-        )
+        # Map the sandbox temporary directory and workspace into this fixture.
+        args = [arg.replace("/tmp/.xg-policy-", str(self.server.workspace / ".xg-policy-"))
+                for arg in guard_args[8:]]
+        if args[0] == "python3":
+            assert guard_args[6] == "/custom/repo"
+        result = subprocess.check_output(args, cwd=directory, timeout=3)
         receipt = b"\x01" + prefix[1:] + json.dumps([0, False, len(result), 0, False]).encode() + b"\0"
         data = {"event": {"data": {"stdout": base64.b64encode(prefix + result + receipt).decode("ascii")}}}
         end = {"event": {"end": {"exitCode": 0}}}
@@ -73,7 +80,6 @@ def frame(event):
 with tempfile.TemporaryDirectory() as temporary, HTTPServer(("127.0.0.1", 0), Handler) as server:
     root = Path(temporary)
     server.workspace = root
-    server.diff_script = Path(sys.argv[1]).resolve()
     server.attachments = 0
     for index, text in (("1", "before\n"), ("2", "after\n")):
         folder = root / index
@@ -82,7 +88,8 @@ with tempfile.TemporaryDirectory() as temporary, HTTPServer(("127.0.0.1", 0), Ha
         (folder / "z-link").symlink_to("tracked.txt" if index == "1" else "missing")
     print(f"http://127.0.0.1:{server.server_port}", flush=True)
     print(root, flush=True)
-    server.timeout = 6
-    for _ in range(8):
+    # Parent closes stdin when the client finishes, regardless of request count.
+    while sys.stdin not in select.select([sys.stdin, server], [], [])[0]:
         server.handle_request()
+    assert not list(root.glob(".xg-policy-*"))
     assert server.attachments == 2

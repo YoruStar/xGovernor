@@ -213,9 +213,6 @@ pub struct ExportWorkspaceRequest {
     /// Maximum complete archive size, in bytes. Never return truncated success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
-    /// Default false: include tracked and new workspace files, exclude .git.
-    #[serde(default)]
-    pub include_vcs_metadata: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +265,8 @@ pub struct CancelJobRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectView {
+    /// JSON array of workspace-relative regular product file names.
+    ProductFiles,
     Summary,
     Output,
 }

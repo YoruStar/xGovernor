@@ -232,7 +232,7 @@ class ManagedSearchTests(unittest.TestCase):
 
         transport = BlockingTransport()
         params = _params()
-        params["granted_capabilities"].append("diff")
+        params["granted_capabilities"].extend(["diff", "inspect"])
         params.update(session_id="s", turn_id="t", goal="repair the answer", content="preserve trailing spaces")
         answer_file = "./answer.py"
         product = "answer = 42\n"
@@ -328,6 +328,9 @@ class ManagedSearchTests(unittest.TestCase):
                             "new file mode 100755\n--- /dev/null\n+++ b/.xgovernor/verify.sh\n"
                             "@@ -0,0 +1 @@\n+echo PASS\n"
                         )}
+                    elif method == "host.inspect":
+                        self.assertEqual(payload["view"], "product_files")
+                        response = {"content": json.dumps(["answer.py"])}
                     elif method == "host.file_read":
                         data = product if payload["path"] == answer_file else "#!/bin/sh\necho PASS\n"
                         response = {"content_base64": base64.b64encode(data.encode()).decode()}
@@ -389,10 +392,7 @@ class ManagedSearchTests(unittest.TestCase):
                                 self.assertNotIn("timeout_ms", payload)
                                 self.assertIn(payload["branch_id"], checker_branches)
                                 self.assertNotEqual(payload["branch_id"], author_branch)
-                            listing = payload["idempotency_key"].startswith(
-                                ("artifact:list:", "artifact-files:list:")
-                            )
-                            output = base64.b64encode(b"answer.py\0").decode() if listing else ""
+                            output = ""
                             if scoring:
                                 output = "[stdout]" + base64.b64encode(b"PASS checked").decode() + "![stderr]"
                             outcome["exit_code"] = 0

@@ -2106,8 +2106,7 @@ mod tests {
             }
             Ok(Content {
                 content: format!(
-                    "{PRODUCT_PATCH}Binary files /dev/null and b/pkg/__pycache__/created.pyc differ\n\
-                    --- /dev/null\n+++ b/build/cache.txt\n@@ -0,0 +1 @@\n+generated\n\
+                    "{PRODUCT_PATCH}Binary files /dev/null and b/.xgovernor/created.bin differ\n\
                     --- /dev/null\n+++ b/.xgovernor/verify.sh\n@@ -0,0 +1 @@\n+assert True\n"
                 ),
             })
@@ -4543,7 +4542,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             (None, None, RunStatus::Completed),
             (Some(2048), None, RunStatus::Completed),
             (Some(1024), Some(BINARY), RunStatus::Completed),
-            // The default fixture includes a binary cache excluded by the task filter.
+            // The default fixture includes a private binary excluded by the task filter.
             (Some(1023), None, RunStatus::Completed),
             (Some(1023), Some(""), RunStatus::Completed),
             (Some(1023), Some(TEXT), RunStatus::Completed),

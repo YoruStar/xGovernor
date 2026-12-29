@@ -4,6 +4,8 @@ mod diff;
 mod e2b_test_fixture;
 mod host;
 mod package;
+mod policy_input;
+use policy_input::PolicyInput;
 mod root_verify;
 pub use package::WorkspaceUpload;
 mod reap;
@@ -184,6 +186,7 @@ struct Inner {
     environment: Environment,
     snapshot_ttl: Option<chrono::Duration>,
     workspace_upload: OnceLock<WorkspaceUpload>,
+    artifact_options: OnceLock<Value>,
     worktree: Option<WorktreeSource>,
     llm: Option<ResolvedModel>,
     bootstrap: RuntimeExtensions,
@@ -406,6 +409,7 @@ impl OwnBackend {
                 environment,
                 snapshot_ttl,
                 workspace_upload: OnceLock::new(),
+                artifact_options: OnceLock::new(),
                 worktree,
                 llm,
                 bootstrap,
@@ -653,6 +657,14 @@ impl OwnBackend {
                 &serde_json::json!({"branch_id":source}),
                 async move {
                     let _guard = backend.lock(&source)?;
+                    backend
+                        .freeze_artifact_policy(
+                            &source,
+                            startup_deadline(&backend.0.context),
+                            None,
+                            &[],
+                        )
+                        .await?;
                     backend
                         .save_snapshot(&source)
                         .await
@@ -1156,6 +1168,13 @@ impl ExecutionBackend for OwnBackend {
             Ok(Content {
                 content: match r.view {
                     InspectView::Output => branch.output,
+                    InspectView::ProductFiles => {
+                        self.check(&r.context, Some(Capability::FileRead))?;
+                        let _guard = self.lock(&r.branch_id)?;
+                        let backend = self.0.manager.backend_for(&r.branch_id).map_err(internal)?;
+                        self.product_files(&r.branch_id, &backend, startup_deadline(&r.context))
+                            .await?
+                    }
                     InspectView::Summary => {
                         serde_json::json!({"branch_id":r.branch_id,"network_policy":self.0.policy})
                             .to_string()
@@ -1645,7 +1664,7 @@ impl ExecutionBackend for OwnBackend {
         }
     }
     async fn diff(&self, r: DiffRequest) -> BackendResult<Content> {
-        self.diff_impl(r).await
+        self.diff_impl(r, false).await
     }
 }
 

@@ -266,6 +266,26 @@ BoN 的 `roles` 只允许设置 `author-init`、`solver-init` 和 `submission-se
 
 MCTS 可配置的角色有 `author-init`、`author-step`、`solver-init`、`solver-step`、`submission-selector`、`memory-merge` 和 `fork-judge`。选项不受支持时，该角色的回合会报错。角色配置优先。未单独配置的角色沿用同一助手发起任务时的消息模型和变体，包括从快照恢复后的回合。没有适用的消息选择时，使用助手默认设置。配置会随运行记录保存，请勿填写密钥。
 
+#### 产物路径
+
+MCTS 和 BoN 共用 `task.artifact_policy`。默认无需配置。要排除任务生成的临时目录，同时保留仓库忽略的交付文件，可在请求文件的 `algorithm_parameters` 或配置文件的 `algorithm_parameters.mcts`、`algorithm_parameters.bon` 中设置以下字段。
+
+```json
+{
+  "task": {
+    "mode": "generic",
+    "artifact_policy": {
+      "ignore_new_paths": ["temporary/", "dist/"],
+      "include_new_paths": ["dist/release/"]
+    }
+  }
+}
+```
+
+两个列表都可省略。路径相对于仓库根目录，按文件名或目录及其子路径匹配，不展开通配符。配置只作用于新增文件。显式包含优先于任务忽略、仓库忽略和默认缓存规则，不能放行平台、任务私有路径或新增的敏感文件。
+
+任务启动时冻结仓库各级 `.gitignore`，包括输入中尚未跟踪的规则文件，按 Git 语义处理 `!`。子模块和嵌套仓库使用各自的规则。候选修改的 `.gitignore` 可以交付，其规则留到下次运行生效。导入和交付均不读取个人全局忽略配置。原仓库的 `.git/info/exclude` 只参与输入导入。已有产品文件的修改、删除及权限和类型变化会保留。`build/`、`dist/` 和 `target/` 默认按普通目录处理。新增的 `.hypothesis/`、`venv/`、`__pycache__/` 等运行缓存默认排除，普通文件 `fixtures/.hypothesis` 仍可交付。
+
 #### 搜索档次和参数
 
 `algorithm_parameters.mcts.preset` 和 `--preset` 都忽略大小写。选 Custom 或在终端省略档次时沿用配置文件的设置。
@@ -420,7 +440,7 @@ MCTS 和 BoN 只接受 `generic` 任务，默认允许联网。
 | `file_max_bytes`、`content_max_bytes`、`archive_max_bytes`、`max_files` | 上传时单文件大小、内容总大小、归档大小和文件数。 |
 | `git_index_max_bytes`、`git_auxiliary_file_max_bytes`、`git_metadata_max_bytes` | Git 索引、单个辅助文件和元数据总大小。 |
 | `git_max_entries`、`git_max_depth` | Git 条目数和目录深度。 |
-| `diff_max_bytes`、`diff_max_files` | 差异大小和文件数。 |
+| `diff_max_bytes`、`diff_max_files` | 产品差异的变更字节数和单侧产品清单文件数。 |
 
 ## E2B 配置
 

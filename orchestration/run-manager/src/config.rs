@@ -391,13 +391,9 @@ fn preferred_backend<'a, T>(
 ) -> Result<&'a T> {
     match selection {
         BackendSelection::Explicit(selected) => backends.iter().find(|b| kind(b) == *selected),
-        BackendSelection::Auto => [
-            BackendKind::E2b,
-            BackendKind::Docker,
-            BackendKind::Worktree,
-        ]
-        .into_iter()
-        .find_map(|selected| backends.iter().find(|b| kind(b) == selected)),
+        BackendSelection::Auto => [BackendKind::E2b, BackendKind::Docker, BackendKind::Worktree]
+            .into_iter()
+            .find_map(|selected| backends.iter().find(|b| kind(b) == selected)),
     }
     .ok_or_else(|| {
         RunError::new(

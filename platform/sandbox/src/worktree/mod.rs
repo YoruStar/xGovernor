@@ -122,6 +122,13 @@ pub struct WorktreeConfig {
     pub source_repository: PathBuf,
 }
 
+/// Source repository facts lost when the input is flattened into a private commit.
+#[derive(Default)]
+pub struct SourceIndex {
+    pub tracked: Vec<String>,
+    pub repositories: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct WorktreeProvider {
     kind: ProviderKind,
@@ -149,7 +156,8 @@ impl WorktreeProvider {
         git::uninitialized_submodules(path)
     }
 
-    pub async fn snapshot_checkout(&self, head: String) -> Result<String> {
+    /// Return the imported commit, original tracked paths and nested repository roots.
+    pub async fn snapshot_checkout(&self, head: String) -> Result<(String, SourceIndex)> {
         self.with_ledger(move |provider, _| {
             let source = &provider.config.source_repository;
             let repository = provider.repository();
@@ -158,9 +166,9 @@ impl WorktreeProvider {
             repository.import(source, &head)?;
             let commit = repository.commit(source, &index, &head, true);
             git::remove_index(&provider.config.state_dir, &id)?;
-            let (commit, _) = commit?;
+            let (commit, source_index) = commit?;
             repository.publish(SOURCE_REF, &commit)?;
-            Ok(commit)
+            Ok((commit, source_index))
         })
         .await
     }

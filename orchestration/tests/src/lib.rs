@@ -442,7 +442,6 @@ pub async fn export_workspace(f: &Fixture<'_>, run_directory: &str) -> Workspace
         run_directory: run_directory.into(),
         path: "selected.tar".into(),
         max_bytes: Some(1),
-        include_vcs_metadata: false,
     };
     assert!(matches!(
         f.backend

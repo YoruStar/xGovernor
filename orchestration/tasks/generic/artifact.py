@@ -7,34 +7,17 @@ therefore this reader lists and reads files instead of relying on ``git diff``.
 
 from __future__ import annotations
 
-from xgovernor_tasks import limits
-import base64
 import hashlib
-import inspect
+import json
 import posixpath
 import warnings
 from typing import Any
 
-from xgovernor_tasks.common.benchmark_util import completed_exit_code, completed_output, operation_key, wait_completed
+from xgovernor_tasks import limits
 from xgovernor_tasks.common.mode import ARTIFACT_FILES_READERS, ARTIFACT_READERS, register
-from xgovernor_tasks.common import workspace_paths
 from xgovernor_tasks.common.paths import paths_for
 
-# Keep the artifact bounded for all consumers (selector prompt, result.answer,
-# artifact.txt). Heavy dependency/cache directories are never part of a code
-# deliverable; binary files are skipped; large files are truncated.
 _OMIT_PREVIEW = 20
-_LIST_FILES = inspect.getsource(workspace_paths) + r"""
-import base64
-import stat
-import sys
-
-files = bytearray()
-for path in iter_product_paths():
-    if stat.S_ISREG(os.lstat(path).st_mode):
-        files.extend(os.fsencode(path) + b"\0")
-sys.stdout.buffer.write(base64.b64encode(files))
-"""
 
 
 class FileArtifact(dict[str, str]):
@@ -45,31 +28,17 @@ class FileArtifact(dict[str, str]):
         self.omitted: list[str] = []
 
 
-def _list_files(task, host, branch_id, candidate_id, operation, wait_job):
+def _list_files(task, host, branch_id):
+    """Read the same frozen product selection as diff and archive."""
+    files = host.inspect(branch_id, view="product_files", timeout_ms=limits.operation_ms())
     repo = paths_for(task).repository
-    receipt = host.exec(
-        branch_id,
-        ["python3", "-I", "-B", "-c", _LIST_FILES],
-        cwd=repo,
-        timeout_ms=limits.operation_ms(),
-        idempotency_key=operation_key(branch_id, operation, candidate_id),
-    )
-    job = wait_completed(receipt, wait_job)
-    status = completed_exit_code(job)
-    output = completed_output(job)
-    if status != 0:
-        raise RuntimeError(f"file enumeration exited with {status}: {output}")
-    truncated = job.get("truncated") if isinstance(job, dict) else getattr(job, "truncated", False)
-    if truncated:
-        raise RuntimeError("file enumeration output was truncated")
-    # GNU and macOS base64 can wrap lines or append a final LF.
-    paths = base64.b64decode(output.replace("\n", ""), validate=True).decode("utf-8")
-    if paths and not paths.endswith("\0"):
-        raise RuntimeError("file enumeration returned an incomplete path")
-    return [
-        posixpath.join(repo, path.removeprefix("./"))
-        for path in sorted(set(paths.split("\0")[:-1]))
-    ]
+    paths = json.loads(files)
+    if not isinstance(paths, list) or any(
+        not isinstance(p, str) or any(part in {"", ".", ".."} for part in p.split("/"))
+        for p in paths
+    ):
+        raise ValueError("invalid product file listing")
+    return [posixpath.join(repo, path) for path in sorted(paths)]
 
 
 @register(ARTIFACT_READERS, "generic_repo")
@@ -84,9 +53,7 @@ def generic_repo(
     **kwargs: Any,
 ) -> tuple[str, str] | tuple[str, str, str]:
     """Export the repository as a bounded, readable text artifact."""
-    if wait_job is None:
-        raise RuntimeError("generic_repo requires wait_job for host command receipts")
-    paths = _list_files(task, host, branch_id, candidate_id, "artifact:list", wait_job)
+    paths = _list_files(task, host, branch_id)
 
     parts: list[str] = []
     omitted: list[str] = []
@@ -171,9 +138,7 @@ def generic_files(
     files to the prompt-oriented character budget; the host applies its own
     per-file/total byte caps before writing.
     """
-    if wait_job is None:
-        raise RuntimeError("generic_files requires wait_job for host command receipts")
-    paths = _list_files(task, host, branch_id, candidate_id, "artifact-files:list", wait_job)
+    paths = _list_files(task, host, branch_id)
 
     workspace = paths_for(task).workspace
     files = FileArtifact()

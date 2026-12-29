@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-import textwrap
+import json
 import unittest
 
 from xgovernor_tasks.common import interface
@@ -33,6 +33,15 @@ class CommandWorkspace:
         )
         self.results.append({"exit_code": result.returncode, "output": result.stdout + result.stderr})
         return {"job_id": str(len(self.results) - 1)}
+
+    def inspect(self, _branch, *, view, timeout_ms):
+        from contextlib import chdir
+        from xgovernor_tasks.common.workspace_paths import ArtifactPolicy, iter_product_paths
+
+        if view != "product_files":
+            raise ValueError(view)
+        with chdir(self.repository):
+            return json.dumps(list(map(str, iter_product_paths(ArtifactPolicy()))))
 
     def file_read(self, _branch, path, **_kwargs):
         return (self.repository / path).read_bytes()
@@ -131,11 +140,7 @@ class GenericPathsTest(unittest.TestCase):
             host = CommandWorkspace(repository, WORKTREE_PATHS)
             task = GenericTask(MODES.get("generic"), task_id="artifact", paths=WORKTREE_PATHS)
 
-            def wait_with_wrapped_output(receipt):
-                job = host.wait(receipt)
-                return {**job, "output": textwrap.fill(job["output"], width=76) + "\n"}
-
-            kwargs = dict(host=host, branch_id="candidate", wait_job=wait_with_wrapped_output)
+            kwargs = dict(host=host, branch_id="candidate")
             _, material, _ = generic_repo("candidate", task, with_identity=True, **kwargs)
             self.assertIn(f"### ./{name}\nanswer = 42", material)
             self.assertNotIn(ORACLE_PATH, material)

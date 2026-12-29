@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use super::{conflict, failure, invalid, io, Id, Result};
+use super::{conflict, failure, invalid, io, Id, Result, SourceIndex};
 
 fn command(directory: &Path) -> Command {
     let mut command = Command::new("git");
@@ -233,14 +233,14 @@ impl Repository {
         index: &Path,
         parent: &str,
         from_source: bool,
-    ) -> Result<(String, Vec<String>)> {
+    ) -> Result<(String, SourceIndex)> {
         let private_index = || self.index_command(workspace, index);
-        let mut missing = Vec::new();
+        let mut source_index = SourceIndex::default();
         let tree = if from_source {
             checked(private_index(), &["read-tree", parent])?;
-            self.collect_source(workspace, index, workspace, &mut missing)?
+            self.collect_source(workspace, index, workspace, &mut source_index)?
         } else {
-            self.collect_candidate(workspace, index, parent)?
+            self.collect_candidate(workspace, index)?
         };
         let commit = text(checked(
             private_index(),
@@ -253,7 +253,7 @@ impl Repository {
                 parent,
             ],
         )?)?;
-        Ok((commit, missing))
+        Ok((commit, source_index))
     }
 
     fn index_command(&self, workspace: &Path, index: &Path) -> Command {
@@ -273,76 +273,39 @@ impl Repository {
     // Only the trusted source may supply repositories, indexes and Git config.
     // Enumerate candidates ourselves so Git never discovers an embedded repo,
     // even through a gitfile. The branch lease keeps the directory tree stable.
-    fn collect_candidate(&self, workspace: &Path, index: &Path, parent: &str) -> Result<String> {
+    fn collect_candidate(&self, workspace: &Path, index: &Path) -> Result<String> {
         let git = || self.index_command(workspace, index);
-        let tree = checked(git(), &["ls-tree", "-r", "-t", "-z", parent])?;
-        let mut tracked = BTreeSet::new();
-        for (header, path) in staged_paths(&tree) {
-            if !header.starts_with(b"160000 ") {
-                tracked.insert((path, header.starts_with(b"040000 ")));
-            }
-        }
+        // A checkpoint must preserve the execution state. Candidate ignore files
+        // cannot decide which changes survive a fork or a later product export.
         let mut directories = vec![PathBuf::new()];
         let mut files = Vec::new();
-        while !directories.is_empty() {
-            // Batch ignore checks by depth so ignored build trees can be pruned.
-            let mut entries = Vec::new();
-            let mut untracked = Vec::new();
-            for directory in directories.drain(..) {
-                for entry in std::fs::read_dir(workspace.join(&directory)).map_err(io)? {
-                    let entry = entry.map_err(io)?;
-                    let name = entry.file_name();
-                    if name.as_bytes().eq_ignore_ascii_case(b".git") {
-                        continue;
-                    }
-                    // Git opens these implicitly, even when they are absent from stdin.
-                    let kind = if name.as_bytes().eq_ignore_ascii_case(b".gitignore")
-                        || name.as_bytes().eq_ignore_ascii_case(b".gitattributes")
-                    {
-                        let metadata = entry.path().symlink_metadata().map_err(io)?;
-                        if !metadata.is_file() && !metadata.is_dir() {
-                            return Err(invalid(format!(
-                                "{} must be a regular file or directory",
-                                directory.join(&name).display()
-                            )));
-                        }
-                        metadata.file_type()
-                    } else {
-                        entry.file_type().map_err(io)?
-                    };
-                    if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
-                        continue;
-                    }
-                    let path = directory.join(name);
-                    if !tracked.contains(&(path.as_path(), kind.is_dir())) {
-                        // A leading colon would otherwise introduce pathspec magic.
-                        untracked.extend_from_slice(b"./");
-                        untracked.extend_from_slice(path.as_os_str().as_bytes());
-                        untracked.push(0);
-                    }
-                    entries.push((path, kind.is_dir()));
-                }
-            }
-            let ignored = if untracked.is_empty() {
-                Vec::new()
-            } else {
-                let result = output(
-                    self.with_input(git(), &untracked)?,
-                    &["check-ignore", "--no-index", "-z", "--stdin"],
-                )?;
-                match result.status.code() {
-                    Some(0 | 1) => result.stdout,
-                    _ => return Err(failure("could not check candidate ignore rules")),
-                }
-            };
-            let ignored: BTreeSet<_> = zpaths(&ignored)
-                .map(|path| path.strip_prefix(".").unwrap_or(path))
-                .collect();
-            for (path, directory) in entries {
-                if ignored.contains(path.as_path()) {
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(workspace.join(&directory)).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                let name = entry.file_name();
+                if name.as_bytes().eq_ignore_ascii_case(b".git") {
                     continue;
                 }
-                if directory {
+                // Git opens these implicitly, even when they are absent from stdin.
+                let kind = if name.as_bytes().eq_ignore_ascii_case(b".gitignore")
+                    || name.as_bytes().eq_ignore_ascii_case(b".gitattributes")
+                {
+                    let metadata = entry.path().symlink_metadata().map_err(io)?;
+                    if !metadata.is_file() && !metadata.is_dir() {
+                        return Err(invalid(format!(
+                            "{} must be a regular file or directory",
+                            directory.join(&name).display()
+                        )));
+                    }
+                    metadata.file_type()
+                } else {
+                    entry.file_type().map_err(io)?
+                };
+                if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+                    continue;
+                }
+                let path = directory.join(name);
+                if kind.is_dir() {
                     directories.push(path);
                 } else {
                     files.extend_from_slice(path.as_os_str().as_bytes());
@@ -363,7 +326,7 @@ impl Repository {
         workspace: &Path,
         index: &Path,
         root: &Path,
-        missing: &mut Vec<String>,
+        source_index: &mut SourceIndex,
     ) -> Result<String> {
         let private_index = || self.index_command(workspace, index);
         let source = || source_command(workspace);
@@ -430,13 +393,26 @@ impl Repository {
                 &["update-index", "--add", "--remove", "-z", "--stdin"],
             )?;
         }
+        // The private import commit also contains untracked input. Keep the
+        // original index membership separate, including initialized submodules.
+        let prefix = workspace
+            .strip_prefix(root)
+            .map_err(|_| invalid("invalid source path"))?;
+        if !prefix.as_os_str().is_empty() {
+            source_index
+                .repositories
+                .push(path_string(prefix)?.to_owned());
+        }
+        let names = checked(source(), &["ls-files", "--cached", "-z"])?;
+        for path in zpaths(&names) {
+            if !nested.contains_key(path) {
+                source_index
+                    .tracked
+                    .push(path_string(&prefix.join(path))?.to_owned());
+            }
+        }
         for (path, initialized) in nested {
             if !initialized {
-                let absolute = workspace.join(path);
-                let relative = absolute
-                    .strip_prefix(root)
-                    .map_err(|_| invalid("invalid submodule path"))?;
-                missing.push(path_string(relative)?.to_owned());
                 continue;
             }
             let child = workspace.join(&path);
@@ -457,7 +433,7 @@ impl Repository {
                 }
                 _ => return Err(failure("could not resolve nested repository HEAD")),
             }
-            let tree = self.collect_source(&child, &index, root, missing)?;
+            let tree = self.collect_source(&child, &index, root, source_index)?;
             let mut prefix = OsString::from("--prefix=");
             prefix.push(path);
             prefix.push("/");
@@ -525,7 +501,9 @@ impl Repository {
 
 fn source_command(workspace: &Path) -> Command {
     let mut git = command(workspace);
-    git.env_remove("GIT_CONFIG_GLOBAL").args([
+    git.args([
+        "-c",
+        "core.excludesFile=/dev/null",
         "-c",
         "core.splitIndex=false",
         "-c",

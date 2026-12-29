@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import PurePosixPath
 
-from .workspace_paths import ORACLE_DIRECTORY, exclude_workspace_path
+from .workspace_paths import ArtifactPolicy, ORACLE_DIRECTORY, private_path
 
 _QUOTED = r'(?:[^"\\\n]|\\.)+'
 _GIT_PATH = rf'(?:"{_QUOTED}"|[ab]/[^ \n]+)'
@@ -70,9 +70,13 @@ def _section_file(section: re.Match[str]) -> tuple[PurePosixPath, bool, bool]:
 
 def filter_workspace_patch(
     patch: str, *, oracle: str | None = None, reject_binary: bool = False,
-    skip_new_in_cache: bool = True,
+    policy: ArtifactPolicy | None = None, prefiltered: bool = False,
 ) -> str:
-    """Filter file sections. An oracle path ending in '/' reserves a directory."""
+    """Filter raw sections with the frozen policy, or validate a host product diff.
+
+    Applying new-file defaults again to a host diff could drop an explicit
+    include or a protected path recreated after an intermediate deletion.
+    """
     if not patch:
         return ""
     sections = list(_SECTION.finditer(patch))
@@ -81,18 +85,17 @@ def filter_workspace_patch(
     ends = [section.start() for section in sections[1:]] + [len(patch)]
     oracle_path = PurePosixPath(oracle) if oracle else None
     oracle_is_directory = bool(oracle and oracle.endswith("/"))
-    product_only = oracle == f"{ORACLE_DIRECTORY}/"
+    files = [_section_file(section) for section in sections]
+    # Git expresses a type change as deletion + addition at the same path.
+    existing = {path for path, added, _ in files if not added}
+    if not prefiltered:
+        additions = {path for path, added, _ in files if added} - existing
+        existing.update((policy or ArtifactPolicy()).keep(additions))
     product = []
-    for section, end in zip(sections, ends):
-        path, added, binary = _section_file(section)
-        if not product_only and (
-            path == oracle_path or (oracle_is_directory and oracle_path in path.parents)
-        ):
+    for section, end, (path, _, binary) in zip(sections, ends, files):
+        if private_path(path) or path == oracle_path or (oracle_is_directory and oracle_path in path.parents):
             continue
-        skip_cache = product_only or (skip_new_in_cache and added)
-        if exclude_workspace_path(
-            path, include_vcs=not skip_cache, exclude_caches=skip_cache, exclude_private=product_only,
-        ):
+        if not prefiltered and path not in existing:
             continue
         content = patch[section.start():end]
         if reject_binary and (binary or re.search(r"^Binary files .* differ$", content, re.MULTILINE)):
@@ -101,9 +104,9 @@ def filter_workspace_patch(
     return "".join(product)
 
 
-def task_patch(spec, patch: str) -> str:
+def task_patch(spec, patch: str, *, policy=None, prefiltered=False) -> str:
     return filter_workspace_patch(
-        patch, oracle=excluded_oracle(spec),
+        patch, oracle=excluded_oracle(spec), policy=policy, prefiltered=prefiltered,
         reject_binary=getattr(spec, "require_git_binary_patch", False),
     )
 
@@ -117,7 +120,7 @@ def main() -> None:
         mode = sys.argv[1] if len(sys.argv) > 1 else ""
         spec = MODES.all().get(mode) if mode else None
     patch = sys.stdin.buffer.read().decode("utf-8")
-    sys.stdout.buffer.write(task_patch(spec, patch).encode("utf-8"))
+    sys.stdout.buffer.write(task_patch(spec, patch, prefiltered=True).encode("utf-8"))
 
 
 if __name__ == "__main__":

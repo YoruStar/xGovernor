@@ -27,13 +27,24 @@
         }
       }
     },
+    "artifactPath": {
+      "type": "string", "minLength": 1,
+      "pattern": "^(?!/|.*//|(?:.*/)?\\.{1,2}(?:/|$))[^\\u0000\\r\\n]+$"
+    },
     "task": {
       "type": "object",
       "default": {"mode": "generic"},
       "required": ["mode"],
       "properties": {
         "mode": {"enum": ["generic"]},
-        "arguments": {"type": "object"}
+        "arguments": {"type": "object"},
+        "artifact_policy": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "include_new_paths": {"type": "array", "items": {"$ref": "#/$defs/artifactPath"}},
+            "ignore_new_paths": {"type": "array", "items": {"$ref": "#/$defs/artifactPath"}}
+          }
+        }
       },
       "additionalProperties": false
     }

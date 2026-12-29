@@ -6,9 +6,9 @@ import tarfile
 import tempfile
 
 limit = int(sys.argv[1]) if sys.argv[1] else None
-include_vcs = sys.argv[2] == 'true'
-if len(sys.argv) == 4:
-    path = sys.argv[3]
+policy = ArtifactPolicy.unpack(read_policy_input(*sys.argv[3:]))
+if sys.argv[2]:
+    path = sys.argv[2]
     fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
 else:
     fd, path = tempfile.mkstemp(prefix='xgovernor-workspace-', suffix='.tar')
@@ -32,7 +32,9 @@ class Bounded:
 try:
     with os.fdopen(fd, 'wb') as output:
         with tarfile.open(fileobj=Bounded(output), mode='w|', dereference=False) as archive:
-            for path_in_workspace in iter_product_paths(include_vcs=include_vcs):
+            files = iter_product_paths(policy)
+            parents = {parent for path in files for parent in path.parents if parent.parts}
+            for path_in_workspace in [*sorted(parents), *files]:
                 if os.path.abspath(path_in_workspace) == archive_path:
                     continue
                 mode = os.lstat(path_in_workspace).st_mode

@@ -216,6 +216,14 @@ pub(super) async fn assemble(
         (own, manager)
     };
     own.set_workspace_limits(config.limits.workspace);
+    if let Some(options) = run_config
+        .algorithm
+        .parameters
+        .get("task")
+        .and_then(|task| task.get("artifact_policy"))
+    {
+        own.set_artifact_policy(options.clone())?;
+    }
     if let Some(upload) = upload {
         own.accept_workspace_upload(upload.expected.clone())?;
     }
