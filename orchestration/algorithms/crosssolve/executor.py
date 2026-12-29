@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from threading import Lock
 
 from xgovernor_algorithm_common.bridge import launch_spec
 from xgovernor_algorithm_common.catalog import ALGORITHMS
+from xgovernor_algorithm_common.engine.branch_release import original_error
 from xgovernor_algorithm_common.engine.candidate import Candidate, ExpansionFailed
 from xgovernor_algorithm_common.engine.executor import RunExecutor, SearchOutcome
-from xgovernor_algorithm_common.engine.strategy import HostJobFailed, InvalidScoringBasis, _branch_message, digest
+from xgovernor_algorithm_common.engine.strategy import (
+    HostJobFailed, InvalidScoringBasis, _branch_message, _failure_output, digest,
+)
 from xgovernor_algorithm_common.engine.turn import job_field, turn_stop
 
 from .matrix import Cell, Verdict, rank
@@ -32,11 +35,11 @@ class TestColumn:
         self.confirmed = None
         self.tasks = []
 
-    def submit(self, pool, measure, node, test, script, attempt):
+    def submit(self, pool, executor, node, test, script, attempt):
         with self.lock:
             if self.confirmed:
                 return None
-            task = pool.submit(self.run, measure, node, test, script, attempt)
+            task = executor.submit(pool, self.run, executor.measure, node, test, script, attempt)
             self.tasks.append(task)
             return task
 
@@ -63,6 +66,8 @@ class CrossSolve(RunExecutor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, event_schema=SPEC["events"], version=SPEC["version"],
                          algorithm_name="CrossSolve")
+        self._error_lock = Lock()
+        self._error = None
         self.products = {}
         self.patches = {}
         self.histories = {}
@@ -81,6 +86,29 @@ class CrossSolve(RunExecutor):
         self.budget = self.managed_parameters.get("max_matrix_runs")
         self.options = {k: self.managed_parameters[k] for k in ("entropy_weight", "weighting")}
 
+    def search_error(self):
+        with self._error_lock:
+            return self._error
+
+    def record_error(self, error):
+        with self._error_lock:
+            if self._error is None:
+                self._error = original_error(error)
+
+    def submit(self, pool, function, *args):
+        # A matrix task may fail while the coordinator is still awaiting solvers.
+        # Signal from the worker itself, before its slot can start another job.
+        def worker():
+            self.check()
+            try:
+                return function(*args)
+            except BaseException as exc:
+                self.record_error(exc)
+                raise
+
+        self.check()
+        return pool.submit(worker)
+
     def configure(self):
         launch_spec.configure_profiles(self.host, "generic", self.managed_parameters.get("roles", {}),
                                        manifest=profiles(), plugin_id="crosssolve")
@@ -88,6 +116,14 @@ class CrossSolve(RunExecutor):
     def create_scheduler(self, base_state_id):
         self.root = Candidate("root", state_id=base_state_id)
         return self.search
+
+    def wait_turn(self, receipt, node):
+        """Report failed solver and materialization jobs before branch cleanup."""
+        try:
+            return self.wait_job(receipt)
+        except HostJobFailed as exc:
+            self.extension("turn_failed", node_id=node.node_id, reason=str(exc), **_failure_output(exc))
+            raise
 
     def prepare_prefix(self):
         """Stop at the first write, then share only a clean, idle snapshot."""
@@ -114,7 +150,7 @@ class CrossSolve(RunExecutor):
                 try:
                     receipt = self.strategy.start_solver(
                         self, reader, self.host, read_prompt(self), "solver-init", tool_policy={"write": "ask"})
-                    turn = self.wait_job(receipt)
+                    turn = self.wait_turn(receipt, reader)
                 finally:
                     peer.permission = previous
                 self.check()
@@ -128,7 +164,7 @@ class CrossSolve(RunExecutor):
                     if self.host.diff(branch, self.root.state_id, timeout_ms=timeout):
                         reason = "workspace_changed"
                     else:
-                        remove_checks(self, branch, key)
+                        remove_checks(self, reader, key)
                         state = self.host.snapshot(
                             branch, timeout_ms=timeout, idempotency_key=f"{key}:pre-write"
                         )["state_id"]
@@ -155,10 +191,8 @@ class CrossSolve(RunExecutor):
         self.event("node", node_id=reader.node_id, parents=["root"], role="reader",
                    status="failed" if reason == "prefix_failed" else status)
 
-    def solve_turn(self, parent, node, key):
-        if node.node_id == "A" and self.first_result is not None:
-            node.solution, assets = self.first_result
-            return assets
+    @contextmanager
+    def solver_job(self, parent, node, key):
         resume = parent is self.root and self.prefix_state is not None
         repair = node.node_id in ROUNDS[1]
         history = self.histories.get(parent.node_id) if repair else None
@@ -188,21 +222,34 @@ class CrossSolve(RunExecutor):
                 node.branch_id = stack.enter_context(workspace(self, parent.state_id, key))
             role = "solver-init" if parent is self.root else "solver-step"
             text = prompt(self, node, resume=resume, continuing=bool(history))
-            receipt = self.strategy.start_solver(self, node, self.host, text, role)
-            try:
-                turn = self.wait_job(receipt)
-            except HostJobFailed as exc:
-                # A terminal job can already have written a usable check.
-                node.failed, node.feedback = True, str(exc)
-                self.extension("turn_failed", node_id=node.node_id, reason=str(exc))
-                return collect(self, node, tests_only=True)
-            node.stop_reason = turn_stop(turn)
-            _branch_message(self, turn, node.node_id, reason=node.stop_reason)
-            node.solution = job_field(turn, "output", "") or ""
-            if node.stop_reason:
-                self.extension("product_rejected", node_id=node.node_id, reason=node.stop_reason)
-            return collect(self, node, tests_only=bool(node.stop_reason),
-                           history_owner=node.node_id if parent is self.root else None)
+            self.check()
+            yield self.strategy.start_solver(self, node, self.host, text, role)
+
+    def solve_turn(self, parent, node, key):
+        if node.node_id == "A" and self.first_result is not None:
+            node.solution, assets = self.first_result
+            return assets
+        checks = Assets()
+        try:
+            with self.solver_job(parent, node, key) as receipt:
+                try:
+                    turn = self.wait_turn(receipt, node)
+                except HostJobFailed:
+                    # Salvage the check while the branch exists. Let release_branch
+                    # see the job error before treating it as a local failure.
+                    checks = collect(self, node, tests_only=True)
+                    raise
+                self.check()
+                node.stop_reason = turn_stop(turn)
+                _branch_message(self, turn, node.node_id, reason=node.stop_reason)
+                node.solution = job_field(turn, "output", "") or ""
+                if node.stop_reason:
+                    self.extension("product_rejected", node_id=node.node_id, reason=node.stop_reason)
+                return collect(self, node, tests_only=bool(node.stop_reason),
+                               history_owner=node.node_id if parent is self.root else None)
+        except HostJobFailed as exc:
+            node.failed, node.feedback = True, str(exc)
+            return checks
 
     def solve(self, parent, node):
         self.check()
@@ -258,7 +305,7 @@ class CrossSolve(RunExecutor):
         key = f"{self.context.run_id}:matrix:{node.node_id}:{test}:{attempt}"
         start = time.monotonic_ns()
         try:
-            cell = evaluate(self, node, script, key)
+            cell = evaluate(self, node, script, key, test, attempt)
         except ExpansionFailed as exc:
             failure = getattr(exc, "failure", None) or {}
             code = failure.get("code", "")
@@ -270,12 +317,12 @@ class CrossSolve(RunExecutor):
     def submit_cell(self, pool, node, test, script, attempt):
         if script not in self.guards:
             self.guards[script] = TestColumn()
-        return self.guards[script].submit(pool, self.measure, node, test, script, attempt)
+        return self.guards[script].submit(pool, self, node, test, script, attempt)
 
     def pipeline(self, pool, parent, nodes):
         # Each prompt sees the same previous round. Solvers, replay and tests
         # share a single pool, and no worker waits for another worker.
-        jobs = {pool.submit(self.solve, parent, node): node for node in nodes}
+        jobs = {self.submit(pool, self.solve, parent, node): node for node in nodes}
         rows = {patch: self.products[name] for name, patch in self.patches.items()}
         columns = {script: name for name, script in self.scripts.items()}
         # With a tight budget, wait for deduplication before committing any
@@ -327,6 +374,7 @@ class CrossSolve(RunExecutor):
                 if task is not None:
                     tasks[task] = (row, col)
             for task in as_completed(tasks):
+                self.check()
                 if task.cancelled():
                     continue
                 self.matrix_runs += 1
@@ -411,7 +459,8 @@ class CrossSolve(RunExecutor):
         parent = self.root
         if self.managed_parameters.get("fork_policy") == "pre_write":
             self.prepare_prefix()
-        with ThreadPoolExecutor(max_workers=self.managed_parameters["max_concurrent"]) as pool:
+        pool = ThreadPoolExecutor(max_workers=self.managed_parameters["max_concurrent"])
+        try:
             for names in ROUNDS:
                 self.check()
                 # Even a test-only turn needs one execution per existing row.
@@ -439,6 +488,11 @@ class CrossSolve(RunExecutor):
                     self.stop_details = dict(condition=condition, revision=1, saved_turns=3)
                     break
                 parent = self.products[self.ranking.winner]
+        except BaseException as exc:
+            self.record_error(exc)
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
     def finish_search(self):
         first_failure = next(iter(self.failures.items()), None)

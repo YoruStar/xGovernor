@@ -3,6 +3,7 @@ import difflib
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -140,7 +141,8 @@ class Host:
         self.policies[name] = kwargs.get("tool_policy")
         if name == "prefix" and self.prefix_action != "complete":
             if self.prefix_action == "fail":
-                return self.job(idempotency_key, status="failed", failure={"message": "reader failed"})
+                return self.job(idempotency_key, status="failed", partial_output="reader notes",
+                                failure={"message": "reader failed"})
             if self.prefix_action == "private":
                 self.file_write(branch, ".xgovernor/reader.log", b"private")
             if self.prefix_action == "dirty":
@@ -164,14 +166,15 @@ class Host:
             self.file_write(branch, ".xgovernor/verify.sh", self.scripts[name])
             self.file_write(branch, ".xgovernor/debug.log", name.encode())
         if name in self.failed_turns:
-            return self.job(idempotency_key, status="failed", failure={"message": "solver failed"})
+            return self.job(idempotency_key, status="failed", partial_output="unfinished answer",
+                            failure={"message": "solver failed"})
         return self.job(idempotency_key, output=f"solution {name}", usage={"total_tokens": 7})
 
     def exec(self, branch, argv, *, idempotency_key, cwd, **kwargs):
         if ":matrix:" in branch:
             self.checks.append(branch)
             if failure := self.exec_errors.get(tuple(branch.split(":")[2:5])):
-                return self.job(idempotency_key, status="failed", failure=failure)
+                return self.job(idempotency_key, status="failed", failure=failure, partial_output="checker log")
             if self.fail_once and ":A:B:1:" in branch:
                 return self.job(idempotency_key, status="failed", failure={"message": "timeout"})
         if branch.split(":")[1] in self.bad_replay and ":replay:" in branch:
@@ -211,6 +214,127 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(self.events[-1][0], terminal, self.events[-1])
         self.assertFalse(self.host.branches)
         return self.events[-1][1].get("result")
+
+    def hold_solver(self, name):
+        # Bound the wait even if the executor never requests cancellation.
+        job_id = f"r:{name}:solve"
+        running, cancelled = threading.Event(), threading.Event()
+        get = self.host.get
+        deadline = time.monotonic() + 3
+
+        def poll(run, key):
+            if key == job_id and time.monotonic() < deadline and not cancelled.is_set():
+                running.set()
+                return JobState(run, key, status="running")
+            return get(run, key)
+
+        def cancel(key, **kwargs):
+            self.assertEqual(key, job_id)
+            self.assertEqual(kwargs["idempotency_key"], f"r:{key}:search-failed:cancel")
+            cancelled.set()
+
+        self.host.get, self.host.cancel_job = poll, cancel
+        return running, cancelled
+
+    def test_fatal_solver_timeout_cancels_sibling_before_release_and_skips_queue(self):
+        running, cancelled = self.hold_solver("B")
+        turn, release = self.host.agent_turn, self.host.release
+        cancelled_at_release = []
+
+        def agent_turn(branch, *args, **kwargs):
+            if branch == "r:A:fork":
+                self.assertTrue(running.wait(2))
+                raise TimeoutError("solver transport timed out")
+            return turn(branch, *args, **kwargs)
+
+        def cleanup(branch, **kwargs):
+            release(branch, **kwargs)
+            if branch == "r:A:fork":
+                cancelled_at_release.append(cancelled.wait(1))
+                raise RuntimeError("secondary release error")
+
+        self.host.agent_turn, self.host.release = agent_turn, cleanup
+        self.execute(terminal="plugin.failed", max_concurrent=2)
+        self.assertEqual(cancelled_at_release, [True])
+        self.assertNotIn("r:C:fork", self.host.forks)
+        self.assertEqual(self.events[-1][1]["failure"],
+                         {"code": "TimeoutError", "message": "solver transport timed out"})
+
+    def test_fatal_matrix_error_interrupts_solver_before_round_finishes(self):
+        running, cancelled = self.hold_solver("C")
+        execute = self.host.exec
+
+        def fail_matrix(branch, *args, **kwargs):
+            if ":matrix:" in branch:
+                self.assertTrue(running.wait(2))
+                raise ConnectionError("checker disconnected")
+            return execute(branch, *args, **kwargs)
+
+        self.host.exec = fail_matrix
+        self.execute(terminal="plugin.failed")
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(self.events[-1][1]["failure"]["code"], "ConnectionError")
+        self.assertFalse(self.extensions("matrix_rank"))
+
+    def test_job_failure_survives_release_failure_with_partial_output(self):
+        self.host.failed_turns.add("A")
+        release = self.host.release
+
+        def cleanup(branch, **kwargs):
+            release(branch, **kwargs)
+            if branch == "r:A:fork":
+                raise TimeoutError("cleanup timeout")
+
+        self.host.release = cleanup
+        self.execute(terminal="plugin.failed", max_concurrent=1)
+        failure = self.events[-1][1]["failure"]
+        self.assertEqual(failure["code"], "HostJobFailed")
+        self.assertIn("r:A:solve", failure["message"])
+        self.assertIn("solver failed", failure["message"])
+        self.assertEqual(self.extensions("turn_failed")[0]["partial_output"], "unfinished answer")
+        self.assertNotIn("r:B:fork", self.host.forks)
+
+    def test_fatal_fork_timeout_skips_queued_solvers(self):
+        fork = self.host.fork
+
+        def fail_first(state, **kwargs):
+            if kwargs["idempotency_key"] == "r:A:fork":
+                raise TimeoutError("fork timed out")
+            return fork(state, **kwargs)
+
+        self.host.fork = fail_first
+        self.execute(terminal="plugin.failed", max_concurrent=1)
+        self.assertEqual(self.events[-1][1]["failure"]["code"], "TimeoutError")
+        self.assertFalse(self.host.turns)
+
+    def test_fatal_diff_protocol_error_is_not_a_rejected_patch(self):
+        diff = self.host.diff
+
+        def malformed(branch, *args, **kwargs):
+            if branch == "r:A:fork":
+                raise ProtocolError("invalid RPC response")
+            return diff(branch, *args, **kwargs)
+
+        self.host.diff = malformed
+        self.execute(terminal="plugin.failed", max_concurrent=1)
+        self.assertEqual(self.events[-1][1]["failure"]["code"], "ProtocolError")
+        self.assertFalse(self.extensions("product_rejected"))
+        self.assertNotIn("r:B:fork", self.host.forks)
+
+    def test_fatal_release_stops_queued_matrix_cells(self):
+        release = self.host.release
+
+        def cleanup(branch, **kwargs):
+            release(branch, **kwargs)
+            if ":matrix:" in branch:
+                raise RuntimeError("unconfirmed matrix release")
+
+        self.host.release = cleanup
+        self.execute(terminal="plugin.failed", max_concurrent=1)
+        self.assertEqual(len(self.host.checks), 1)
+        self.assertEqual(self.events[-1][1]["failure"],
+                         {"code": "RuntimeError", "message": "unconfirmed matrix release"})
+        self.assertFalse(self.extensions("matrix_rank"))
 
     def test_configuration(self):
         check_runtime("crosssolve", **runtime())
@@ -354,6 +478,7 @@ class SearchTests(unittest.TestCase):
         self.execute(fork_policy="pre_write")
         self.assertIsNone(self.host.peer.permission)
         self.assertEqual(self.extensions("read_prefix")[0]["reason"], "prefix_failed")
+        self.assertEqual(self.extensions("turn_failed")[0]["partial_output"], "reader notes")
         self.assertEqual(self.host.forks["r:A:fork"], ("r:task-root-clean", False))
 
     def test_pipeline_overlaps_slow_first_solver_in_both_rounds(self):
@@ -647,6 +772,9 @@ echo PASS same
         self.execute(early_stop="off")
         cells = {(c["node_id"], c["test_id"], c["attempt"]): c["status"]
                  for c in self.extensions("matrix_cell")}
+        errors = {(e["node_id"], e["test_id"], e["attempt"]): e for e in self.extensions("evaluation_failed")}
+        self.assertEqual(errors["A", "B", 1]["error_code"], "deadline_exceeded")
+        self.assertEqual(errors["A", "B", 1]["partial_output"], "checker log")
         self.assertEqual(cells["A", "B", 1], "timeout")
         self.assertEqual(cells["A", "B", 2], "fail")
         self.assertEqual(cells["B", "A", 1], "infra_error")

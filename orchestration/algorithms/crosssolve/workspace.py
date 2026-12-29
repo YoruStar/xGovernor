@@ -8,7 +8,7 @@ from hashlib import sha256
 
 from xgovernor_algorithm_common.engine.branch_release import release_branch
 from xgovernor_algorithm_common.engine.candidate import ExpansionFailed, candidate_rpc
-from xgovernor_algorithm_common.engine.strategy import _read_oracle
+from xgovernor_algorithm_common.engine.strategy import HostJobFailed, _read_oracle, _scoring_failure
 from xgovernor_algorithm_common.engine.turn import turn_stop
 from xgovernor_tasks import limits
 from xgovernor_tasks.common import interface
@@ -34,18 +34,32 @@ def workspace(run, state_id, key, *, inherit_history=False):
     with candidate_rpc("host.fork"):
         branch = run.host.fork(state_id, timeout_ms=timeout, inherit_history=inherit_history,
                                idempotency_key=f"{key}:fork")["branch_id"]
-    with candidate_rpc("host.agent_turn", "host.diff", "host.file_write", "host.snapshot", "host.exec"), \
-            release_branch(run.host, branch, timeout_ms=timeout, idempotency_key=f"{key}:release",
-                           emit=run.emit, check=run.check, discard_on_busy=True):
-        yield branch
+    # The outer scope isolates a recovered busy release. Classify rejected
+    # branch operations in the inner scope before deciding to abort the search.
+    with candidate_rpc(), release_branch(
+        run.host, branch, timeout_ms=timeout, idempotency_key=f"{key}:release",
+        emit=run.emit, check=run.check, on_failure=run.record_error, discard_on_busy=True,
+    ):
+        try:
+            with candidate_rpc("host.agent_turn", "host.diff", "host.file_write", "host.snapshot", "host.exec"):
+                run.check()
+                yield branch
+        except ExpansionFailed:
+            raise
+        except BaseException as exc:
+            # Stop siblings even if releasing this branch blocks or fails.
+            run.record_error(exc)
+            raise
 
 
-def remove_checks(run, branch, key):
+def remove_checks(run, node, key):
     """The reserved directory is excluded from host.diff but included in snapshots."""
-    job = run.wait_job(run.host.exec(
-        branch, ["rm", "-rf", "--", ORACLE_DIRECTORY],
+    run.check()
+    receipt = run.host.exec(
+        node.branch_id, ["rm", "-rf", "--", ORACLE_DIRECTORY],
         cwd=paths_for(run.strategy.task).repository, timeout_ms=limits.evaluation_ms(),
-        idempotency_key=f"{key}:remove-checker"))
+        idempotency_key=f"{key}:remove-checker")
+    job = run.wait_turn(receipt, node)
     if completed_exit_code(job) != 0:
         raise ExpansionFailed("failed to remove private checks")
 
@@ -69,10 +83,14 @@ def collect(run, node, *, tests_only=False, history_owner=None):
         with candidate_rpc("host.diff"):
             diff = run.host.diff(node.branch_id, run.strategy.search_root_state_id,
                                  timeout_ms=run.operation_timeout_ms())
+    except ExpansionFailed as exc:
+        run.extension("product_rejected", node_id=node.node_id, reason=str(exc))
+        return Assets(script=script)
+    try:
         patch = filter_workspace_patch(diff, oracle=ORACLE_DIRECTORY + "/", reject_binary=True, prefiltered=True)
     except (RuntimeError, ValueError) as exc:
         run.extension("product_rejected", node_id=node.node_id, reason=str(exc))
-        patch = ""
+        return Assets(script=script)
     history_ref = None
     if history_owner and patch:
         # A joint snapshot must be taken here, while the solver's session is
@@ -80,7 +98,7 @@ def collect(run, node, *, tests_only=False, history_owner=None):
         key = f"{run.context.run_id}:{history_owner}"
         try:
             with candidate_rpc("host.exec", "host.snapshot"):
-                remove_checks(run, node.branch_id, key)
+                remove_checks(run, node, key)
                 # Only a replay on the clean root can bind a candidate.
                 history_ref = run.host.snapshot(
                     node.branch_id, timeout_ms=run.operation_timeout_ms(),
@@ -103,8 +121,10 @@ def replay(run, node, patch):
         command = ["env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc", "-c",
                    "git apply --whitespace=nowarn -- .xgovernor/solution.patch && "
                    "rm -- .xgovernor/solution.patch && rmdir .xgovernor"]
-        job = run.wait_job(run.host.exec(branch, command, cwd=paths.repository,
-                                         timeout_ms=limits.evaluation_ms(), idempotency_key=f"{key}:apply"))
+        run.check()
+        receipt = run.host.exec(branch, command, cwd=paths.repository, timeout_ms=limits.evaluation_ms(),
+                                idempotency_key=f"{key}:apply")
+        job = run.wait_turn(receipt, node)
         if completed_exit_code(job) != 0:
             raise ExpansionFailed("patch replay failed: " + completed_output(job)[-500:])
         if run.host.diff(branch, base, timeout_ms=run.operation_timeout_ms()) != patch:
@@ -144,14 +164,21 @@ def parse_cell(output, exit_code):
     return Cell(checks, output[-1500:])
 
 
-def evaluate(run, node, script, key):
+def evaluate(run, node, script, key, test, attempt):
     task = run.strategy.task
     with workspace(run, node.state_id, key) as branch:
         exit_code = output = None
 
         def wait(receipt):
             nonlocal exit_code, output
-            job = run.wait_job(receipt)
+            try:
+                job = run.wait_job(receipt)
+            except HostJobFailed as exc:
+                kind, diagnostics = _scoring_failure(exc)
+                run.extension("evaluation_failed", node_id=node.node_id, job_id=exc.job_id,
+                              test_id=test, attempt=attempt, revision=run.revision + 1,
+                              error_kind=kind, **diagnostics)
+                raise
             exit_code = completed_exit_code(job)
             output = completed_output(job)
             if turn_stop(job):
