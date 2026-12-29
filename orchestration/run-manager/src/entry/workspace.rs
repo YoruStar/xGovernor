@@ -676,8 +676,15 @@ mod tests {
     #[test]
     fn only_local_uploads_apply_once_on_completion() -> Result<()> {
         use PatchApplication::{Applied, NotAttempted};
-        for local in [true, false] {
+        for (local, cleanup) in [
+            (true, CleanupStatus::Complete),
+            (false, CleanupStatus::Complete),
+            (true, CleanupStatus::Pending),
+            (true, CleanupStatus::Unknown),
+            (true, CleanupStatus::Failed),
+        ] {
             let (f, id) = confirmed_upload(local, false)?;
+            let apply = local && cleanup == CleanupStatus::Complete;
             let worker = manager(&f).with_run_configuration(&f.config, &id)?;
             worker.claim(&id)?;
             let path = f.repo.join("created");
@@ -690,21 +697,17 @@ mod tests {
                     "summary":"done", "answer":"", "stop_reason":"completed", "limitations":[],
                     "artifacts":[{"artifact_id":"selected.patch","kind":"patch","media_type":"text/x-diff"}]
                 }))?;
-                worker.finish(
-                    &id,
-                    RunStatus::Completed,
-                    CleanupStatus::Complete,
-                    Some(result),
-                )
+                worker.finish(&id, RunStatus::Completed, cleanup.clone(), Some(result))
             };
             finish()?;
-            assert_eq!(path.exists(), local);
-            if local {
+            assert!(worker.run_directory(&id)?.join("selected.patch").is_file());
+            assert_eq!(path.exists(), apply);
+            if apply {
                 fs::remove_file(&path)?;
             }
             finish()?;
             let run = manager(&f).result_run(ResultRequest { run_id: id })?.run;
-            let expected = if local {
+            let expected = if apply {
                 Applied {
                     repository: f.repo.display().to_string(),
                 }

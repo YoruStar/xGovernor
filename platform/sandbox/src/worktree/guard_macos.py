@@ -71,6 +71,9 @@ def run(connection, proxy):
                 json.dump([None, False, False], result)
             connection.sendall(b"D")
             return
+        pending = os.path.join(os.path.dirname(lease), "execution.pending")
+        open(pending, "x").close()
+
         timeout = int(timeout_ms) / 1000
         deadline = time.monotonic() + timeout
         timed_out = stopped = False
@@ -106,6 +109,14 @@ def run(connection, proxy):
                             raise OSError(err, "cannot signal worktree command process")
                     time.sleep(0.02)
             code = child.wait()
+        # A process can fork and exit between listing PIDs and inspecting them.
+        # Read tasks_started and tasks_exited together from coalition_resource_usage.
+        counts = (ctypes.c_uint64 * 2)()
+        usage = ctypes.CDLL(None).coalition_info_resource_usage
+        if (usage(ctypes.c_uint64(identity), counts, ctypes.c_size_t(ctypes.sizeof(counts))) != 0
+                or counts[0] - counts[1] != 1):
+            raise ChildProcessError("worktree command tree cleanup unconfirmed")
+        os.unlink(pending)
         with open(receipt, "x", encoding="ascii") as result:
             json.dump([code, timed_out, stopped], result)
     connection.sendall(b"D")
