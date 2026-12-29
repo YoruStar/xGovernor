@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use super::environment::EnvironmentRoots;
 use super::{conflict, failure, invalid, io, Id, Result, SourceIndex};
 
 fn command(directory: &Path) -> Command {
@@ -122,6 +123,11 @@ pub(super) fn checkout_root(source: &Path, common: &Path) -> Result<Option<PathB
     }
 }
 
+pub(super) enum SnapshotInput<'a> {
+    Source,
+    Candidate(Option<&'a EnvironmentRoots>),
+}
+
 pub(super) struct Repository {
     pub directory: PathBuf,
 }
@@ -232,15 +238,16 @@ impl Repository {
         workspace: &Path,
         index: &Path,
         parent: &str,
-        from_source: bool,
+        input: SnapshotInput<'_>,
     ) -> Result<(String, SourceIndex)> {
         let private_index = || self.index_command(workspace, index);
         let mut source_index = SourceIndex::default();
-        let tree = if from_source {
-            checked(private_index(), &["read-tree", parent])?;
-            self.collect_source(workspace, index, workspace, &mut source_index)?
-        } else {
-            self.collect_candidate(workspace, index)?
+        let tree = match input {
+            SnapshotInput::Source => {
+                checked(private_index(), &["read-tree", parent])?;
+                self.collect_source(workspace, index, workspace, &mut source_index)?
+            }
+            SnapshotInput::Candidate(roots) => self.collect_candidate(workspace, index, roots)?,
         };
         let commit = text(checked(
             private_index(),
@@ -273,7 +280,12 @@ impl Repository {
     // Only the trusted source may supply repositories, indexes and Git config.
     // Enumerate candidates ourselves so Git never discovers an embedded repo,
     // even through a gitfile. The branch lease keeps the directory tree stable.
-    fn collect_candidate(&self, workspace: &Path, index: &Path) -> Result<String> {
+    fn collect_candidate(
+        &self,
+        workspace: &Path,
+        index: &Path,
+        environment_roots: Option<&EnvironmentRoots>,
+    ) -> Result<String> {
         let git = || self.index_command(workspace, index);
         // A checkpoint must preserve the execution state. Candidate ignore files
         // cannot decide which changes survive a fork or a later product export.
@@ -286,6 +298,10 @@ impl Repository {
                 if name.as_bytes().eq_ignore_ascii_case(b".git") {
                     continue;
                 }
+                let path = directory.join(&name);
+                if environment_roots.is_some_and(|roots| roots.contains(&path)) {
+                    continue;
+                }
                 // Git opens these implicitly, even when they are absent from stdin.
                 let kind = if name.as_bytes().eq_ignore_ascii_case(b".gitignore")
                     || name.as_bytes().eq_ignore_ascii_case(b".gitattributes")
@@ -294,7 +310,7 @@ impl Repository {
                     if !metadata.is_file() && !metadata.is_dir() {
                         return Err(invalid(format!(
                             "{} must be a regular file or directory",
-                            directory.join(&name).display()
+                            path.display()
                         )));
                     }
                     metadata.file_type()
@@ -304,7 +320,6 @@ impl Repository {
                 if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
                     continue;
                 }
-                let path = directory.join(name);
                 if kind.is_dir() {
                     directories.push(path);
                 } else {
@@ -499,7 +514,7 @@ impl Repository {
     }
 }
 
-fn source_command(workspace: &Path) -> Command {
+pub(super) fn source_command(workspace: &Path) -> Command {
     let mut git = command(workspace);
     git.args([
         "-c",

@@ -1,6 +1,7 @@
 //! Give Git a private view of the index, file names and repository ignore rules.
 //! Git never opens the original repository's config, hooks or working tree.
 use super::{root::entries, *};
+use platform_workspace_paths::sensitive_directory;
 use std::{fs, io, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
@@ -65,13 +66,19 @@ fn collect(
     let mut children = BTreeSet::new();
     for name in names {
         let name = std::str::from_utf8(name).context("non-UTF-8 workspace path is unsupported")?;
+        let is_directory = name.ends_with('/') || links.contains(name);
         let name = name.strip_suffix('/').unwrap_or(name);
         ensure!(safe_path(name), "unsafe workspace path: {name}");
         let path = prefix.join(name);
         let display = path
             .to_str()
             .context("non-UTF-8 workspace path is unsupported")?;
-        if sensitive(display) {
+        let blocked = if is_directory {
+            sensitive_directory(display)
+        } else {
+            sensitive(display)
+        };
+        if blocked {
             inventory.files.insert(display.to_owned());
         } else if let Some(child) = Path::new(name)
             .ancestors()
@@ -235,7 +242,7 @@ fn mirror(
         if let Some(child) = directory(directory_fd, &name)? {
             fs::create_dir(&path)?;
             // Sensitive subtrees are not read. The index still reports any tracked paths.
-            if !sensitive(name.to_str().unwrap_or_default()) {
+            if !sensitive_directory(name.to_str().unwrap_or_default()) {
                 if directory(&child, OsStr::new(".git"))?.is_some()
                     || read(&child, OsStr::new(".git"), Some(4096))?
                         .is_some_and(|pointer| pointer.starts_with(b"gitdir: "))

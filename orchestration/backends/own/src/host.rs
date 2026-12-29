@@ -259,11 +259,7 @@ for parent, dirs, files in os.walk('.', onerror=fail):
                         b.0.store.insert("artifact_policy", "run", &policy)?;
                         b.set_git_sha256(commit.len() == 64)?;
                     } else {
-                        let (tracked, repositories) = match &source_index {
-                            Some(index) => (Some(index.tracked.as_slice()), index.repositories.as_slice()),
-                            None => (None, &[][..]),
-                        };
-                        b.freeze_artifact_policy(&branch, deadline, tracked, repositories).await?;
+                        b.freeze_artifact_policy(&branch, deadline, source_index.as_ref(), &[]).await?;
                     }
                 }
             }

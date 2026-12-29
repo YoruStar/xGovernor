@@ -21,6 +21,48 @@ fn target() -> BackendTarget {
 }
 
 #[test]
+fn nested_repository_with_key_suffix_round_trips() -> Result<()> {
+    let repo = fixture();
+    git(repo.path(), &["init", "-q", "lib.key"])?;
+    fs::write(repo.path().join("lib.key/source.c"), "source")?;
+
+    let pack = prepare(repo.path(), target())?;
+    assert_eq!(pack.manifest().repository_roots, ["lib.key"]);
+    assert_eq!(pack.manifest().files[0].path, "lib.key/source.c");
+    let confirmation = Confirmation {
+        binding_sha256: pack.binding_sha256()?,
+    };
+    validate_package(pack.archive(), pack.manifest(), &confirmation)
+}
+
+#[test]
+fn packages_product_files_and_source_under_certificate_named_directories() -> Result<()> {
+    let repo = fixture();
+    let files = [
+        ".npmrc",
+        "certs/public.crt",
+        "tools/crt",
+        "crt/source.c",
+        "lib.crt/source.c",
+        "lib.key/source.c",
+    ];
+    for name in files {
+        let path = repo.path().join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, "product")?;
+    }
+    let pack = prepare(repo.path(), target())?;
+    let paths: BTreeSet<_> = pack
+        .manifest()
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(paths, BTreeSet::from(files));
+    Ok(())
+}
+
+#[test]
 fn rejects_change_during_packaging() -> Result<()> {
     let temp = fixture();
     fs::write(temp.path().join("source"), "before")?;

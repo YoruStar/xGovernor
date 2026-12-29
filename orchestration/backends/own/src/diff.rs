@@ -86,14 +86,15 @@ impl OwnBackend {
         &self,
         branch: &str,
         deadline: Option<Instant>,
-        tracked: Option<&[String]>,
+        source: Option<&platform_sandbox::worktree::SourceIndex>,
         repositories: &[String],
     ) -> BackendResult<()> {
         let backend = self.0.manager.backend_for(branch).map_err(internal)?;
         let data = serde_json::to_vec(&serde_json::json!({
             "options": self.0.artifact_options.get(),
-            "tracked": tracked,
-            "repositories": repositories,
+            "tracked": source.map(|index| &index.tracked),
+            "repositories": source.map_or(repositories, |index| &index.repositories),
+            "environment_roots": source.map_or(&Default::default(), |index| &index.environment_roots),
         }))
         .map_err(internal)?;
         let input = self.policy_input(branch, &backend, data).await?;
@@ -517,6 +518,9 @@ fn diff_diagnostic(stderr: &[u8]) -> String {
                 "diff requires regular files or symlinks"
                     | "diff requires workspace-relative paths"
                     | "diff changed files exceed transfer limit"
+                    | "invalid environment roots"
+                    | "environment roots conflict with tracked files"
+                    | "environment roots conflict with include_new_paths"
             ) =>
         {
             line.into()

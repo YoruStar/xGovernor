@@ -17,6 +17,7 @@ members = [
     "platform/contracts/agent",
     "platform/sandbox",
     "platform/storage",
+    "platform/workspace-paths",
     "orchestration/contract",
     "orchestration/tests",
     "orchestration/backends/own",
