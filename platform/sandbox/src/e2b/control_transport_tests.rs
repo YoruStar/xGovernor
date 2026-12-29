@@ -92,6 +92,8 @@ pub(super) enum StreamTail {
     },
     Close,
     StartNotFound,
+    DownloadNotFound,
+    LeaseNotFound,
     MissingEnd(Arc<Notify>),
     PartialOutput {
         guard_exit: i32,
@@ -159,6 +161,14 @@ pub(super) async fn endpoint(
                                 .unwrap();
                             return;
                         }
+                    }
+                    if (matches!(tail, StreamTail::DownloadNotFound)
+                        && path.starts_with("GET /files?"))
+                        || (matches!(tail, StreamTail::LeaseNotFound)
+                            && path == "/sandboxes/owned/timeout")
+                    {
+                        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        return;
                     }
                     if let StreamTail::Download(release) = &tail {
                         if path.starts_with("GET /files?") {
@@ -864,6 +874,43 @@ async fn unlimited_quiet_and_noisy_commands_renew_the_original_lease() {
         assert!(output.stdout.ends_with(b"end"));
         assert!(renewals.load(Ordering::SeqCst) > before + 1);
     }
+    endpoint.abort();
+}
+
+#[tokio::test]
+async fn only_the_file_probe_can_confirm_absence() {
+    use platform_contracts_operation::{
+        capability::filesystem::ReadBytesRequest, OperationBackend,
+    };
+    let (state, _, _, endpoint) = endpoint(StreamTail::DownloadNotFound).await;
+    let backend = super::backend::E2bOperationBackend::new(state);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("verify.sh");
+    let read = || {
+        backend.files().read_bytes(ReadBytesRequest {
+            path: BackendPath(path.display().to_string()),
+        })
+    };
+    assert!(matches!(read().await, Err(OperationError::NotFound { .. })));
+    std::fs::write(path.as_path(), b"present").unwrap();
+    assert!(matches!(
+        read().await,
+        Err(OperationError::Transport { .. })
+    ));
+    endpoint.abort();
+}
+
+#[tokio::test]
+async fn disappearance_during_renewal_requires_reclamation() {
+    use platform_contracts_operation::OperationExecutionControl;
+    let (state, _, _, endpoint) = endpoint(StreamTail::LeaseNotFound).await;
+    let backend = super::backend::E2bOperationBackend::new(state.clone());
+    assert!(!backend.requires_reclamation("turn"));
+    *state.last_refresh.lock().await = None;
+    backend.begin_turn("turn").await.unwrap();
+    state.lease_failed().await;
+    assert!(backend.finish_turn("turn").await.is_err());
+    assert!(backend.requires_reclamation("turn"));
     endpoint.abort();
 }
 

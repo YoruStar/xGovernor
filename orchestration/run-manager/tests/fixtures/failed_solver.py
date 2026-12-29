@@ -28,7 +28,6 @@ time.sleep(60)
     while not product.exists():
         time.sleep(.01)
     assert "error" in callback("terminal/kill", **terminal)
-    assert "error" in callback("fs/read_text_file", path=str(product))
 
 
 reject = False

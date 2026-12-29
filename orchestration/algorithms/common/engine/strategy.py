@@ -1,7 +1,7 @@
 """Task preparation, initial Author publication and solver evaluation."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import difflib
 import hashlib
 import time
@@ -15,7 +15,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
-from xgovernor_sdk.protocol import ProtocolError, RunCancelled, file_not_found, host_rpc_rejected
+from xgovernor_sdk.protocol import (
+    ProtocolError, RunCancelled, file_not_found, file_read_failure, host_rpc_rejected,
+)
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import (
     VerificationError, harvest_triplet, operation_key, stamp_testcases_version, versioned_testcases,
@@ -39,10 +41,16 @@ _CHECKER_DIAGNOSTIC_BYTES = 4096
 
 class HostJobFailed(ExpansionFailed):
     """A terminal failed host job."""
-    def __init__(self, job):
+    def __init__(self, job, *, job_id=None):
+        self.job_id = job_id or job_field(job, "job_id")
         self.partial_output = job_field(job, "partial_output")
-        self.failure = job_field(job, "failure")
-        super().__init__(f"host job failed: {self.failure}")
+        self.failure = job_field(job, "failure") or {}
+        code = self.failure.get("code", "failed")
+        message = self.failure.get("message")
+        if self.job_id:
+            source = f"{code} (job {self.job_id})"
+            message = f"{source}: {message}" if message else source
+        super().__init__(message or code)
 
 
 class InvalidChecker(ExpansionFailed):
@@ -95,8 +103,7 @@ def _scoring_failure(error):
 
 def _first_failure_line(error: BaseException) -> str:
     error = original_error(error)
-    message = (error.failure or {}).get("message") if isinstance(error, HostJobFailed) else None
-    lines = (message or str(error)).strip().splitlines()
+    lines = str(error).strip().splitlines()
     return lines[0] if lines else type(error).__name__
 
 
@@ -117,18 +124,26 @@ def _branch_message(executor, job, node_id, *, reason, query="", attempt=0, auth
                        **({"stop_reason": reason} if reason else {}))
 
 
-def _read_oracle(executor, branch_id, path) -> bytes | None:
+def _author_turn_stop(job, receipt):
+    if job_field(job, "outcome") == "policy_rejected":
+        raise ExpansionStopped(f"Author policy_rejected (job {receipt['job_id']})")
+    return turn_stop(job)
+
+
+def _read_oracle(executor, branch_id, path, *, job_id=None) -> bytes | None:
     """Only confirmed absence permits creating a missing oracle."""
     try:
         return executor.host.file_read(branch_id, path, timeout_ms=executor.operation_timeout_ms())
     except (OSError, ProtocolError) as exc:
         if isinstance(exc, (ConnectionError, TimeoutError)):
             raise
-        if isinstance(exc, FileNotFoundError) or file_not_found(exc):
+        if file_not_found(exc):
             return None
         if isinstance(exc, ProtocolError) and not host_rpc_rejected(exc, "host.file_read"):
             raise
-        raise ExpansionFailed(f"Could not read oracle: {path}") from exc
+        reason = file_read_failure(exc) if isinstance(exc, ProtocolError) else type(exc).__name__
+        source = f" (job {job_id})" if job_id else ""
+        raise ExpansionFailed(f"Could not read oracle{source}: {reason}") from exc
 
 
 def digest(data):
@@ -339,7 +354,7 @@ class BenchmarkStrategy:
                     idempotency_key=key, profile="author-init",
                 )
                 job = self._wait_initial_job(executor, receipt, author_round=number, attempt=attempt)
-                reason = turn_stop(job)
+                reason = _author_turn_stop(job, receipt)
                 _branch_message(executor, job, "author", reason=reason, attempt=attempt, author_round=number)
                 if reason:
                     if not script or reason != "model_output_limit":
@@ -350,52 +365,49 @@ class BenchmarkStrategy:
                     author_output = job_field(job, "output", "") or author_output
                 executor.check()
                 try:
-                    data = _read_oracle(executor, branch_id, repo_path)
+                    data = _read_oracle(executor, branch_id, repo_path, job_id=receipt["job_id"])
                 except ExpansionFailed:
                     observe("oracle_unavailable", reason="read_failed")
-                    author_output = ""
-                    problem = "could not be read"
-                    action = "Check the path and inspect any existing content before writing"
-                else:
-                    checksum = digest(versioned_testcases(data, 0)) if script and data is not None else None
-                    if checksum in invalid_scripts:
-                        raise InvalidChecker("Author repeated an invalid verification script")
-                    if data is None:
-                        observe("oracle_missing", exists=False)
-                        problem = "does not exist"
-                        action = "Create the file"
-                    elif _oracle_is_valid(self.task, data):
-                        try:
-                            already_passes = self._check_baseline(executor, data, 0, number, attempt)
-                        except InvalidChecker as exc:
-                            invalid_scripts.add(checksum)
-                            problem = str(exc)
-                            action = "Repair the output and exit status"
-                        else:
-                            if already_passes and not reviewed:
-                                reviewed = True
-                                attempts += 1
-                                problem = "baseline_passed"
-                                prompt = (
-                                    "All checks passed on the clean original repository. Review coverage of "
-                                    "the acceptance requirements. Add independent checks for any gaps. "
-                                    "Keep the checker if it already covers the requirements."
-                                )
-                                attempt += 1
-                                continue
-                            observe("oracle_valid", exists=True, bytes=len(data))
-                            break
+                    raise
+                checksum = digest(versioned_testcases(data, 0)) if script and data is not None else None
+                if checksum in invalid_scripts:
+                    raise InvalidChecker("Author repeated an invalid verification script")
+                if data is None:
+                    observe("oracle_missing", exists=False)
+                    problem = "does not exist"
+                    action = "Create the file"
+                elif _oracle_is_valid(self.task, data):
+                    try:
+                        already_passes = self._check_baseline(executor, data, 0, number, attempt)
+                    except InvalidChecker as exc:
+                        invalid_scripts.add(checksum)
+                        problem = str(exc)
+                        action = "Repair the output and exit status"
                     else:
-                        observe("oracle_incomplete", exists=True, bytes=len(data))
-                        if script:
-                            invalid_scripts.add(checksum)
-                        if data.strip():
-                            language = "Bash" if script else "Python"
-                            problem = f"is not valid {language}"
-                            action = "Inspect and repair the existing script in place"
-                        else:
-                            problem = "is empty"
-                            action = "Fill the empty file"
+                        if already_passes and not reviewed:
+                            reviewed = True
+                            attempts += 1
+                            problem = "baseline_passed"
+                            prompt = (
+                                "All checks passed on the clean original repository. Review coverage of "
+                                "the acceptance requirements. Add independent checks for any gaps. "
+                                "Keep the checker if it already covers the requirements."
+                            )
+                            attempt += 1
+                            continue
+                        observe("oracle_valid", exists=True, bytes=len(data))
+                        break
+                else:
+                    observe("oracle_incomplete", exists=True, bytes=len(data))
+                    if script:
+                        invalid_scripts.add(checksum)
+                    if data.strip():
+                        language = "Bash" if script else "Python"
+                        problem = f"is not valid {language}"
+                        action = "Inspect and repair the existing script in place"
+                    else:
+                        problem = "is empty"
+                        action = "Fill the empty file"
                 if attempt == attempts:
                     attempt += 1
                     continue
@@ -554,11 +566,13 @@ class BenchmarkStrategy:
         try:
             yield number
         except BaseException as exc:
-            if initial:
-                executor.extension("author_round", phase="failed", reason=str(exc), **fields)
-            else:
-                executor.extension("author_round", phase="failed", reason=_first_failure_line(exc),
-                                   revision=self.oracle_version, **fields)
+            # Failure reporting can share the broken transport with branch release.
+            with suppress(Exception):
+                if initial:
+                    executor.extension("author_round", phase="failed", reason=str(exc), **fields)
+                else:
+                    executor.extension("author_round", phase="failed", reason=_first_failure_line(exc),
+                                       revision=self.oracle_version, **fields)
             raise
         else:
             revision, published, state = self._published_oracle
@@ -573,14 +587,14 @@ class BenchmarkStrategy:
                                state_ref=state, revision_diff=diff, oracle_sha256=digest(published),
                                scorer_version=self.evaluation_version, **fields)
 
-    def _release_author(self, executor: "RunExecutor") -> None:
+    def _release_author(self, executor: "RunExecutor", *, original: BaseException | None = None) -> None:
         branch_id = self.author_branch_id
         if branch_id is None:
             return
         self.author_branch_id = None
         with release_branch(
             executor.host, branch_id, timeout_ms=executor.operation_timeout_ms(),
-            idempotency_key=operation_key(branch_id, "author:release"),
+            idempotency_key=operation_key(branch_id, "author:release"), original=original,
             emit=executor.emit, check=executor.check,
         ):
             pass

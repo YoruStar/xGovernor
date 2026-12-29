@@ -1,6 +1,6 @@
 """Release private branches before using their results or isolating their failures."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from math import ceil
 
 from xgovernor_sdk.host_api import SystemClock
@@ -28,8 +28,7 @@ def original_error(error):
 @contextmanager
 def release_branch(host, branch_id, *, timeout_ms, idempotency_key,
                    emit=None, check=None, on_failure=None, claim=None, clock=None,
-                   discard_on_busy=False):
-    original = None
+                   discard_on_busy=False, original=None):
     try:
         yield
     except BaseException as exc:
@@ -41,9 +40,10 @@ def release_branch(host, branch_id, *, timeout_ms, idempotency_key,
                 busy = _release(host, branch_id, timeout_ms, idempotency_key,
                                 emit, check, clock or SystemClock())
             except Exception as cleanup:
-                if emit:
-                    emit("plugin.progress", {"summary": f"Branch {branch_id} release unconfirmed: {cleanup}"})
                 failure = BranchReleaseFailed(original if original is not None else cleanup)
+                if emit:
+                    with suppress(Exception):
+                        emit("plugin.progress", {"summary": f"Branch {branch_id} release unconfirmed: {cleanup}"})
                 if on_failure:
                     on_failure(failure)
                 raise failure from cleanup

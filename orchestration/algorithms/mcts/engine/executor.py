@@ -14,10 +14,10 @@ from xgovernor_algorithm_common.engine.candidate import Expansion, ExpansionFail
 from xgovernor_algorithm_common.engine.executor import RunExecutor as BaseExecutor, SearchOutcome
 from xgovernor_algorithm_common.engine.strategy import (
     BenchmarkStrategy as BaseStrategy, RunCancelled, SearchAborted, _branch_message, digest,
-    _oracle_is_valid, _read_oracle, _turn_binding,
+    _author_turn_stop, _oracle_is_valid, _read_oracle, _turn_binding,
 )
 from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible
-from xgovernor_algorithm_common.engine.turn import job_field, turn_stop
+from xgovernor_algorithm_common.engine.turn import job_field
 from xgovernor_sdk.protocol import ProtocolError, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import operation_key, stamp_testcases_version, strip_testcases_version
@@ -86,9 +86,9 @@ class BenchmarkStrategy(BaseStrategy):
                     if written != len(self.oracle_bytes):
                         raise ExpansionFailed(f"Incomplete oracle restore: {repo_path}")
             yield self.author_branch_id
-        except BaseException:
+        except BaseException as exc:
             # Never let an invalid or interrupted revision leak into a later turn.
-            self._release_author(executor)
+            self._release_author(executor, original=exc)
             raise
 
     def _sync_author_once(self, executor: "RunExecutor", query: str, triggers=(), *, reason=None) -> None:
@@ -104,11 +104,11 @@ class BenchmarkStrategy(BaseStrategy):
                 receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:step", profile="author-step")
                 _turn_binding(executor, receipt, "author", author_round=number)
                 job = executor.wait_job(receipt)
-                stop = turn_stop(job)
+                stop = _author_turn_stop(job, receipt)
                 _branch_message(executor, job, "author", reason=stop, author_round=number)
                 if stop:
                     raise ExpansionStopped(f"Author revision stopped: {stop}")
-                updated = _read_oracle(executor, branch_id, repo_path)
+                updated = _read_oracle(executor, branch_id, repo_path, job_id=receipt["job_id"])
                 if updated is None:
                     raise ExpansionFailed(f"Author revision left no oracle: {repo_path}")
                 if not _oracle_is_valid(self.task, updated):

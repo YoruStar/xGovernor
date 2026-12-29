@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from xgovernor_algorithm_common.engine.branch_release import BranchReleaseFailed
+from xgovernor_algorithm_common.engine.strategy import HostJobFailed
 from xgovernor_sdk.host_api import RunContext
 from xgovernor_sdk.protocol import ProtocolError
 from xgovernor_mcts.engine.mcts_coordinator import Node
@@ -168,6 +170,34 @@ class BenchmarkStrategyTests(unittest.TestCase):
             for branch in (original, restored):
                 self.assertEqual(sum(op == "release" and p["branch_id"] == branch
                                      for op, p in host.calls), 1)
+
+    def test_revision_release_failure_keeps_the_failed_job(self):
+        host = ScriptedHost()
+        executor = ExecutorStub(host)
+        strategy = BenchmarkStrategy(Task(None))
+        strategy._published_oracle = (1, b"x = 1", "state-root")
+        failure = HostJobFailed({"job_id": "revision-job", "failure": {
+            "code": "operation_result_unknown", "message": "terminal/release",
+        }})
+        reasons = []
+
+        def report(name, **data):
+            if name == "author_round" and data["phase"] == "failed":
+                reasons.append(data["reason"])
+                raise ConnectionError()
+
+        with patch.object(executor, "wait_job", side_effect=failure), \
+             patch.object(host, "release", side_effect=TimeoutError()) as release, \
+             patch.object(executor, "emit", side_effect=ConnectionError()), \
+             patch.object(executor, "extension", side_effect=report), \
+             self.assertRaises(BranchReleaseFailed) as caught:
+            strategy._sync_author(executor, "revise")
+        release.assert_called_once()
+        self.assertIsNone(strategy.author_branch_id)
+        self.assertIs(caught.exception.original, failure)
+        reason, = reasons
+        for field in (failure.job_id, failure.failure["code"], failure.failure["message"]):
+            self.assertIn(field, reason)
 
     def test_unreadable_revision_branch_is_released_without_overwriting_the_oracle(self):
         host = ScriptedHost()

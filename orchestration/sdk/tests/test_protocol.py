@@ -5,7 +5,8 @@ import unittest
 
 from xgovernor_sdk.host_client import RpcHostCapabilities
 from xgovernor_sdk.protocol import (
-    ProtocolError, RpcErrorCode, RunCancelled, error, host_rpc_rejected, request, result, validate_completion_result,
+    ProtocolError, RpcErrorCode, RunCancelled, error, file_not_found, host_rpc_rejected, request, result,
+    validate_completion_result,
 )
 from xgovernor_sdk.rpc_transport import MockTransport
 
@@ -92,6 +93,19 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(rejection.data, data)
         self.assertFalse(host_rpc_rejected(rejection, "host.fork"))
         self.assertFalse(host_rpc_rejected(ProtocolError(str(rejection)), "host.release"))
+
+    def test_file_absence_requires_a_consistent_read_rejection(self):
+        missing = RpcErrorCode.FILE_NOT_FOUND
+        data = {"kind": "rejected", "code": "file_not_found"}
+        for method, code, detail in (
+            ("host.file_write", missing, data),
+            ("host.file_read", RpcErrorCode.CAPABILITY_DENIED, data),
+            ("host.file_read", missing, dict(data, kind="outcome_unknown")),
+            ("host.file_read", missing, dict(data, code="internal")),
+            ("host.file_read", missing, None),
+        ):
+            with self.subTest(method=method, code=code, detail=detail):
+                self.assertFalse(file_not_found(ProtocolError("missing", method=method, code=code, data=detail)))
 
     def test_selected_candidate_requires_matching_plan(self):
         candidate = {"candidate_id": "c", "state_id": "s", "score": 1,

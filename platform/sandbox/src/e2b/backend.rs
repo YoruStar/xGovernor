@@ -480,6 +480,9 @@ impl OperationExecutionControl for E2bOperationBackend {
     async fn cancel_turn(&self, turn_id: &str) -> Result<(), OperationError> {
         self.state.execution.drain(turn_id, false).await
     }
+    fn requires_reclamation(&self, _turn_id: &str) -> bool {
+        self.state.lifecycle.lock().unwrap().phase == Phase::Closed
+    }
     async fn finish_turn(&self, turn_id: &str) -> Result<(), OperationError> {
         let result = self.state.execution.drain(turn_id, true).await;
         let mut lifecycle = self.state.lifecycle.lock().unwrap();
