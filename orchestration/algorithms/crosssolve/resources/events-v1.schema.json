@@ -47,6 +47,32 @@
         }}}
       },
       {
+        "if": {"properties": {"name": {"const": "evaluation"}}},
+        "then": {"properties": {"data": {
+          "required": ["node_id","state_ref","purpose","revision","score","passed","valid","eligible","scorer_version","oracle_sha256","elapsed_ms"],
+          "properties": {
+            "revision": {"type":"integer","minimum":1}, "purpose": {"enum":["solver","retest"]},
+            "score": {"type":"number"}, "passed": {"type":"boolean"},
+            "valid": {"const":true}, "eligible": {"type":"boolean"}, "elapsed_ms": {"type":"integer","minimum":0}
+          }
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "evaluation_failed"}}},
+        "then": {"properties": {"data": {
+          "required": ["node_id","revision","purpose","reason","valid","eligible"],
+          "properties": {"valid":{"const":false},"eligible":{"const":false}}
+        }}}
+      },
+      {
+        "if": {"properties": {"name": {"const": "search_stopped"}}},
+        "then": {"properties": {"data": {
+          "required": ["reason"],
+          "properties": {"reason":{"enum":["all_pass","leader_pass","no_repair_target","all_equal",
+            "node_budget","matrix_budget","no_candidates","invalid_scoring_basis","execution_error","user_cancelled"]}}
+        }}}
+      },
+      {
         "if": {"properties": {"name": {"const": "matrix_cell"}}},
         "then": {"properties": {"data": {
           "required": ["node_id", "test_id", "revision", "attempt", "elapsed_ms", "verdict", "feedback"],

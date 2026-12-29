@@ -22,12 +22,36 @@
   const CLEANUP_TEXT = { pending: "进行中", complete: "已完成", unknown: "未确认", failed: "失败" };
   const STOP_TEXT = {
     early_stop_satisfied: "达到满分早停阈值且 Author 已空闲",
+    all_pass: "所有候选通过全部检查", leader_pass: "领先候选通过全部检查",
+    all_equal: "所有候选加权得分相同", no_repair_target: "领先候选在有效检查中没有可修复的失败项",
+    no_valid_tests: "没有有效测试", matrix_budget: "交叉验证预算不足", crosssolve_early_stop: "CrossSolve 提前停止",
     node_budget: "扩展额度耗尽", no_expandable_nodes: "无可扩展节点", no_candidates: "无合格候选",
     invalid_scoring_basis: "评分依据无效", challenge_satisfied: "挑战达成", user_cancelled: "用户取消", execution_error: "执行故障",
   };
-  const STAGE_TEXT = { preparing: "准备", materializing: "写入", snapshotting: "保存快照", retrying: "重试",
+  // Older CrossSolve runs used the MCTS reason even without an Author.
+  function stopReason(namespace, data) {
+    if (namespace !== "crosssolve" || data.reason !== "early_stop_satisfied") return data.reason;
+    return ["all_pass", "leader_pass", "no_repair_target", "all_equal", "no_valid_tests"].includes(data.condition)
+      ? data.condition : "crosssolve_early_stop";
+  }
+
+  function extensionData(payload) {
+    const data = payload.data && typeof payload.data === "object" ? payload.data : {};
+    if (payload.name !== "search_stopped") return data;
+    return { ...data, reason: stopReason(payload.namespace, data) };
+  }
+
+  function resultStop(record, state) {
+    const reason = record.result?.stop_reason;
+    if (reason !== "early_stop_satisfied") return reason || state.stopped?.reason;
+    const event = record.events?.findLast(e => e.type === "extension" && e.payload?.name === "search_stopped");
+    const namespace = event?.payload.namespace || state.algorithm || record.request?.config?.algorithm?.namespace;
+    return stopReason(namespace, { reason, condition: event?.payload.data?.condition });
+  }
+
+  const STAGE_TEXT = { completed: "完成", cancelled: "已取消", preparing: "准备", materializing: "写入", snapshotting: "保存快照", retrying: "重试",
     author_revision: "修订", stopped: "停止", discarded: "丢弃", fork_failed: "分叉失败", forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };
-  const PURPOSE_TEXT = { solver: "解题评分", parent_retest: "父节点复测", epoch_retest: "整树重测", challenge_retest: "挑战复测" };
+  const PURPOSE_TEXT = { solver: "解题评分", retest: "交叉复测", matrix_cell: "交叉检查", parent_retest: "父节点复测", epoch_retest: "整树重测", challenge_retest: "挑战复测" };
   const PHASE_TEXT = { started: "开始", completed: "完成", failed: "失败", unchanged: "未改动" };
   const MODE_TEXT = { all_pass: "全部通过", any_pass: "任一通过" };
   const NODE_TEXT = { prepared: "就绪", running: "进行中", completed: "完成", failed: "失败", cancelled: "已取消" };
@@ -359,8 +383,9 @@
     if (id && Object.hasOwn(detailLabels, name)) {
       const node = nodeOf(state, id, sequence);
       node.details.push(event);
-      if (state.stopped?.reason !== "invalid_scoring_basis" && Number.isInteger(data.revision) &&
-          ["evaluation", "evaluation_failed", "selection_decision"].includes(name)) {
+      const cellFailure = event.payload.namespace === "crosssolve" && name === "evaluation_failed" && data.test_id != null;
+      if (!cellFailure && !["invalid_scoring_basis", "no_valid_tests"].includes(state.stopped?.reason) &&
+          Number.isInteger(data.revision) && ["evaluation", "evaluation_failed", "selection_decision"].includes(name)) {
         advanceRevision(state, data.revision);
         if (data.revision === state.revision) node.currentEvaluation = data;
       }
@@ -407,6 +432,8 @@
         node.choices.push(choice);
       } else if (name === "official_evaluation") state.official = data;
       else if (name === "evaluation") {
+        // Legacy CrossSolve marked the solver completed before pending_score.
+        if (event.payload.namespace === "crosssolve" && node.status === "pending_score") node.status = "completed";
         if (data.passed === true && node.product && node.artifact.state_ref === data.state_ref)
           state.qualifiedAt ??= event.timestamp;
         node.evaluations.push(Object.assign({}, data, {
@@ -445,8 +472,9 @@
       return true;
     }
     if (name === "search_stopped") {
-      state.stopped = { reason: data.reason || null, sequence };
-      if (data.reason === "invalid_scoring_basis") clearCurrentScores(state);
+      const reason = data.reason;
+      state.stopped = { reason: reason || null, sequence };
+      if (reason === "invalid_scoring_basis" || reason === "no_valid_tests") clearCurrentScores(state);
       return true;
     }
     if (typeof name === "string" && name.startsWith("plugin.")) {
@@ -526,7 +554,7 @@
           state.executions += 1;
           break;
         case "extension": {
-          const data = payload.data && typeof payload.data === "object" ? payload.data : {};
+          const data = extensionData(payload);
           if (payload.namespace === "agent" && ["job_started", "job_usage"].includes(payload.name)) {
             state.jobs.set(data.job_id, { ...state.jobs.get(data.job_id), ...data });
             if (payload.name === "job_usage" && data.model_error) state.last_model_error = data.model_error;
@@ -656,7 +684,7 @@
     }
     const scored = state.order.filter((id) => state.nodes.get(id).evaluations.length).length;
     const result = atEnd ? record.result : null;
-    const stop = (result && result.stop_reason) || (state.stopped && state.stopped.reason) || null;
+    const stop = (atEnd ? resultStop(record, state) : state.stopped?.reason) || null;
     const selected = state.selection ? state.selection.candidates : (result && result.selected_candidate_id ? [result.selected_candidate_id] : []);
     const usage = atEnd ? record.usage : state.usage ?? null;
     const status = atEnd ? (run.status || state.status) : state.status;
@@ -689,7 +717,7 @@
   // One plain sentence about an event, for the replay caption.
   function narrate(event, state) {
     const payload = event && event.payload && typeof event.payload === "object" ? event.payload : {};
-    const d = payload.data && typeof payload.data === "object" ? payload.data : {};
+    const d = extensionData(payload);
     if (event.type === "lifecycle") return `运行${STATUS_TEXT[payload.status] || payload.status || ""}${payload.summary ? "：" + payload.summary : ""}`;
     if (event.type === "selection") return `选中 ${(payload.candidate_ids || []).join("、") || "无候选"}，作为最终结果。`;
     if (event.type === "score") {
@@ -743,7 +771,7 @@
       case "artifact": return { kind: "artifact", label: "产物", text: `${payload.reference?.artifact_id ?? "—"} · ${payload.reference?.kind ?? "—"}` };
       case "execution": return { kind: "execution", label: "执行", text: `${payload.method ?? "—"} · ${payload.status ?? "—"}` };
       case "extension": {
-        const data = payload.data && typeof payload.data === "object" ? payload.data : {};
+        const data = extensionData(payload);
         const name = `${payload.namespace ?? "?"}.${payload.name ?? "?"}`;
         if (payload.namespace === "agent" && payload.name === "job_usage")
           return { kind: "extension", label: "用量", text: `${data.job_id} · ${data.total_tokens ?? "—"} tokens` };
@@ -780,7 +808,7 @@
   }
 
   const api = {
-    display, nodeTone, NODE_TEXT, FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
+    display, resultStop, nodeTone, NODE_TEXT, FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
     UNSUPPORTED_RECORD, readDirectory, fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
     failedAuthorRound, challengeText,

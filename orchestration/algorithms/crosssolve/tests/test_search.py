@@ -422,7 +422,7 @@ class SearchTests(unittest.TestCase):
         self.host.reject_resume = "B"
         self.host.updates["B"] = b"110110 B\n"
         result = self.execute(fork_policy="pre_write")
-        self.assertEqual(result["stop_reason"], "early_stop_satisfied")
+        self.assertEqual(result["stop_reason"], "all_equal")
         self.assertEqual(self.extensions("prefix_fallback")[0]["node_id"], "B")
         self.assertIn("fix all bits", self.host.turns["B"][1])
         self.assertIn("Writes are now allowed", self.host.turns["C"][1])
@@ -512,11 +512,37 @@ class SearchTests(unittest.TestCase):
 
     def assert_first_round_stop(self, result, condition, winner="A", tokens=21):
         self.assertEqual(set(self.host.turns), {"A", "B", "C"})
-        self.assertEqual(result["stop_reason"], "early_stop_satisfied")
+        self.assertEqual(result["stop_reason"], condition)
         self.assertEqual(result["selected_candidate_id"], winner)
         self.assertEqual(len(self.extensions("matrix_rank")), 1)
         stop, = self.extensions("search_stopped")
+        self.assertEqual(stop["reason"], condition)
         self.assertEqual((stop["condition"], stop["saved_turns"], stop["tokens"]), (condition, 3, tokens))
+
+    def test_live_evaluation_precedes_completion_and_selection(self):
+        self.execute(early_stop="off")
+        events = [data["event"] for _, data in self.events if "event" in data]
+        selection = next(i for i, e in enumerate(events) if e["type"] == "selection")
+        for name in ("A", "B", "C", "R0", "R1"):
+            stages, scores, completed = [], [], []
+            for i, event in enumerate(events[:selection]):
+                payload = event["payload"]
+                data = payload.get("data", payload)
+                if data.get("node_id") != name:
+                    continue
+                if payload.get("name") == "node_stage":
+                    stages.append((i, data["stage"]))
+                if payload.get("name") == "evaluation":
+                    scores.append(i)
+                    self.assertTrue(data["valid"] and data["eligible"])
+                if event["type"] == "node" and data["status"] == "completed":
+                    completed.append(i)
+            self.assertEqual(len(completed), 1)
+            self.assertLess(scores[0], completed[0])
+            self.assertEqual(stages[-1][1], "completed")
+            self.assertLess(scores[-1], stages[-1][0])
+            self.assertEqual(sum(stage == "pending_score" for _, stage in stages), 1)
+        self.assertTrue(any(e["purpose"] == "retest" for e in self.extensions("evaluation")))
 
     def test_only_leader_passes_despite_nonperfect_relative_score(self):
         result = self.execute()
@@ -536,6 +562,11 @@ class SearchTests(unittest.TestCase):
         self.assertIsNone(last["winner"])
         self.assertEqual(last["scores"], {})
         self.assertFalse(any(e["revision"] == last["revision"] for e in self.extensions("evaluation")))
+        failures = [e for e in self.extensions("evaluation_failed") if e["revision"] == last["revision"]]
+        self.assertTrue(failures)
+        self.assertTrue(all(not e["valid"] and not e["eligible"] for e in failures))
+        stages = {e["node_id"]: e["stage"] for e in self.extensions("node_stage")}
+        self.assertTrue(all(stages[e["node_id"]] == "failed" for e in failures))
         return last
 
     def test_all_excluded_after_retries_fails_without_selection(self):
@@ -610,7 +641,7 @@ exit 1
         self.assert_first_round_stop(result, "all_equal")
         self.assertEqual(result["apply_plan"]["state_id"], "r:A:solution")
         self.assertEqual(len(self.extensions("evaluation")), 3)
-        self.assertTrue(all(not e["passed"] for e in self.extensions("evaluation")))
+        self.assertTrue(all(not e["passed"] and e["valid"] and e["eligible"] for e in self.extensions("evaluation")))
 
     def test_all_pass_only_continues_on_equal_nonperfect_scores(self):
         self.host.updates["B"] = b"110110 B\n"
@@ -847,6 +878,8 @@ echo PASS same
         pending = [p["candidate"]["candidate_id"] for _, p in self.events
                    if p.get("candidate", {}).get("status") == "pending"]
         self.assertEqual(pending, ["A", "B", "C"])
+        stages = {e["node_id"]: e["stage"] for e in self.extensions("node_stage")}
+        self.assertEqual((stages["B"], stages["R0"]), ("completed", "stopped"))
 
     def test_failed_turn_still_contributes_its_check(self):
         self.host.failed_turns.add("A")

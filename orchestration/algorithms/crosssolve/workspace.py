@@ -151,7 +151,7 @@ def evaluate(run, node, script, key, test, attempt):
                 kind, diagnostics = _scoring_failure(exc)
                 run.extension("evaluation_failed", node_id=node.node_id, job_id=exc.job_id,
                               test_id=test, attempt=attempt, revision=run.revision + 1,
-                              error_kind=kind, **diagnostics)
+                              purpose="matrix_cell", valid=False, eligible=False, error_kind=kind, **diagnostics)
                 raise
             exit_code = completed_exit_code(job)
             output = completed_output(job)

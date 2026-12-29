@@ -33,6 +33,42 @@ test("projecting successive pages preserves the same tree as replaying the compl
   assert.deepEqual(state, R.project(record));
 });
 
+test("CrossSolve publishes an eligible zero before selection and closes the scoring stage", () => {
+  const record = { events: require("./crosssolve-events.json") };
+  const legacy = R.project({ events: [record.events[0], record.events[2]] });
+  assert.equal(legacy.nodes.get("A").status, "completed");
+  const state = R.project(record, 2);
+  const node = state.nodes.get("A");
+  assert.equal(R.nodeTone(node), "running");
+  assert.equal(R.nodeScore(node), null);
+  R.projectEvents(state, record.events.slice(2));
+  assert.equal(node.status, "completed");
+  assert.equal(R.nodeTone(node), "done");
+  assert.equal(node.currentEvaluation.passed, false);
+  assert.equal(R.nodeScore(node).value, 0);
+  assert.equal(R.summarize(record, state, false).best.node, "A");
+});
+
+test("CrossSolve stop captions, event details and results use the actual condition", () => {
+  for (const [condition, expected] of Object.entries({
+    all_pass: "所有候选通过全部检查", leader_pass: "领先候选通过全部检查",
+    all_equal: "所有候选加权得分相同", no_repair_target: "领先候选在有效检查中没有可修复的失败项",
+    no_valid_tests: "没有有效测试",
+  })) {
+    for (const reason of [condition, "early_stop_satisfied"]) {
+      const event = ev("extension", { namespace: "crosssolve", name: "search_stopped", data: { reason, condition } });
+      const record = { events: [event], result: { stop_reason: reason } };
+      const state = R.project(record);
+      assert.equal(R.describe(event).text, expected);
+      assert.equal(R.narrate(event, state), `停止搜索：${expected}。`);
+      assert.equal(R.summarize(record, state, false).stopText, expected);
+      assert.equal(R.summarize(record, state, true).stopText, expected);
+      assert.equal(R.resultStop(record, state), condition);
+    }
+  }
+  assert.match(R.describe(mcts("search_stopped", { reason: "early_stop_satisfied" })).text, /Author/);
+});
+
 test("an unversioned decision cannot supply a current score", () => {
   const state = R.project({ events: [mcts("selection_decision", {
     node_id: "a", revision: null, valid: true, eligible: true, score: 1,

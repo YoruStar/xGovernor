@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
@@ -295,8 +296,9 @@ class CrossSolve(RunExecutor):
         self.extension("assets", node_id=name, product=product, test_id=test,
                        patch_sha256=digest(assets.patch.encode()) if assets.patch else None,
                        script_sha256=digest(assets.script) if assets.script else None)
-        self.event("node", node_id=name, parents=[parent.node_id], role="solver",
-                   status="failed" if node.failed else "completed")
+        if product != name:
+            self.event("node", node_id=name, parents=[parent.node_id], role="solver",
+                       status="failed" if node.failed else "completed")
 
     @staticmethod
     def binding(node, status):
@@ -354,7 +356,7 @@ class CrossSolve(RunExecutor):
             self.admit(parent, node, batch[node.node_id])
         return batch, pending
 
-    def complete_matrix(self, pool, pending):
+    def complete_matrix(self, pool, pending, elapsed_ms):
         missing = [(row, col) for row in self.products for col in self.scripts
                    if col not in self.quarantined and (row, col) not in self.cells]
         if self.budget is not None and len(missing) + self.matrix_runs > self.budget:
@@ -363,6 +365,7 @@ class CrossSolve(RunExecutor):
             if not node.evaluations:
                 self.extension("node_stage", node_id=node.node_id, state_ref=node.state_id,
                                stage="pending_score", candidate=self.binding(node, "pending"))
+            self.extension("node_stage", node_id=node.node_id, state_ref=node.state_id, stage="scoring")
         for attempt in (1, 2):
             if self.budget is not None:
                 missing = missing[:self.budget - self.matrix_runs]
@@ -381,6 +384,7 @@ class CrossSolve(RunExecutor):
                 self.matrix_runs += 1
                 row, col = tasks[task]
                 cell, elapsed = task.result()
+                elapsed_ms[row] += elapsed
                 self.cells[row, col] = cell
                 self.extension("matrix_cell", node_id=row, test_id=col, revision=self.revision + 1,
                                elapsed_ms=elapsed, attempt=attempt, verdict=cell.verdict,
@@ -423,7 +427,7 @@ class CrossSolve(RunExecutor):
             return "all_equal"
         return None
 
-    def publish(self):
+    def publish(self, elapsed_ms):
         self.revision += 1
         ranking = rank(list(self.products), self.scripts, self.cells, **self.options)
         self.extension("matrix_rank", revision=self.revision, matrix_runs=self.matrix_runs,
@@ -435,8 +439,12 @@ class CrossSolve(RunExecutor):
             detail = ranking.excluded or "no verification scripts admitted"
             message = f"No usable verification columns at round {self.revision}: {detail}"
             if errors:
-                raise ExpansionFailed(f"{message} ({', '.join(errors)})")
-            raise InvalidScoringBasis(message)
+                message += f" ({', '.join(errors)})"
+            for name, node in self.products.items():
+                self.extension("evaluation_failed", node_id=name, state_ref=node.state_id,
+                               revision=self.revision, purpose="retest" if node.evaluations else "solver",
+                               reason=message, valid=False, eligible=False)
+            raise (ExpansionFailed if errors else InvalidScoringBasis)(message)
         self.ranking = ranking
         for name, score in ranking.scores.items():
             node = self.products[name]
@@ -451,9 +459,34 @@ class CrossSolve(RunExecutor):
             self.extension("evaluation", node_id=name, state_ref=node.state_id,
                            purpose="solver" if first else "retest", revision=self.revision,
                            score=score, passed=passed, feedback=feedback,
+                           valid=True, eligible=node.accepts_score(passed), elapsed_ms=elapsed_ms[name],
+                           scorer_version=self.strategy.evaluation_version, oracle_sha256=None,
                            candidate=self.binding(node, "scored") if first else None)
             self.event("score", node_id=name, metrics={"score": score},
                        evaluation_version=f"{self.strategy.evaluation_version}:oracle-v{self.revision}")
+
+    def score_round(self, pool, pending, parent, nodes):
+        # Only new products need a terminal node event. Retests close their
+        # scoring stage without creating another solver turn.
+        fresh = {node.node_id for node in nodes if node.node_id in self.products}
+        elapsed_ms = Counter()
+        try:
+            complete = self.complete_matrix(pool, pending, elapsed_ms)
+            if complete:
+                self.publish(elapsed_ms)
+            stage = "completed" if complete else "stopped"
+        except BaseException as exc:
+            self.record_error(exc)
+            stage = "cancelled" if self.context.cancelled else "failed"
+            raise
+        finally:
+            for name, node in self.products.items():
+                if stage == "stopped" and name not in fresh:
+                    continue  # Budget check failed before starting any retest.
+                self.extension("node_stage", node_id=name, state_ref=node.state_id, stage=stage)
+                if name in fresh:
+                    self.event("node", node_id=name, parents=[parent.node_id], role="solver", status=stage)
+        return complete
 
     def search(self):
         index = 0
@@ -480,12 +513,11 @@ class CrossSolve(RunExecutor):
                 batch, pending = self.pipeline(pool, parent, nodes)
                 if not self.products:
                     break
-                if not self.complete_matrix(pool, pending):
+                if not self.score_round(pool, pending, parent, nodes):
                     self.stop_reason = "matrix_budget"
                     break
-                self.publish()
                 if self.revision == 1 and (condition := self.first_round_stop(batch)):
-                    self.stop_reason = "early_stop_satisfied"
+                    self.stop_reason = condition
                     self.stop_details = dict(condition=condition, revision=1, saved_turns=3)
                     break
                 parent = self.products[self.ranking.winner]

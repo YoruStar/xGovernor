@@ -69,7 +69,9 @@ cargo build -p orchestration-cli --bin xg-go
 | `no_repair_target` | 提交不全或有排除列，胜者通过全部剩余有效检查。保留排除记录，不计作 `all_pass` |
 | `all_equal` | 矩阵完整且最高与最低加权分之差不超过 `1e-12`。即使全部检查失败或各自失败项不同，仍按派发顺序选择并在 `limitations` 列出胜者失败项 |
 
-触发后跳过 R0、R1 和 X。`search_stopped` 事件记录 `reason=early_stop_satisfied`、`condition`、`revision=1` 和 `saved_turns=3`。单独指定 `early_stop=all_pass` 或 `early_stop=all_equal` 时只检查对应的严格条件。固定六回合对照使用 `--param fork_policy=fixed --param early_stop=off`，并保证预算充足。
+触发后跳过 R0、R1 和 X。结果的 `stop_reason` 与 `search_stopped` 事件的 `reason` 都直接使用表中的条件名。事件还保留 `condition`、`revision=1` 和 `saved_turns=3`。Viewer 和 Follow 回放旧记录时会读取 `condition` 区分早停原因。单独指定 `early_stop=all_pass` 或 `early_stop=all_equal` 时只检查对应的严格条件。固定六回合对照使用 `--param fork_policy=fixed --param early_stop=off`，并保证预算充足。
+
+每轮排名发布时，`evaluation.valid` 表示分数有效，`eligible` 表示可参与终选，`passed` 表示是否通过全部有效检查。即使没有通过任何检查，候选也可能有有效分数。`elapsed_ms` 累计本轮该候选实际执行的验证耗时，包含重试，不计复用的格子。评分完成后节点进入 `completed`，预算不足未评分的新候选进入 `stopped`。
 
 ## 验证状态和重试
 
