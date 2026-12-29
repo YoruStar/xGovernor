@@ -22,6 +22,7 @@ class Host:
         self.results = {}
         self.turns = []
         self.forks = {}
+        self.scripts = {}
         self.releases = []
         self.errors = {}
         self.scores = {}
@@ -51,6 +52,10 @@ class Host:
         self.results[key] = JobState("r", key, status="completed", **kwargs)
         return {"job_id": key}
 
+    def checker(self, key, code, output):
+        frame = "[stdout]" + base64.b64encode(output.encode()).decode() + "![stderr]"
+        return self.job(key, exit_code=code, output=frame)
+
     def get(self, run, key):
         return self.results[key]
 
@@ -72,6 +77,7 @@ class Host:
         return b"" if self.invalid_script else b"echo PASS answer\n"
 
     def file_write(self, branch, path, data, **kwargs):
+        self.scripts[branch] = data
         return len(data)
 
     def snapshot(self, branch, *, idempotency_key, **kwargs):
@@ -93,7 +99,7 @@ class Host:
                   (not scoring or self.scores.get(branch.split(":")[1], False)))
         output = "PASS x" if passed else "FAIL x mismatch"
         if idempotency_key.startswith("generic-test:"):
-            output = "[stdout]" + base64.b64encode(output.encode()).decode() + "![stderr]"
+            return self.checker(idempotency_key, int(not passed), output)
         return self.job(idempotency_key, exit_code=int(not passed), output=output)
 
     def diff(self, branch, base, **kwargs):
@@ -200,6 +206,87 @@ class Sampling(unittest.TestCase):
         self.assertEqual((failed["node_id"], failed["error_code"]), ("root/c0", "deadline_exceeded"))
         self.assertEqual(failed["error_kind"], "execution_error")
         self.assertEqual(failed["partial_output"], "PASS x")
+
+    def test_concurrent_defects_follow_one_repair_and_replace_earlier_scores(self):
+        run = self.executor(3, 2)
+        original = self.host.exec
+        entered = threading.Barrier(2)
+        repaired = threading.Event()
+        self.host.scores["root/c0"] = True
+        self.host.scores["root/c1"] = True
+
+        def execute(branch, argv, *, idempotency_key, **kwargs):
+            state = self.host.forks[branch]
+            if state in ("r:root/c1:solution", "r:root/c2:solution"):
+                if b"PASS fixed" in self.host.scripts[branch]:
+                    repaired.set()
+                else:
+                    entered.wait(5)
+                    if state == "r:root/c2:solution":
+                        self.assertTrue(repaired.wait(5))
+                    return self.host.checker(idempotency_key, 1, "PASS x")
+            if state == "r:root/c0:solution" and b"PASS fixed" in self.host.scripts[branch]:
+                return self.host.checker(idempotency_key, 1, "FAIL x mismatch")
+            return original(branch, argv, idempotency_key=idempotency_key, **kwargs)
+
+        self.host.exec = execute
+        with patch.object(self.host, "file_read", side_effect=[b"echo PASS x", b"echo PASS fixed"]):
+            run.run()
+        result = self.terminal()["result"]
+        self.assertEqual(result["selected_candidate_id"], "root/c1")
+        self.assertEqual([(n.oracle_version, n.score) for n in run.candidates], [(1, 0), (1, 1), (1, 0)])
+        _, repair = [text for _, role, text in self.host.turns if role == "author-init"]
+        self.assertIn("exit=1", repair)
+        self.assertEqual(Counter(role for _, role, _ in self.host.turns)["solver-init"], 3)
+        self.assertCountEqual(self.host.releases, self.host.forks.keys())
+
+    def test_concurrent_repair_waiter_preserves_the_author_read_failure(self):
+        run = self.executor(2, 2)
+        entered = threading.Barrier(2)
+        original = self.host.exec
+        record = run.record_error
+        errors = []
+        recorded = threading.Event()
+
+        def execute(branch, argv, *, idempotency_key, **kwargs):
+            if self.host.forks[branch].endswith(":solution"):
+                entered.wait(5)
+                return self.host.checker(idempotency_key, 1, "PASS x")
+            return original(branch, argv, idempotency_key=idempotency_key, **kwargs)
+
+        def waiter_first(error):
+            errors.append(error)
+            if len(errors) == 1:
+                self.assertTrue(recorded.wait(5))
+            record(error)
+            recorded.set()
+
+        self.host.exec = execute
+        run.record_error = waiter_first
+        with patch.object(self.host, "file_read", side_effect=[b"echo PASS x", PermissionError()]):
+            run.run()
+        failure = self.terminal("plugin.failed")["failure"]
+        self.assertEqual(failure["code"], "AuthorRevisionFailed")
+        self.assertIn("PermissionError", failure["message"])
+        self.assertEqual(sum(role == "author-init" for _, role, _ in self.host.turns), 2)
+
+    def test_unchanged_defective_checker_stops_before_selection(self):
+        run = self.executor(2)
+        self.host.scores["root/c0"] = True
+        original = self.host.exec
+
+        def execute(branch, argv, *, idempotency_key, **kwargs):
+            if self.host.forks[branch] == "r:root/c1:solution":
+                return self.host.checker(idempotency_key, 1, "PASS x")
+            return original(branch, argv, idempotency_key=idempotency_key, **kwargs)
+
+        self.host.exec = execute
+        run.run()
+        self.assertEqual(self.terminal("plugin.failed")["failure"]["code"], "InvalidScoringBasis")
+        stopped, = [p["data"] for _, data in self.events
+                    if (p := data.get("event", {}).get("payload", {})).get("name") == "search_stopped"]
+        self.assertEqual(stopped["reason"], "invalid_scoring_basis")
+        self.assertNotIn("submission-selector", [role for _, role, _ in self.host.turns])
 
     def test_final_selection_revisits_samples_when_publication_changes_during_alignment(self):
         run = self.executor(2)

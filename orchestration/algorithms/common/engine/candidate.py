@@ -1,7 +1,7 @@
 """Candidate history and lifecycle of one private solver branch."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field
 
 from xgovernor_sdk.protocol import host_rpc_rejected
@@ -87,22 +87,27 @@ class Candidate:
     def accepts_score(self, passed: bool | None) -> bool:
         return not self.failed and (not self.stop_reason or passed is True)
 
-    def ensure_evaluation(self, revision, rescore, purpose, observe) -> bool:
+    def ensure_evaluation(self, revision, rescore, purpose, observe, *, lock=nullcontext()) -> bool:
         """Return True only for a newly completed measurement at this revision."""
-        if revision in self.retest_failures or revision in self.evaluations:
-            return False
+        with lock:
+            if (self.failed or not self.state_id
+                    or revision in self.retest_failures or revision in self.evaluations
+                    or (self.oracle_version is not None and self.oracle_version > revision)):
+                return False
         try:
             result = rescore(self, revision)
         except (ExpansionFailed, ExpansionStopped) as exc:
-            self.record_retest_failure(revision, exc, purpose, observe)
+            with lock:
+                self.record_retest_failure(revision, exc, purpose, observe)
             if isinstance(exc, ExpansionStopped):
                 raise
             return False
-        if result is None:  # Publication overtook the request before scoring.
+        if result is None:  # The publication was superseded before or during scoring.
             return False
         score, feedback, passed, actual = result
-        self.record_evaluation(actual, score, feedback, passed)
-        return self.valid_at(revision)
+        with lock:
+            self.record_evaluation(actual, score, feedback, passed)
+            return self.valid_at(revision)
 
     def record_retest_failure(self, revision: int, error: ExpansionFailed | ExpansionStopped,
                               purpose: str, observe) -> None:

@@ -13,6 +13,7 @@ from .fork_policy import ForkContext, ForkDecision
 from xgovernor_algorithm_common.engine.candidate import (
     Candidate, Expansion, ExpansionFailed, ExpansionStopped, candidate_rpc, private_attempt,
 )
+from xgovernor_algorithm_common.engine.strategy import rescore_revision
 from xgovernor_algorithm_common.engine.submission_selector import candidate_eligible
 
 
@@ -159,6 +160,7 @@ class Coordinator:
         self.early_stop_revision = early_stop_revision
         self.early_stop_patience = early_stop_patience
         self.early_stop_nodes: list[str] = []
+        self.early_stop_at: int | None = None
         self._pre_write_done: set[str] = set()
 
     @property
@@ -198,12 +200,28 @@ class Coordinator:
                 group = self._full_score_group(revision)
                 if group:
                     with self._epoch_lock:
-                        if self.latest_revision is not None and self.latest_revision > revision:
+                        if (self._pending_epoch_revision is not None
+                                or (self.latest_revision is not None and self.latest_revision > revision)):
                             return False
+                        self.early_stop_at = revision
                         self.early_stop_nodes = group
                         self.required_revision = revision
                         return True
         return False
+
+    def resume_after_alignment(self, revision: int) -> bool:
+        """Keep an early stop only when the final basis supports it."""
+        if self.early_stop_at is None or self.early_stop_at == revision:
+            return False
+        self.early_stop_nodes = self._full_score_group(revision)
+        if self.early_stop_nodes:
+            self.early_stop_at = revision
+            return False
+        self.early_stop_at = None
+        self.solver_stop.clear()
+        # Cancelled reservations consumed budget but produced no descendants.
+        self._expanded.intersection_update(n.node_id for n in iter_tree(self.root) if n.children)
+        return self.expansion_count < self.max_expansions
 
     def check_solver_stop(self):
         if self.solver_stop.is_set():
@@ -346,8 +364,7 @@ class Coordinator:
                 if self._pending_epoch_revision is not None:
                     continue
                 job = queue[0]
-                if (job.parent is not self.root and self.search_policy == "versioned"
-                        and not candidate_eligible(job.parent, self.required_revision)):
+                if job.parent is not self.root and not candidate_eligible(job.parent, self.required_revision):
                     self._discard(queue.popleft())
                     continue
                 self._dispatch(job, "submitted")
@@ -357,12 +374,15 @@ class Coordinator:
                                  batch_id=job.child.batch_id, round=job.child.search_round)
 
     def _run_serial(self) -> Node:
-        for _ in range(self.max_expansions):
+        while self.expansion_count < self.max_expansions:
             if self._stop_requested(): break
             parent = self._choose_parent()
             if parent is None or not parent.state_id: break
             for i in range(self.branching):
                 if self._stop_requested(): break
+                self._drain_epoch_if_ready((), ())
+                if parent is not self.root and not candidate_eligible(parent, self.required_revision):
+                    break
                 child = Node(f'{parent.node_id}/c{len(parent.children)}', parent=parent, depth=parent.depth + 1, turn_id=parent.turn_id + 1)
                 child.search_round = self.expansion_count + 1
                 job = self._dispatch(_Job(parent, child), "reserved")
@@ -394,10 +414,11 @@ class Coordinator:
                         self._fill_pipeline(pool, queue, futures)
                 else:
                     # The final epoch runs after background revisions settle.
-                    if self.expansion_count < self.max_expansions:
-                        self._drain_epoch_if_ready(queue, futures)
-                    self._append_requested_sibling(queue, futures)
-                    self._pump(pool, queue, futures)
+                    if queue or self.expansion_count < self.max_expansions:
+                        self._drain_epoch_if_ready((), futures)
+                    if self._pending_epoch_revision is None:
+                        self._append_requested_sibling(queue, futures)
+                        self._pump(pool, queue, futures)
                 if not futures and not queue:
                     if not self.pipelined and self._reserve(queue):
                         continue
@@ -499,14 +520,24 @@ class Coordinator:
     def set_rescore_fn(self, fn) -> None:
         self.rescore_fn = fn
 
-    def note_revision(self, revision: int | None) -> None:
+    def invalidate_revision(self, revision: int) -> None:
+        # The repairing attempt remains in flight until publication or failure.
+        # Hold the dispatch barrier from diagnosis, including the Author turn.
+        with self._epoch_lock:
+            if self.latest_revision is None or revision >= self.latest_revision:
+                self._pending_epoch_revision = revision
+
+    def note_revision(self, revision: int | None, *, repair=False) -> None:
         if revision is None:
             return
         with self._epoch_lock:
             if self.latest_revision is not None and revision <= self.latest_revision:
                 return
             self.latest_revision = revision
-            if self.search_policy == "versioned":
+            # A confirmed defect invalidates the basis of every prior rank,
+            # including lazy rankings and any epoch already queued.
+            if (self.search_policy == "versioned" or repair or self.epoch_in_progress
+                    or self._pending_epoch_revision is not None):
                 self._pending_epoch_revision = revision
             else:
                 self.required_revision = None
@@ -545,21 +576,14 @@ class Coordinator:
         if self.rescore_fn is None:
             return
         self.required_revision = revision
-        nodes = [
-            node for node in iter_tree(self.root)
-            if node is not self.root and not node.failed and node.state_id
-        ]
+        nodes = [node for node in iter_tree(self.root) if node is not self.root]
         if not nodes:
             return
         started = time.monotonic()
-        scored = 0
-        for node in nodes:
-            if self._pending_epoch_revision is not None:
-                break
-            if self.check:
-                self.check()
-            scored += node.ensure_evaluation(revision, self.rescore_fn, "epoch_retest", self.observe)
-        recompute_values(self.root, revision)
+        scored = rescore_revision(nodes, revision, self.rescore_fn, "epoch_retest", self.observe,
+                                  check=self.check, superseded=lambda: self._pending_epoch_revision is not None)
+        if self._pending_epoch_revision is None:
+            recompute_values(self.root, revision)
         if self.observe:
             self.observe(
                 "epoch",
@@ -624,9 +648,15 @@ class Coordinator:
         futures: dict[Future, _Job],
     ) -> None:
         while len(futures) < self.max_concurrent and queue and not self._stop_requested():
-            job = queue.popleft()
-            self._dispatch(job, "submitted")
-            futures[pool.submit(self._execute_job, job)] = job
+            with self._epoch_lock:
+                if self._pending_epoch_revision is not None:
+                    return
+                job = queue.popleft()
+                if job.parent is not self.root and not candidate_eligible(job.parent, self.required_revision):
+                    self._discard(job)
+                    continue
+                self._dispatch(job, "submitted")
+                futures[pool.submit(self._execute_job, job)] = job
 
     def _execute_job(self, job: _Job):
         parent, child = job.parent, job.child

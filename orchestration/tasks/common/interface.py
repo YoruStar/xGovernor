@@ -2,11 +2,13 @@
 
 from collections.abc import Callable
 from inspect import signature
+import os
 from pathlib import Path
+import subprocess
 
 from xgovernor_sdk.host_api import HostCapabilities
 
-from .benchmark_util import completed_exit_code, completed_output, login_script
+from .benchmark_util import VerificationError, completed_exit_code, completed_output, login_script
 from .paths import paths_for
 
 
@@ -56,6 +58,36 @@ def prepare(
         host.release(
             branch, timeout_ms=remaining_ms(), idempotency_key=f"{run_id}:task-root:release",
         )
+
+
+def oracle_kind(task) -> str:
+    """Return the generic oracle kind: python source vs. plain script.
+
+    Modes whose oracle file ends in ``.py`` keep the strict Python syntax gate;
+    generic modes can use a language-neutral ``verify.sh`` entrypoint instead.
+    """
+    path = getattr(getattr(task, "spec", None), "oracle_rel_path", "testcases.py")
+    return "python" if str(path).endswith(".py") else "script"
+
+
+def oracle_is_valid(task, data: bytes) -> bool:
+    if not data.strip():
+        return False
+    if oracle_kind(task) == "python":
+        try:
+            compile(data, "<oracle>", "exec")
+        except SyntaxError:
+            return False
+        return True
+    env = os.environ.copy()
+    env.pop("BASH_ENV", None)
+    status = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-n"], input=data, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    if status not in (0, 2):
+        raise VerificationError("execution_error", f"checker syntax process exited with status {status}")
+    return status == 0
 
 
 def evaluate(task, host: HostCapabilities, branch_id: str, oracle, *, wait_job, scorer=None):

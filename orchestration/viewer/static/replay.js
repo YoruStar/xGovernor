@@ -23,7 +23,7 @@
   const STOP_TEXT = {
     early_stop_satisfied: "达到满分早停阈值且 Author 已空闲",
     node_budget: "扩展额度耗尽", no_expandable_nodes: "无可扩展节点", no_candidates: "无合格候选",
-    challenge_satisfied: "挑战达成", user_cancelled: "用户取消", execution_error: "执行故障",
+    invalid_scoring_basis: "评分依据无效", challenge_satisfied: "挑战达成", user_cancelled: "用户取消", execution_error: "执行故障",
   };
   const STAGE_TEXT = { preparing: "准备", materializing: "写入", snapshotting: "保存快照", retrying: "重试",
     author_revision: "修订", stopped: "停止", discarded: "丢弃", fork_failed: "分叉失败", forking: "分叉", solving: "解题", pending_score: "待评分", scoring: "评分", failed: "失败" };
@@ -223,6 +223,10 @@
   function advanceRevision(state, revision) {
     if (!Number.isInteger(revision) || (state.revision != null && revision <= state.revision)) return;
     state.revision = revision;
+    clearCurrentScores(state);
+  }
+
+  function clearCurrentScores(state) {
     for (const node of state.nodes.values()) node.currentEvaluation = null;
   }
 
@@ -355,7 +359,8 @@
     if (id && Object.hasOwn(detailLabels, name)) {
       const node = nodeOf(state, id, sequence);
       node.details.push(event);
-      if (Number.isInteger(data.revision) && ["evaluation", "evaluation_failed", "selection_decision"].includes(name)) {
+      if (state.stopped?.reason !== "invalid_scoring_basis" && Number.isInteger(data.revision) &&
+          ["evaluation", "evaluation_failed", "selection_decision"].includes(name)) {
         advanceRevision(state, data.revision);
         if (data.revision === state.revision) node.currentEvaluation = data;
       }
@@ -441,6 +446,7 @@
     }
     if (name === "search_stopped") {
       state.stopped = { reason: data.reason || null, sequence };
+      if (data.reason === "invalid_scoring_basis") clearCurrentScores(state);
       return true;
     }
     if (typeof name === "string" && name.startsWith("plugin.")) {

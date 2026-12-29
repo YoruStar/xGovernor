@@ -233,13 +233,12 @@ class BenchmarkStrategyTests(unittest.TestCase):
                 return job
 
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("xgovernor_mcts.engine.executor.BenchmarkStrategy.start_author_worker"), \
-             patch.object(BenchmarkStrategy, "rescue_attempts", 0):
+             patch("xgovernor_mcts.engine.executor.BenchmarkStrategy.start_author_worker"):
             task = Task(Path(tmp) / "verify.sh")
             task.spec = Spec("verify.sh")
             host = ScriptedHost()
             executor = ShellExecutor(host)
-            strategy = BenchmarkStrategy(task)
+            strategy = BenchmarkStrategy(task, rescue_attempts=0)
             with self.assertRaisesRegex(RuntimeError, "did not create valid oracle"):
                 strategy.initialize(executor)
             self.assertIsNone(strategy.author_state_id)

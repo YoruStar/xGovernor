@@ -40,6 +40,25 @@ test("an unversioned decision cannot supply a current score", () => {
   assert.equal(R.nodeScore(state.nodes.get("a")), null);
 });
 
+test("an invalid scoring basis clears current scores and eligibility but keeps measurements", () => {
+  for (const namespace of ["mcts", "bon"]) {
+    const event = (name, data) => ev("extension", { namespace, version: "1", schema: `urn:xgovernor:${namespace}:events:1`, name, data });
+    const score = { node_id: "a", score: 1, valid: true, eligible: true, revision: 0 };
+    const record = { events: [event("evaluation", score), event("search_stopped", { reason: "invalid_scoring_basis" })] };
+    const state = R.project(record);
+    const node = state.nodes.get("a");
+    assert.equal(R.nodeScore(node), null);
+    assert.ok(!node.currentEvaluation?.eligible);
+    assert.equal(node.evaluations[0].score, 1);
+    assert.equal(node.evaluations[0].eligible, true);
+    R.projectEvents(state, [event("selection_decision", score), event("evaluation", { ...score, revision: 1 })]);
+    assert.equal(state.revision, 0);
+    const summary = R.summarize(record, state, true);
+    assert.equal(summary.best, null);
+    assert.equal(summary.stopText, "评分依据无效");
+  }
+});
+
 test("only eligible scores at the latest revision survive late results", () => {
   const record = { events: require("./retest-events.json") };
   const state = R.project(record, 4);

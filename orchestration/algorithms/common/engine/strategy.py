@@ -1,13 +1,12 @@
 """Task preparation, initial Author publication and solver evaluation."""
 from __future__ import annotations
 
+from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 import difflib
 import hashlib
 import time
-import os
 import re
-import subprocess
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -15,12 +14,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
+from xgovernor_sdk.host_client import RenderedPrompt
 from xgovernor_sdk.protocol import (
     ProtocolError, RunCancelled, file_not_found, file_read_failure, host_rpc_rejected,
 )
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import (
-    VerificationError, harvest_triplet, operation_key, stamp_testcases_version, versioned_testcases,
+    VerificationError, harvest_triplet, operation_key, oracle_identity, versioned_testcases,
 )
 from xgovernor_tasks.common.patch_export import excluded_oracle, filter_workspace_patch
 from xgovernor_tasks.common.paths import paths_for
@@ -55,6 +55,14 @@ class HostJobFailed(ExpansionFailed):
 
 class InvalidChecker(ExpansionFailed):
     """A checker contract violation, never a product verdict."""
+
+
+class InvalidScoringBasis(RuntimeError):
+    """A confirmed checker defect prevents ranking any candidate."""
+
+
+class AuthorRevisionFailed(RuntimeError):
+    """A required Author revision could not be executed."""
 
 
 class InitialAuthorFailed(ExpansionStopped):
@@ -150,33 +158,6 @@ def digest(data):
     return hashlib.sha256(data).hexdigest() if isinstance(data, bytes) else None
 
 
-def _oracle_kind(task) -> str:
-    """Return the generic oracle kind: python source vs. plain script.
-
-    Modes whose oracle file ends in ``.py`` keep the strict Python syntax gate;
-    generic modes can use a language-neutral ``verify.sh`` entrypoint instead.
-    """
-    path = getattr(getattr(task, "spec", None), "oracle_rel_path", "testcases.py")
-    return "python" if str(path).endswith(".py") else "script"
-
-
-def _oracle_is_valid(task, data: bytes) -> bool:
-    if not data.strip():
-        return False
-    if _oracle_kind(task) == "python":
-        try:
-            compile(data, "<oracle>", "exec")
-        except SyntaxError:
-            return False
-        return True
-    env = os.environ.copy()
-    env.pop("BASH_ENV", None)
-    return subprocess.run(
-        ["bash", "--noprofile", "--norc", "-n"], input=data, env=env,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-    ).returncode == 0
-
-
 def _extract_python_source(text: str) -> str | None:
     """Extract a Python file body from an Author response that chose prose
     instead of using the file-write tool.
@@ -201,10 +182,21 @@ def _extract_python_source(text: str) -> str | None:
     return None
 
 
+def rescore_revision(nodes, revision, rescore, purpose, observe, *, check, superseded):
+    """Complete one publication until a newer one takes over."""
+    scored = 0
+    for node in nodes:
+        if superseded():
+            break
+        if check:
+            check()
+        scored += node.ensure_evaluation(revision, rescore, purpose, observe)
+    return scored
+
+
 @dataclass
 class BenchmarkStrategy:
     """Task-specific expansion and scoring."""
-    rescue_attempts = 3
 
     task: Any
     scorer: Callable[..., tuple[float, str]] | None = None
@@ -217,6 +209,9 @@ class BenchmarkStrategy:
     author_branch_id: str | None = field(default=None, init=False)
     search_root_state_id: str | None = None
     inherit_scoring_history: bool = True
+    _invalid_oracles: set[str] = field(default_factory=set, init=False, repr=False)
+    _repairs: dict[int, Future] = field(default_factory=dict, init=False, repr=False)
+    _basis_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _oracle_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     oracle_ready: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     author_error: BaseException | None = field(default=None, init=False, repr=False)
@@ -224,6 +219,7 @@ class BenchmarkStrategy:
     _initial_author_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _initial_stopped: bool = field(default=False, init=False, repr=False)
 
+    rescue_attempts: int | None = field(default=None, kw_only=True)
     initial_policy: Any = field(default=None, repr=False, kw_only=True)
     renderer: Any = field(default=None, repr=False, kw_only=True)
     _prompts: Any = field(init=False, repr=False)
@@ -319,8 +315,16 @@ class BenchmarkStrategy:
                            baseline_passed=result.passed)
         return result.passed
 
+    def _take_repair(self) -> bool:
+        if self.rescue_attempts is None:
+            return True
+        if self.rescue_attempts <= 0:
+            return False
+        self.rescue_attempts -= 1
+        return True
+
     def _prepare_initial_oracle(self, executor, host, branch_id, number):
-        script = _oracle_kind(self.task) == "script"
+        script = task_ops.oracle_kind(self.task) == "script"
 
         def observe(stage, **fields):
             if script:
@@ -335,11 +339,10 @@ class BenchmarkStrategy:
             prompt_path = f"{getattr(self.task, 'prompt_repo', paths.repository)}/{oracle_rel_path}"
             prompt = self._prompts.init_author()
             author_output = ""
-            attempts = self.rescue_attempts
             reviewed = False
-            invalid_scripts = set()
+            missing = False
             attempt = 0
-            while attempt <= attempts:
+            while True:
                 if attempt:
                     executor.extension("retry", node_id="author", round=number, attempt=attempt, reason=problem)
                 key = f"{executor.context.run_id}:author:init"
@@ -369,24 +372,25 @@ class BenchmarkStrategy:
                 except ExpansionFailed:
                     observe("oracle_unavailable", reason="read_failed")
                     raise
-                checksum = digest(versioned_testcases(data, 0)) if script and data is not None else None
-                if checksum in invalid_scripts:
-                    raise InvalidChecker("Author repeated an invalid verification script")
-                if data is None:
+                checksum = oracle_identity(data) if data is not None else None
+                repeated = checksum in self._invalid_oracles or (data is None and missing)
+                if repeated:
+                    problem = "repeated invalid or missing verification script"
+                elif data is None:
+                    missing = True
                     observe("oracle_missing", exists=False)
                     problem = "does not exist"
                     action = "Create the file"
-                elif _oracle_is_valid(self.task, data):
+                elif task_ops.oracle_is_valid(self.task, data):
                     try:
                         already_passes = self._check_baseline(executor, data, 0, number, attempt)
                     except InvalidChecker as exc:
-                        invalid_scripts.add(checksum)
+                        self._invalid_oracles.add(checksum)
                         problem = str(exc)
                         action = "Repair the output and exit status"
                     else:
                         if already_passes and not reviewed:
                             reviewed = True
-                            attempts += 1
                             problem = "baseline_passed"
                             prompt = (
                                 "All checks passed on the clean original repository. Review coverage of "
@@ -399,8 +403,7 @@ class BenchmarkStrategy:
                         break
                 else:
                     observe("oracle_incomplete", exists=True, bytes=len(data))
-                    if script:
-                        invalid_scripts.add(checksum)
+                    self._invalid_oracles.add(checksum)
                     if data.strip():
                         language = "Bash" if script else "Python"
                         problem = f"is not valid {language}"
@@ -408,9 +411,16 @@ class BenchmarkStrategy:
                     else:
                         problem = "is empty"
                         action = "Fill the empty file"
-                if attempt == attempts:
-                    attempt += 1
-                    continue
+                if repeated or not self._take_repair():
+                    generated = None if script else _extract_python_source(author_output)
+                    if generated and task_ops.oracle_is_valid(self.task, generated.encode()):
+                        data = generated.encode()
+                        executor.emit("plugin.progress", {"summary": "Using Author-generated oracle from response text"})
+                        break
+                    executor.emit("plugin.progress", {"summary": "Author produced no valid oracle."})
+                    stop = f" ({reason})" if reason else ""
+                    failure = InvalidChecker if data and data.strip() else RuntimeError
+                    raise failure(f"author did not create valid oracle: {repo_path} {problem}{stop}")
                 check = "bash -n" if script else "python3 -m py_compile"
                 if reason == "model_output_limit":
                     instruction = (
@@ -430,22 +440,6 @@ class BenchmarkStrategy:
                 if script:
                     prompt += " Do not fix the product. Finish once the checker reports meaningful PASS/FAIL results."
                 attempt += 1
-            else:
-                generated = None if script else _extract_python_source(author_output)
-                if generated and _oracle_is_valid(self.task, generated.encode("utf-8")):
-                    data = generated.encode("utf-8")
-                    host.file_write(
-                        branch_id,
-                        repo_path,
-                        data,
-                        timeout_ms=executor.operation_timeout_ms(),
-                        idempotency_key=f"{executor.context.run_id}:author:init:materialize",
-                    )
-                    executor.emit("plugin.progress", {"summary": "Materialized Author-generated oracle from response text"})
-                else:
-                    executor.emit("plugin.progress", {"summary": "Author produced no valid oracle."})
-                    stop = f" ({reason})" if reason else ""
-                    raise RuntimeError(f"author did not create valid oracle: {repo_path} {problem}{stop}")
             with self._initial_author_lock:
                 if self._initial_stopped:
                     raise SearchAborted("Initial Author stopped before publication")
@@ -462,24 +456,163 @@ class BenchmarkStrategy:
             raise
 
     def publish_initial(self, executor, host, branch_id, data):
-        if not _oracle_is_valid(self.task, data):
+        if not task_ops.oracle_is_valid(self.task, data):
             raise ValueError("invalid initial oracle")
-        oracle_path = self.task.oracle_host_path
+        run_id = executor.context.run_id
+        self._publish(executor, host, branch_id, data, 0,
+                      write_key=f"{run_id}:oracle:v0", snapshot_key=f"{run_id}:author:v0:snapshot")
+
+    def _publish(self, executor, host, branch_id, data, revision, *, write_key, snapshot_key, repair=False):
+        path = self.task.oracle_host_path
         repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
-        oracle_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=oracle_path.parent) as staging:
-            staged = Path(staging) / oracle_path.name
-            staged.write_bytes(data)
-            stamp_testcases_version(staged, 0)
-            oracle_bytes = staged.read_bytes()
-            written = host.file_write(branch_id, repo_path, oracle_bytes, timeout_ms=executor.operation_timeout_ms(),
-                                      idempotency_key=f"{executor.context.run_id}:oracle:v0")
-            if written != len(oracle_bytes):
-                raise ExpansionFailed("Incomplete initial oracle publication")
+        published = versioned_testcases(data, revision)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            staged = Path(staging) / path.name
+            staged.write_bytes(published)
+            written = host.file_write(branch_id, repo_path, published, timeout_ms=executor.operation_timeout_ms(),
+                                      idempotency_key=write_key)
+            if written != len(published):
+                raise ExpansionFailed("Incomplete oracle publication")
             state = host.snapshot(branch_id, timeout_ms=executor.operation_timeout_ms(),
-                                  idempotency_key=f"{executor.context.run_id}:author:v0:snapshot")["state_id"]
-            staged.replace(oracle_path)
-        self._published_oracle = (0, oracle_bytes, state)
+                                  idempotency_key=snapshot_key)["state_id"]
+            executor.check()
+            with self._basis_lock:
+                # A late measurement can invalidate a draft during its root check.
+                if oracle_identity(published) in self._invalid_oracles:
+                    raise InvalidChecker("Cannot publish a known invalid verification script")
+                staged.replace(path)
+                if revision:
+                    self.before_revision(revision, repair=repair)
+                self._published_oracle = (revision, published, state)
+
+    def invalidate_revision(self, revision):
+        """Suspend scheduling based on a defective publication."""
+
+    def before_revision(self, revision, *, repair):
+        """Allow a scheduler to invalidate its ranking before publication."""
+
+    def author_revision(self, findings):
+        """Independent sampling uses the original Author role for repairs."""
+        if self.renderer is not None:
+            findings = RenderedPrompt(f"{self.renderer.role_prompt('author-init')}\n\n{findings}")
+        return "author-init", findings
+
+    @contextmanager
+    def _revision_branch(self, executor: "RunExecutor", scope: str, repo_path: str):
+        try:
+            if self.author_branch_id is None:
+                branch = executor.host.fork(self.author_state_id, timeout_ms=executor.operation_timeout_ms(),
+                                            idempotency_key=f"{scope}:fork")
+                self.author_branch_id = branch["branch_id"]
+                # A snapshot can omit ignored files or retain an older tracked copy.
+                if _read_oracle(executor, self.author_branch_id, repo_path) != self.oracle_bytes:
+                    written = executor.host.file_write(
+                        self.author_branch_id, repo_path, self.oracle_bytes,
+                        timeout_ms=executor.operation_timeout_ms(), idempotency_key=f"{scope}:restore",
+                    )
+                    if written != len(self.oracle_bytes):
+                        raise ExpansionFailed(f"Incomplete oracle restore: {repo_path}")
+            yield self.author_branch_id
+        except BaseException as exc:
+            # Never let an invalid or interrupted revision leak into a later turn.
+            self._release_author(executor, original=exc)
+            raise
+
+    def _revise_author(self, executor, findings, triggers, *, reason=None, repair=False):
+        if self.initial_policy is not None or not findings.strip() or not self.author_state_id:
+            return
+        with self._oracle_lock, self._round(executor, triggers, reason=reason or findings) as number:
+            version, original, state = self._published_oracle
+            revision = version + 1
+            host = executor.host
+            scope = operation_key(state, "author-revision", [number, findings])
+            repo_path = paths_for(self.task).repo_file(self.task.spec.oracle_rel_path)
+            with self._revision_branch(executor, scope, repo_path) as branch_id:
+                executor.check()
+                profile, prompt = self.author_revision(findings)
+                receipt = host.agent_turn(branch_id, prompt, timeout_ms=executor.operation_timeout_ms(),
+                                          idempotency_key=f"{scope}:step", profile=profile)
+                _turn_binding(executor, receipt, "author", author_round=number)
+                try:
+                    job = executor.wait_job(receipt)
+                except HostJobFailed as exc:
+                    with suppress(Exception):
+                        executor.extension("turn_failed", node_id="author", reason=str(exc), **_failure_output(exc))
+                    raise
+                stop = _author_turn_stop(job, receipt)
+                _branch_message(executor, job, "author", reason=stop, author_round=number)
+                if stop:
+                    raise ExpansionStopped(f"Author revision stopped: {stop}")
+                executor.check()
+                updated = _read_oracle(executor, branch_id, repo_path, job_id=receipt["job_id"])
+                if updated is None or not task_ops.oracle_is_valid(self.task, updated):
+                    raise InvalidChecker(f"Author revision produced no valid oracle: {repo_path}")
+                identity = oracle_identity(updated)
+                if identity == oracle_identity(original):
+                    return
+                if identity in self._invalid_oracles:
+                    raise InvalidChecker("Author repeated an invalid verification script")
+                try:
+                    self._check_baseline(executor, updated, revision, number, attempt=0)
+                except InvalidChecker:
+                    self._invalid_oracles.add(identity)
+                    raise
+                self._publish(executor, host, branch_id, updated, revision, repair=repair,
+                              write_key=f"{scope}:oracle:v{revision}", snapshot_key=f"{scope}:snapshot")
+                executor.emit("plugin.progress", {"summary": f"Author updated benchmark oracle to v{revision}"})
+                executor.extension("oracle", node_id="author", revision=revision)
+
+    def _confirm_defect(self, revision, content):
+        """Invalidate the measured bytes before any blocking event or Author operation."""
+        with self._basis_lock:
+            if revision not in self._repairs:
+                identity = oracle_identity(content)
+                self._invalid_oracles.add(identity)
+                # A later publication can restore the same bytes before the defect arrives.
+                current, published, _ = self._published_oracle
+                target = revision
+                if current != revision and oracle_identity(published) == identity:
+                    target = current
+                if target not in self._repairs:
+                    self.invalidate_revision(target)
+                    self._repairs[target] = Future()
+                self._repairs[revision] = self._repairs[target]
+            return self._repairs[revision]
+
+    def _repair_checker(self, executor, node, revision, content, error):
+        result = self._confirm_defect(revision, content)
+        with self._oracle_lock:
+            if result.done():
+                return result.result()
+            try:
+                executor.check()
+                current = self.oracle_version
+                if self._repairs.get(current) is result:
+                    self._repair_current(executor, node, current, error)
+            except BaseException as exc:
+                result.set_exception(exc)
+                raise
+            result.set_result(self.oracle_version)
+
+    def _repair_current(self, executor, node, revision, error):
+        if self.initial_policy is not None:
+            raise InvalidScoringBasis(f"Frozen checker v{revision} is invalid: {error}") from error
+        if not self._take_repair():
+            raise InvalidScoringBasis(f"Repair budget exhausted at checker v{revision}: {error}") from error
+        findings = (f"Checker v{revision} violated the verification contract ({error}). "
+                    f"Repair only {self.task.spec.oracle_rel_path}. Keep the original acceptance "
+                    "requirements. The product verdict is unknown.")
+        try:
+            self._revise_author(executor, findings, [node.node_id], reason="Invalid checker", repair=True)
+        except (InvalidChecker, ExpansionStopped) as exc:
+            executor.check()
+            raise InvalidScoringBasis(f"Cannot repair checker v{revision}: {exc}") from exc
+        except ExpansionFailed as exc:
+            # A required Author operation failed, not just this candidate.
+            raise AuthorRevisionFailed(str(exc)) from exc
+        if self.oracle_version == revision:
+            raise InvalidScoringBasis(f"Unchanged invalid checker v{revision}: {error}") from error
 
     def _cancel_initial_job(self, executor, receipt, *, send_cancel=True):
         job_id = receipt["job_id"]
@@ -670,6 +803,7 @@ class BenchmarkStrategy:
                                      wait_job=timed_wait, scorer=self.scorer)
 
     def measure(self, executor, host, node, state, scope, oracle, purpose, revision, *, solver=None, candidate=None):
+        content = oracle if isinstance(oracle, bytes) else self.oracle_bytes
         key = dict(node_id=node.node_id, state_ref=state, purpose=purpose, revision=revision,
                    scorer_version=self.evaluation_version, oracle_sha256=digest(oracle))
         start = time.monotonic_ns()
@@ -680,9 +814,19 @@ class BenchmarkStrategy:
                 raise ValueError("benchmark scorer must return score in [0, 1]")
         except Exception as exc:
             kind, diagnostics = _scoring_failure(exc)
-            executor.extension("evaluation_failed", **key, **diagnostics, error_kind=kind,
-                               valid=False, eligible=False,
-                               elapsed_ms=(time.monotonic_ns() - start) // 1_000_000)
+            repair = None
+            if isinstance(exc, VerificationError) and kind == "invalid_checker":
+                repair = self._confirm_defect(revision, content)
+            try:
+                executor.extension("evaluation_failed", **key, **diagnostics, error_kind=kind,
+                                   valid=False, eligible=False,
+                                   elapsed_ms=(time.monotonic_ns() - start) // 1_000_000)
+            except BaseException as reporting_error:
+                if repair is not None:
+                    with self._oracle_lock:
+                        if not repair.done():
+                            repair.set_exception(reporting_error)
+                raise
             if isinstance(exc, VerificationError):
                 failure = InvalidChecker if kind == "invalid_checker" else ExpansionFailed
                 error = failure(str(exc))
@@ -713,30 +857,44 @@ class BenchmarkStrategy:
         else:
             yield self.oracle_version, self.oracle
 
-    def rescore_node(self, executor, node: Candidate, revision: int, *, purpose="epoch_retest"):
-        """Bind success and failure to the requested publication, or skip a superseded request."""
-        # An epoch can be queued while the publisher still holds the lock,
-        # just before it replaces the published snapshot.
-        with self._oracle_lock, self.scoring_oracle() as (current, oracle):
-            if revision != current:
-                return None
-            result = self.measure(
-                executor, executor.host, node, node.state_id,
-                f"{executor.context.run_id}:{node.node_id}:v{revision}:{purpose}", oracle, purpose, revision,
-            )
-        return float(result[0]), str(result[1]), getattr(result, "passed", None), revision
+    def _measure_revision(self, executor, host, node, state, scope, purpose, *, revision=None,
+                          solver=None, candidate=None):
+        """Measure exactly one publication. A superseded request returns no verdict."""
+        try:
+            with self.scoring_oracle() as (current, oracle):
+                if revision is not None and current != revision:
+                    return None
+                with self._basis_lock:
+                    repair = self._repairs.get(current)
+                if repair is None:
+                    content = oracle if isinstance(oracle, bytes) else self.oracle_bytes
+                    result = self.measure(executor, host, node, state, scope, oracle, purpose, current,
+                                          solver=solver, candidate=candidate)
+                    return float(result[0]), str(result[1]), getattr(result, "passed", None), current
+        except InvalidChecker as error:
+            self._repair_checker(executor, node, current, content, error)
+        else:
+            # A mutable scoring path may share the Author lock. Wait outside it.
+            repair.result()
+        return None
+
+    def rescore_node(self, executor, node: Candidate, revision: int, *, purpose="epoch_retest", solver=None):
+        # A scheduler can receive a revision just before publication commits.
+        if revision > self.oracle_version:
+            with self._oracle_lock:
+                if revision != self.oracle_version:
+                    return None
+        scope = f"{executor.context.run_id}:{node.node_id}:v{revision}:{purpose.replace('_', '-')}"
+        return self._measure_revision(executor, executor.host, node, node.state_id, scope, purpose,
+                                      revision=revision, solver=solver)
 
     def align_scores(self, executor, nodes, *, purpose="epoch_retest"):
         """Complete the latest publication, revisiting earlier nodes if it changes."""
         rescore = partial(self.rescore_node, executor, purpose=purpose)
         while True:
             revision = self.oracle_version
-            for node in nodes:
-                if revision != self.oracle_version:
-                    break
-                if node.state_id and not node.failed:
-                    executor.check()
-                    node.ensure_evaluation(revision, rescore, purpose, executor.extension)
+            rescore_revision(nodes, revision, rescore, purpose, executor.extension,
+                             check=executor.check, superseded=lambda: revision != self.oracle_version)
             if revision == self.oracle_version:
                 return revision
 
@@ -798,17 +956,18 @@ class BenchmarkStrategy:
             raise self.author_error
         child.stage = "scoring"
         executor.extension("node_stage", node_id=child.node_id, stage="scoring")
-        with self.scoring_oracle() as (current_version, scoring_oracle):
-            evaluation = self.measure(
-                executor, host, child, solution_snapshot["state_id"],
-                f"{executor.context.run_id}:{child.node_id}:score", scoring_oracle,
-                "solver", current_version, solver=solver, candidate=candidate,
-            )
-        score, evidence = evaluation[:2]
+        scope = f"{executor.context.run_id}:{child.node_id}:score"
+        while True:
+            executor.check()
+            evaluation = self._measure_revision(executor, host, child, solution_snapshot["state_id"],
+                                                scope, "solver", solver=solver, candidate=candidate)
+            if evaluation is not None:
+                break
+            scope = f"{executor.context.run_id}:{child.node_id}:v{self.oracle_version}:score"
+        score, evidence, passed, current_version = evaluation
         executor.emit("plugin.progress", {"summary": f"Evaluated {child.node_id}: {score}"})
-        passed = getattr(evaluation, "passed", None)
         # A measured snapshot can be ineligible even if the attempt never commits.
-        child.record_evaluation(current_version, float(score), str(evidence), passed)
+        child.record_evaluation(current_version, score, evidence, passed)
         if child.stop_reason and passed is not True:
             raise ExpansionFailed(f"Solver stopped with {child.stop_reason} and its deliverable did not pass evaluation")
         if not child.stop_reason and feedback is not None:
@@ -816,7 +975,7 @@ class BenchmarkStrategy:
             feedback(executor, harvested.get("query", ""), child.node_id)
         visible = job_field(job, "output", "") if not child.stop_reason else ""
         return Expansion(
-            float(score), str(evidence), visible if getattr(executor, "managed_parameters", None) is not None else harvested.get("solution", ""),
+            score, evidence, visible if getattr(executor, "managed_parameters", None) is not None else harvested.get("solution", ""),
             harvested.get("query", ""), state_id=solution_snapshot["state_id"],
             oracle_version=current_version, passed=passed,
         )

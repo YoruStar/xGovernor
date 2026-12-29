@@ -17,7 +17,8 @@ from .candidate import Candidate, ExpansionFailed, ExpansionStopped
 from .result_builder import ResultBuilder
 from .strategy import (
     AuthorWorkerFailed, BenchmarkStrategy, HostJobFailed, InitialAuthorFailed,
-    NoCandidates, RunCancelled, SearchAborted, _failure_output, _first_failure_line,
+    InvalidChecker, InvalidScoringBasis, NoCandidates, RunCancelled, SearchAborted,
+    _failure_output, _first_failure_line,
 )
 from .submission_selector import candidate_eligible, candidate_rank, latest_revision, select_node
 
@@ -87,7 +88,7 @@ class RunExecutor(ABC):
         self.strategy = strategy
         self.thread = threading.Thread(target=self.run, name=f"{self.context.plugin_id}-{params['run_id']}", daemon=True)
         self.reason = "cancelled by host"
-        self._initial_author_failure: str | None = None
+        self._initial_author_failure: InitialAuthorFailed | InvalidScoringBasis | None = None
         self.tokens = 0
         self._dispatched = {}
         self._accounted_jobs: set[str | tuple[str, int]] = set()
@@ -111,7 +112,8 @@ class RunExecutor(ABC):
         if (self._initial_author_failure is None and not self.context.cancelled
                 and not isinstance(original_error(error), SearchAborted)
                 and self.search_error() is None):
-            self._initial_author_failure = f"Initial Author failed: {_first_failure_line(error)}"
+            failure = InvalidScoringBasis if isinstance(original_error(error), InvalidChecker) else InitialAuthorFailed
+            self._initial_author_failure = failure(f"Initial Author failed: {_first_failure_line(error)}")
 
     def cancel(self, reason):
         self.reason = reason
@@ -122,7 +124,7 @@ class RunExecutor(ABC):
         if self.context.cancelled:
             raise RunCancelled(self.reason)
         if self._initial_author_failure is not None:
-            raise InitialAuthorFailed(self._initial_author_failure)
+            raise InitialAuthorFailed(str(self._initial_author_failure))
         if error := self._background_author_error():
             raise AuthorWorkerFailed(_first_failure_line(error)) from error
         if self.search_error() is not None:
@@ -502,14 +504,18 @@ class RunExecutor(ABC):
                 self.emit("plugin.cancelled", {"reason": self.reason, "summary": self.reason})
             else:
                 if self._initial_author_failure is not None:
-                    exc = InitialAuthorFailed(self._initial_author_failure)
+                    exc = self._initial_author_failure
                 elif self.search_error() is not None:
                     exc = self.search_error()
                 elif error := self._background_author_error():
                     exc = error
                 exc = original_error(exc)
-                self._search_stopped("no_candidates" if isinstance(exc, NoCandidates) else "execution_error",
-                                     error_class=type(exc).__name__)
+                reason = "execution_error"
+                if isinstance(exc, InvalidScoringBasis):
+                    reason = "invalid_scoring_basis"
+                elif isinstance(exc, NoCandidates):
+                    reason = "no_candidates"
+                self._search_stopped(reason, error_class=type(exc).__name__)
                 message = str(exc) or type(exc).__name__
                 self.emit("plugin.failed", {"failure": {"code": type(exc).__name__, "message": message}, "summary": message})
         finally:

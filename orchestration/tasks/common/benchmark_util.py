@@ -109,22 +109,18 @@ def read_testcases_version(data_or_path: bytes | str | Path) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def stamp_testcases_version(path: Path, version: int) -> None:
-    if not path.is_file():
-        raise RuntimeError(f"missing oracle: {path}")
-    path.write_bytes(versioned_testcases(path.read_bytes(), version))
+def _oracle_payload(data: bytes) -> bytes:
+    """Only the leading metadata line is replaceable. Preserve every other byte."""
+    first, _, rest = data.partition(b"\n")
+    return rest if _TESTCASES_VERSION_RE.fullmatch(first.decode("utf-8", errors="replace")) else data
 
 
 def versioned_testcases(data: bytes, version: int) -> bytes:
-    text = data.decode("utf-8", errors="replace")
-    marker = f"{TESTCASES_VERSION_MARKER} {int(version)}\n"
-    text = _TESTCASES_VERSION_RE.sub(marker.rstrip("\n"), text, count=1) if _TESTCASES_VERSION_RE.search(text) else marker + text
-    return text.encode()
+    return f"{TESTCASES_VERSION_MARKER} {int(version)}\n".encode() + _oracle_payload(data)
 
 
-def strip_testcases_version(data: bytes) -> bytes:
-    text = _TESTCASES_VERSION_RE.sub("", data.decode("utf-8", errors="replace"), count=1)
-    return text[1:].encode() if text.startswith("\n") else text.encode()
+def oracle_identity(data: bytes) -> str:
+    return hashlib.sha256(_oracle_payload(data)).hexdigest()
 
 
 _SCORING_NODE: contextvars.ContextVar[str | None] = contextvars.ContextVar("scoring_node", default=None)

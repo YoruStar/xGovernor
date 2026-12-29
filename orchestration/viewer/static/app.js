@@ -406,7 +406,9 @@
       const challenge = state.challenges.filter((item) => item.parent === id).at(-1);
       if (challenge) marks.push(R.challengeText(challenge.result, state.status));
       const evaluated = node.currentEvaluation;
-      if (evaluated?.revision != null) {
+      if (node.evaluations.length && state.stopped?.reason === "invalid_scoring_basis") {
+        marks.push(R.STOP_TEXT.invalid_scoring_basis);
+      } else if (evaluated?.revision != null) {
         const status = !evaluated.valid ? "无有效分" : evaluated.eligible ? "评分" : "无终选资格";
         marks.push(`${status} v${evaluated.revision}`);
       } else if (node.role === "author" && node.oracleRevision != null && !challenge) marks.push(`评分脚本 v${node.oracleRevision}`);
