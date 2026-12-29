@@ -598,8 +598,8 @@ class RunExecutor(BaseExecutor):
         required_revision = self.coordinator.required_revision
         if self.search_policy == "versioned":
             required_revision = self.coordinator.latest_revision
-        stop_details = {}
-        if getattr(self.coordinator, "challenge_satisfied", False):
+        stop_details = {"oracle_version": required_revision} if required_revision is not None else {}
+        if self.coordinator.challenge_satisfied:
             stop_reason = "challenge_satisfied"
         elif self.coordinator.early_stop_nodes:
             stop_reason = "early_stop_satisfied"
@@ -607,15 +607,25 @@ class RunExecutor(BaseExecutor):
                 "patience": self.early_stop_patience,
                 "consecutive_nodes": self.coordinator.early_stop_nodes,
                 "oracle_version": required_revision,
-                "expansion_count": self.coordinator.expansion_count,
-                "remaining_expansions": self.coordinator.max_expansions - self.coordinator.expansion_count,
             }
+        elif self.coordinator.expansion_count < self.coordinator.max_expansions:
+            stop_reason = "no_expandable_nodes"
         else:
             stop_reason = "node_budget"
         return SearchOutcome(
             [node for node in iter_tree(root) if node is not root], required_revision,
             stop_reason, self.coordinator.first_node_failure, stop_details,
         )
+
+    def _search_stopped(self, reason, **details):
+        coordinator = self.coordinator
+        if coordinator is not None:
+            details.update(expansion_count=coordinator.expansion_count,
+                           remaining_expansions=coordinator.max_expansions - coordinator.expansion_count)
+            if coordinator.first_node_failure:
+                node_id, error = coordinator.first_node_failure
+                details.update(first_failed_node=node_id, first_error_class=type(error).__name__)
+        super()._search_stopped(reason, **details)
 
     def report_search(self, selected):
         retest_gate = getattr(self.strategy, "_retest_gate", None)

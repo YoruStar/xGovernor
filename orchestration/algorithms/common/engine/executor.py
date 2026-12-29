@@ -285,6 +285,10 @@ class RunExecutor(ABC):
                    evaluation_version=f"{getattr(self.strategy, 'evaluation_version', 'benchmark-v1')}:oracle-v{expansion.oracle_version}")
         self.extension("oracle", node_id=child.node_id, revision=expansion.oracle_version)
 
+    def _search_stopped(self, reason, **details):
+        self.extension("search_stopped", reason=reason, tokens=self.tokens,
+                       submitted_count=len(self._dispatched), **details)
+
     def run(self):
         try:
             self.check()
@@ -382,7 +386,6 @@ class RunExecutor(ABC):
             if not nodes:
                 for row in decisions.values():
                     self.extension("selection_decision", **row)
-                self.extension("search_stopped", reason="no_candidates", tokens=self.tokens)
                 first_failure = outcome.first_failure
                 if first_failure is not None:
                     node_id, error = first_failure
@@ -425,7 +428,6 @@ class RunExecutor(ABC):
                 selection_reason += "; " + "; ".join(selection_notes)
             self.event("selection", candidate_ids=[selected.node_id] if selected else [],
                        reason=selection_reason)
-            self.extension("search_stopped", reason=outcome.stop_reason, tokens=self.tokens, **outcome.stop_details)
             managed = self.managed_parameters is not None
             final_artifact = ""
             final_files = None if managed else {}
@@ -478,11 +480,14 @@ class RunExecutor(ABC):
             if isinstance(strategy, BenchmarkStrategy):
                 strategy.stop_author_worker(self)
             self.check()
+            self._search_stopped(outcome.stop_reason, **outcome.stop_details)
             self.emit("plugin.completed", {"result": result})
         except RunCancelled as exc:
+            self._search_stopped("user_cancelled")
             self.emit("plugin.cancelled", {"reason": str(exc), "summary": str(exc)})
         except Exception as exc:
-            if self.context.cancelled:
+            if self.context.cancelled or isinstance(original_error(exc), RunCancelled):
+                self._search_stopped("user_cancelled")
                 self.emit("plugin.cancelled", {"reason": self.reason, "summary": self.reason})
             else:
                 if self._initial_author_failure is not None:
@@ -492,6 +497,8 @@ class RunExecutor(ABC):
                 elif error := self._background_author_error():
                     exc = error
                 exc = original_error(exc)
+                self._search_stopped("no_candidates" if isinstance(exc, NoCandidates) else "execution_error",
+                                     error_class=type(exc).__name__)
                 message = str(exc) or type(exc).__name__
                 self.emit("plugin.failed", {"failure": {"code": type(exc).__name__, "message": message}, "summary": message})
         finally:
