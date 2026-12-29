@@ -249,6 +249,8 @@ impl RunManager {
             state["worktree_isolation"] = serde_json::to_value(mode)?;
             state["worktree_read_only_paths"] =
                 serde_json::to_value(&record.worktree_read_only_paths)?;
+            state["worktree_environment_paths"] =
+                serde_json::to_value(&record.worktree_environment_paths)?;
         }
         state["patch_view"] = serde_json::to_value(view.patch_view)?;
         state["record"] = serde_json::json!({

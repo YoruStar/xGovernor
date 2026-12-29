@@ -3568,6 +3568,7 @@ send(method="plugin.completed", params=dict(**identity, sequence=1,
             Default::default(),
             provider,
             repository.into(),
+            Default::default(),
         )?;
         let config = serde_json::from_value(json!({
             "runs_dir":runs, "algorithms_dir":directory.path(),

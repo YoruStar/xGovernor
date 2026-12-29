@@ -155,24 +155,31 @@ impl Configuration {
 
     /// Explicit path; no legacy environment or config.env fallback.
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_inner(path, false)
+        Self::load_inner(path, &[])
+    }
+
+    /// Existing runs use the environment selection recorded at admission.
+    pub fn load_for_existing_run(path: &Path) -> Result<Self> {
+        Self::load_inner(path, &["environment_paths"])
     }
 
     /// Load only for reap and usage settlement. A broken mount list must not strand a run.
     pub fn load_for_recovery(path: &Path) -> Result<Self> {
-        Self::load_inner(path, true)
+        Self::load_inner(path, &["read_only_paths", "environment_paths"])
     }
 
-    fn load_inner(path: &Path, recovery: bool) -> Result<Self> {
+    fn load_inner(path: &Path, ignored_worktree_fields: &[&str]) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         let orchestration_query::UniqueJson(mut value) = serde_json::from_slice(&bytes)?;
-        if recovery {
+        if !ignored_worktree_fields.is_empty() {
             if let Some(backends) = value.get_mut("backends").and_then(Value::as_array_mut) {
                 for backend in backends {
                     if let Some(settings) =
                         backend.get_mut("worktree").and_then(Value::as_object_mut)
                     {
-                        settings.remove("read_only_paths");
+                        for field in ignored_worktree_fields {
+                            settings.remove(*field);
+                        }
                     }
                 }
             }
@@ -180,6 +187,7 @@ impl Configuration {
         let mut config: Self = serde_json::from_value(value)?;
         for backend in &config.backends {
             if let Some(policy) = &backend.worktree {
+                policy.validate_environment_paths()?;
                 policy
                     .isolation
                     .validate_read_only_paths(&policy.read_only_paths)?;
@@ -238,17 +246,14 @@ impl Configuration {
             .ok_or("missing worktree policy")?;
         mode.check(
             &self.runs_dir,
-            &self.worktree_protected_paths(mode),
+            &self.worktree_protected_paths(),
             backend.read_only_paths(),
         )?;
         Ok(())
     }
 
-    pub(crate) fn worktree_protected_paths(&self, mode: WorktreeIsolation) -> Vec<PathBuf> {
+    pub(crate) fn worktree_protected_paths(&self) -> Vec<PathBuf> {
         use platform_deployment::credential::{parse_credential_ref, CredentialRef};
-        if mode == WorktreeIsolation::None {
-            return vec![];
-        }
         let mut paths: Vec<_> = self.config_file.iter().cloned().collect();
         let credentials = self
             .backends
@@ -422,6 +427,15 @@ pub struct BackendDescriptor {
 pub struct WorktreeDescriptor {
     pub isolation: WorktreeIsolation,
     pub read_only_paths: Vec<PathBuf>,
+    pub environment_paths: Vec<String>,
+}
+
+impl WorktreeDescriptor {
+    fn validate_environment_paths(&self) -> Result<()> {
+        platform_sandbox::worktree::environment::validate_roots(&self.environment_paths)
+            .map_err(|e| format!("invalid worktree.environment_paths: {e}"))?;
+        Ok(())
+    }
 }
 
 impl BackendDescriptor {
@@ -438,9 +452,14 @@ impl BackendDescriptor {
         self.worktree.as_ref().map_or(&[], |w| &w.read_only_paths)
     }
 
+    pub(crate) fn environment_paths(&self) -> &[String] {
+        self.worktree.as_ref().map_or(&[], |w| &w.environment_paths)
+    }
+
     pub(crate) fn with_resolved_worktree_paths(&self) -> Result<Self> {
         let mut backend = self.clone();
         if let Some(policy) = &mut backend.worktree {
+            policy.validate_environment_paths()?;
             policy.read_only_paths = policy
                 .isolation
                 .resolve_read_only_paths(&policy.read_only_paths)

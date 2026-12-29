@@ -60,6 +60,7 @@ struct Admission {
 #[derive(Deserialize)]
 struct WorktreeAdmission {
     repository: String,
+    environment_paths: Vec<String>,
 }
 
 impl OwnBackend {
@@ -155,10 +156,9 @@ impl OwnBackend {
                 return Ok(None);
             }
         }
-        let repository = admission
+        let worktree = admission
             .worktree
-            .ok_or_else(|| internal("worktree repository identity is missing"))?
-            .repository;
+            .ok_or_else(|| internal("worktree repository identity is missing"))?;
         let provider =
             Arc::new(WorktreeProvider::open_for_recovery(directory, owner).map_err(internal)?);
         let ledger_path = directory.join("platform.sqlite");
@@ -198,7 +198,11 @@ impl OwnBackend {
             None,
             Some(WorktreeSource {
                 provider: provider.clone(),
-                repository,
+                repository: worktree.repository,
+                environment: WorktreeEnvironment {
+                    paths: worktree.environment_paths,
+                    known_secrets: Vec::new(),
+                },
                 _execution_lock: lock,
             }),
         )?;

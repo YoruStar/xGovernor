@@ -162,7 +162,7 @@ fn existing_path(path: PathBuf) -> Result<Option<PathBuf>> {
 
 // A configured credential directory may not exist until its first use.
 // Resolve the existing prefix so its ancestors cannot be exposed in advance.
-fn protected_directory(path: &Path) -> Result<PathBuf> {
+pub(super) fn protected_directory(path: &Path) -> Result<PathBuf> {
     for parent in path.ancestors() {
         if let Some(root) = existing_path(parent.into())? {
             return Ok(root.join(path.strip_prefix(parent).unwrap()));

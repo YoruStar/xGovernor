@@ -2,7 +2,8 @@
 
 use super::{
     check_git, content::Scanner, directory, enumerate, locate_root, open_file, require_spelling,
-    source_directory, validate_roots, EnvironmentLimits, EnvironmentRoots, RootLocation,
+    source_directory, validate_roots, CapturePolicy, EnvironmentLimits, EnvironmentRoots,
+    ProtectedFiles, RootLocation,
 };
 use crate::worktree::{
     conflict, invalid, io, is_directory, remove_directory, repository, Result, SOURCE_REF,
@@ -75,6 +76,7 @@ impl From<&Stat> for Stamp {
 }
 
 pub(super) struct Capture {
+    protected: ProtectedFiles,
     tree: PathBuf,
     entries: BTreeMap<PathBuf, Entry>,
 }
@@ -117,6 +119,7 @@ impl Capture {
         source: &File,
         scanner: &mut Scanner,
     ) -> Result<()> {
+        self.protected.check(stat)?;
         let mut copy = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -135,6 +138,7 @@ impl Capture {
 }
 
 pub struct Pending {
+    protected: Vec<PathBuf>,
     env: PathBuf,
     pub roots: EnvironmentRoots,
     capture: Capture,
@@ -174,6 +178,7 @@ impl Pending {
 
         // Recheck earlier files too. A directory's ctime covers additions and
         // removals, but not in-place edits to an already scanned child.
+        let protected = self.roots.protected_files(workspace, &self.protected)?;
         let anchor = File::open(workspace).map_err(io)?;
         for root in &self.roots.0 {
             source_directory(&anchor, root)?;
@@ -183,6 +188,7 @@ impl Pending {
             let parent = descend(&anchor, path.parent().unwrap(), false)?;
             let stat =
                 statat(parent, path.file_name().unwrap(), AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+            protected.check(&stat)?;
             if Stamp::from(&stat) != entry.original {
                 return Err(invalid("environment changed during capture"));
             }
@@ -208,16 +214,20 @@ impl Baseline {
         workspace: &Path,
         paths: &[String],
         limits: EnvironmentLimits,
-        secrets: &[String],
+        policy: CapturePolicy<'_>,
     ) -> Result<Option<Pending>> {
         if paths.is_empty() {
             return Ok(None);
         }
         let roots = validate_roots(paths)?;
+        let CapturePolicy { protected, secrets } = policy;
+        let files = roots.protected_files(workspace, protected)?;
         let env = state.join("environment");
         fs::DirBuilder::new().mode(0o700).create(&env).map_err(io)?;
         let mut pending = Pending {
+            protected: protected.to_vec(),
             capture: Capture {
+                protected: files,
                 tree: env.join("staging"),
                 entries: BTreeMap::new(),
             },

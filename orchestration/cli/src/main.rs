@@ -128,10 +128,17 @@ async fn run(mut args: Arguments, human: bool) -> Result<()> {
         return check::run(&path).await;
     }
     let config_path = std::fs::canonicalize(&path)?;
-    let config = if matches!(args.action, Action::Reap | Action::ReconcileUsage { .. }) {
-        Configuration::load_for_recovery(&config_path)
-    } else {
-        Configuration::load(&config_path)
+    let config = match args.action {
+        Action::Reap | Action::ReconcileUsage { .. } => {
+            Configuration::load_for_recovery(&config_path)
+        }
+        Action::Worker { .. }
+        | Action::Cancel(_)
+        | Action::Status(_)
+        | Action::Result(_)
+        | Action::List { .. }
+        | Action::Export { .. } => Configuration::load_for_existing_run(&config_path),
+        _ => Configuration::load(&config_path),
     };
     if matches!(args.action, Action::Algorithms) {
         let config = config.map_err(|error| {

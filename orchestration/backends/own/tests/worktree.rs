@@ -680,6 +680,7 @@ fn assemble(
         Default::default(),
         provider.clone(),
         repository.into(),
+        Default::default(),
     )
     .unwrap();
     (backend, provider)

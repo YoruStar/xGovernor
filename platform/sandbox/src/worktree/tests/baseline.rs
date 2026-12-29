@@ -136,6 +136,34 @@ async fn internal_relative_link_executes_the_branch_copy() {
 }
 
 #[tokio::test]
+async fn protected_file_aliases_block_capture_and_leave_no_staging_tree() {
+    let fixture = checkout();
+    let source = &fixture.config.source_repository;
+    let protected = fixture._root.path().join("approval");
+    let asset = source.join(ROOT).join("payload");
+    symlink(&asset, &protected).unwrap();
+    let provider = WorktreeProvider::open(
+        fixture.config.clone(),
+        WorktreeIsolation::None,
+        std::slice::from_ref(&protected),
+    )
+    .unwrap();
+    let env = provider.config.state_dir.join("environment");
+    assert!(capture(&fixture, &provider, ROOT).await.is_err());
+    assert!(!env.exists());
+
+    fs::remove_file(&protected).unwrap();
+    fs::hard_link(&asset, &protected).unwrap();
+    assert!(capture(&fixture, &provider, ROOT).await.is_err());
+    assert!(!env.exists());
+    assert!(provider.repository().resolve(SOURCE_REF).unwrap().is_none());
+
+    fs::remove_file(&protected).unwrap();
+    fs::write(&protected, [0xff; 32]).unwrap();
+    freeze(&fixture, &provider).await;
+}
+
+#[tokio::test]
 async fn failed_admission_discards_the_partial_tree_and_allows_retry() {
     let fixture = checkout();
     let provider = fixture.provider();
@@ -283,7 +311,7 @@ fn changed_input_prevents_publication() {
         source,
         &[ROOT.into()],
         EnvironmentLimits::default(),
-        &[],
+        CapturePolicy::default(),
     )
     .unwrap()
     .unwrap();
@@ -443,7 +471,7 @@ fn interrupt_capture(published: bool) -> Fixture {
             &source,
             &[ROOT.into()],
             EnvironmentLimits::default(),
-            &[],
+            CapturePolicy::default(),
         )
         .unwrap()
         .unwrap();

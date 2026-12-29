@@ -205,7 +205,12 @@ impl OwnBackend {
                         Environment::Worktree => {
                             let source = b.0.worktree.as_ref().expect("worktree source");
                             let start = if Path::new(repository).is_absolute() {
-                                let (start, index) = source.provider.snapshot_checkout(commit.clone()).await.map_err(internal)?;
+                                let (start, index) = source.provider.snapshot_checkout_with_environment(
+                                    commit.clone(),
+                                    source.environment.paths.clone(),
+                                    Default::default(),
+                                    source.environment.known_secrets.clone(),
+                                ).await.map_err(internal)?;
                                 source_index = Some(index);
                                 start
                             } else {

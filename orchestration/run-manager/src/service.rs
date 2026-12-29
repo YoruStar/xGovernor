@@ -67,7 +67,7 @@ impl Service {
             // Multiple identical entry requests may spawn workers; the durable
             // claim admits exactly one. Children have no entry-owned stdio.
             let mut command = Command::new(&self.executable);
-            crate::config::Configuration::load(&self.configuration)?
+            crate::config::Configuration::load_for_existing_run(&self.configuration)?
                 .limits
                 .configure_worker(&mut command);
             command

@@ -155,6 +155,8 @@ struct Record {
     worktree_isolation: Option<WorktreeIsolation>,
     #[serde(default)]
     worktree_read_only_paths: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_environment_paths: Option<Vec<String>>,
     owner: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stdio_owner: Option<ProcessIdentity>,
@@ -226,6 +228,7 @@ pub struct RunManager {
     admitted_solver: Option<(BackendKind, SolverIdentity)>,
     admitted_isolation: Option<WorktreeIsolation>,
     admitted_read_only_paths: Vec<PathBuf>,
+    admitted_environment_paths: Vec<String>,
     pub(crate) solver_override: Option<crate::config::SolverAgentKind>,
     stdio_owner: Option<ProcessIdentity>,
     pub(crate) local_entry: bool,
@@ -269,6 +272,7 @@ impl RunManager {
             admitted_solver: None,
             admitted_isolation: None,
             admitted_read_only_paths: Vec::new(),
+            admitted_environment_paths: Vec::new(),
             solver_override: None,
             stdio_owner: None,
             candidate_archive_max_bytes: None,
@@ -313,6 +317,7 @@ impl RunManager {
         self.admitted_solver = Some((backend.kind, solver));
         self.admitted_isolation = backend.worktree_isolation();
         self.admitted_read_only_paths = backend.read_only_paths().to_vec();
+        self.admitted_environment_paths = backend.environment_paths().to_vec();
         self.closed = entry.closed.clone();
         self.stdio_owner = entry.stdio_owner.clone();
         self
@@ -343,14 +348,24 @@ impl RunManager {
         self.read(run_id, |_, record| Ok(record.worktree_isolation))
     }
 
-    pub(crate) fn matches_worktree_policy(
+    pub(crate) fn apply_worktree_policy(
         &self,
         run_id: &str,
-        backend: &BackendDescriptor,
-    ) -> Result<bool> {
+        backend: &mut BackendDescriptor,
+    ) -> Result<()> {
         self.read(run_id, |_, record| {
-            Ok(record.worktree_isolation == backend.worktree_isolation()
-                && record.worktree_read_only_paths == backend.read_only_paths())
+            if record.worktree_isolation != backend.worktree_isolation()
+                || record.worktree_read_only_paths != backend.read_only_paths()
+            {
+                return Err("worktree isolation changed after admission. Submit a new run.".into());
+            }
+            // Mounts must still resolve identically. Repository-relative assets
+            // are selected exclusively by the durable admission record.
+            backend.worktree.get_or_insert_default().environment_paths = record
+                .worktree_environment_paths
+                .clone()
+                .ok_or("missing worktree environment selection")?;
+            Ok(())
         })
     }
 
@@ -416,6 +431,7 @@ impl RunManager {
             admitted_solver: None,
             admitted_isolation: None,
             admitted_read_only_paths: Vec::new(),
+            admitted_environment_paths: Vec::new(),
             solver_override: None,
             stdio_owner: None,
             candidate_archive_max_bytes: None,
@@ -608,6 +624,9 @@ impl RunManager {
             },
             worktree_isolation: self.admitted_isolation,
             worktree_read_only_paths: self.admitted_read_only_paths.clone(),
+            worktree_environment_paths: self
+                .admitted_isolation
+                .map(|_| self.admitted_environment_paths.clone()),
             solver_agent: self
                 .admitted_solver
                 .as_ref()
@@ -2040,6 +2059,7 @@ mod tests {
                 solver_agent: None,
                 worktree_isolation: None,
                 worktree_read_only_paths: Vec::new(),
+                worktree_environment_paths: None,
                 usage: Usage::default(),
                 accounted_jobs: Default::default(),
             };

@@ -497,12 +497,10 @@ async fn open_run_backend(
 ) -> Result<Arc<dyn ExecutionBackend>> {
     let selected = selected.ok_or("run has no selected backend")?;
     let descriptor = configured_backend(config, &BackendSelection::Explicit(selected))?;
-    let resolved;
+    let mut resolved;
     let descriptor = if execute && selected == BackendKind::Worktree {
         resolved = descriptor.with_resolved_worktree_paths()?;
-        if !manager.matches_worktree_policy(run_id, &resolved)? {
-            return Err("worktree isolation changed after admission. Submit a new run.".into());
-        }
+        manager.apply_worktree_policy(run_id, &mut resolved)?;
         &resolved
     } else {
         descriptor
@@ -928,56 +926,52 @@ if (cg / 'cgroup.controllers').exists():
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn worktree_policy_is_pinned_and_recovery_skips_preflight() -> Result<()> {
-        worktree_recovery(
-            false,
-            "entry::tests::worktree_policy_is_pinned_and_recovery_skips_preflight",
-        )
-        .await
-    }
+    mod environment;
 
+    // Exercise deployment path resolution without reserving capacity in the user's ledger.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires bubblewrap and Linux namespaces"]
-    async fn bwrap_default_admission_and_recovery() -> Result<()> {
-        worktree_recovery(true, "entry::tests::bwrap_default_admission_and_recovery").await
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn worktree_recovery(isolated: bool, test_name: &str) -> Result<()> {
-        use orchestration_contract::execution::{
-            MutationContext, NetworkPolicy, PrepareRootRequest, RenewRunLeaseRequest,
-        };
-        use platform_contracts_sandbox::ProviderKind;
-        use platform_sandbox::SqliteProviderInstanceLedger;
-        let root = tempfile::tempdir()?;
-        // Exercise deployment path resolution without reserving capacity in the user's ledger.
-        if std::env::var_os("XG_TEST_WORKTREE_RECOVERY").is_none() {
-            let status = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "--include-ignored", "--nocapture", test_name])
-                .env("XG_TEST_WORKTREE_RECOVERY", "1")
-                .env("XGOVERNOR_DATA_DIR", root.path())
-                .status()?;
-            assert!(status.success());
-            assert!(root.path().join("xgovernor.db").is_file());
-            return Ok(());
+    fn in_private_deployment() -> Result<bool> {
+        if std::env::var_os("XG_TEST_WORKTREE_RECOVERY").is_some() {
+            return Ok(true);
         }
-        let deployment = PathBuf::from(std::env::var_os("XGOVERNOR_DATA_DIR").unwrap());
-        let path = root.path();
-        let (mut service, mut config, mut request) = e2b_fixture(path, "controlled-coding")?;
+        let root = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "--include-ignored", "--nocapture"])
+            .arg(std::thread::current().name().unwrap())
+            .env("XG_TEST_WORKTREE_RECOVERY", "1")
+            .env("XGOVERNOR_DATA_DIR", root.path())
+            .status()?;
+        assert!(status.success());
+        assert!(root.path().join("xgovernor.db").is_file());
+        Ok(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn worktree_fixture(path: &Path) -> Result<(Service, Configuration, StartRequest)> {
+        let (service, config, mut request) = e2b_fixture(path, "controlled-coding")?;
         install_session_fixture(path)?;
         let repo = path.join("repo");
-        fs::create_dir(&repo)?;
+        let deps = repo.join("backend/node_modules");
+        fs::create_dir_all(deps.join(".bin"))?;
+        fs::write(repo.join("backend/source"), "original\n")?;
+        fs::write(
+            deps.join("tool"),
+            "#!/bin/sh\ncat backend/node_modules/value\n",
+        )?;
+        fs::set_permissions(deps.join("tool"), fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink("../tool", deps.join(".bin/tool"))?;
+        fs::write(deps.join("value"), "clean\n")?;
+        fs::create_dir(repo.join("other"))?;
+        fs::write(repo.join("other/marker"), "installed")?;
         for args in [
             vec!["init", "-q"],
+            vec!["add", "backend/source"],
             vec![
                 "-c",
                 "user.name=Test",
                 "-c",
                 "user.email=test@example.invalid",
                 "commit",
-                "--allow-empty",
                 "-qm",
                 "base",
             ],
@@ -988,6 +982,45 @@ if (cg / 'cgroup.controllers').exists():
                 .status()?
                 .success());
         }
+        // Source-only ignore rules leave delivery to the frozen asset policy.
+        fs::write(
+            repo.join(".git/info/exclude"),
+            "/backend/node_modules/\n/other/\n",
+        )?;
+        request.code_source = CodeSource::LocalRepository { path: repo };
+        request.config.backend = BackendSelection::Explicit(BackendKind::Worktree);
+        request.config.network_policy =
+            orchestration_contract::execution::NetworkPolicy::AllowInternet;
+        Ok((service, config, request))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn worktree_policy_is_pinned_and_recovery_skips_preflight() -> Result<()> {
+        worktree_recovery(false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires bubblewrap and Linux namespaces"]
+    async fn bwrap_default_admission_and_recovery() -> Result<()> {
+        worktree_recovery(true).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn worktree_recovery(isolated: bool) -> Result<()> {
+        use orchestration_contract::execution::{
+            MutationContext, PrepareRootRequest, RenewRunLeaseRequest,
+        };
+        use platform_contracts_sandbox::ProviderKind;
+        use platform_sandbox::SqliteProviderInstanceLedger;
+        if !in_private_deployment()? {
+            return Ok(());
+        }
+        let deployment = PathBuf::from(std::env::var_os("XGOVERNOR_DATA_DIR").unwrap());
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let (mut service, mut config, request) = worktree_fixture(path)?;
         let input = path.join("patches");
         let alias = path.join("current");
         fs::create_dir(&input)?;
@@ -1001,9 +1034,11 @@ if (cg / 'cgroup.controllers').exists():
             none.clone()
         })?];
         service.manager = service.manager.with_configuration(&config);
-        request.code_source = CodeSource::LocalRepository { path: repo };
-        request.config.backend = BackendSelection::Explicit(BackendKind::Worktree);
-        request.config.network_policy = NetworkPolicy::AllowInternet;
+        config.backends[0]
+            .worktree
+            .as_mut()
+            .unwrap()
+            .environment_paths = vec!["backend/node_modules".into()];
         let manager = admitted_service_on_path(&service, &config, &request, Some(path.as_os_str()))
             .await?
             .manager;
@@ -1120,6 +1155,9 @@ if (cg / 'cgroup.controllers').exists():
         assert!(public_error(&config, rejected)
             .message
             .contains("read_only_paths"));
+        let assets = dir.join("worktree/environment");
+        assert!(assets.join("baseline/backend/node_modules/value").is_file());
+        fs::remove_dir_all(worktree_path(&request).unwrap())?;
         let report = reconcile_usage(&manager, &config, id).await?;
         assert_eq!(report.usage.tokens, 37);
         assert_eq!(json!(report)["last_model_error"]["request_id"], "req_408");
@@ -1131,6 +1169,7 @@ if (cg / 'cgroup.controllers').exists():
         assert!(reservations().await?.is_empty());
         assert!(!dir.join("quota.sqlite").exists());
         assert!(!dir.join("worktree/repository").exists());
+        assert!(!assets.exists());
         assert_eq!(
             json!(reconcile_usage(&manager, &config, id).await?),
             json!(report)
