@@ -18,7 +18,7 @@ Docker 支持目前处于暂停状态。对于本机仓库，请使用 [worktree
 docker build -t xgovernor-tool-prototype:v2 platform/sandbox/src/docker/image
 ```
 
-如果部署将引导文件存放在其他归属部署的绝对路径，请设置 `XGOVERNOR_DOCKER_BOOTSTRAP_DIR`。工具文件传输和命令输出默认不设大小上限；可设置 `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` 或 `XGOVERNOR_DOCKER_OUTPUT_BYTES` 施加显式限制。搜索默认不设条目上限；设置 `XGOVERNOR_DOCKER_SEARCH_ENTRIES` 后，若匹配数超过上限，会以截断搜索形式报告上限和实际匹配数，可缩小查询范围或调高上限以获取更多结果。产物导出按调用方的导出上限分块读取。部署前请使用内置的协议 4 辅助脚本重建旧版工具镜像或更新部署引导文件。`xg-go` 后端默认启用文件系统快照。网络策略在后端配置中设定，对使用该后端的运行保持固定：离线运行使用 `network_mode: "none"`；启用网络的后端须在宿主机 Docker 网桥上禁用容器间通信。
+如果部署将引导文件存放在其他归属部署的绝对路径，请设置 `XGOVERNOR_DOCKER_BOOTSTRAP_DIR`。工具文件传输和命令输出默认不设大小上限；可设置 `XGOVERNOR_DOCKER_TOOL_FILE_BYTES` 或 `XGOVERNOR_DOCKER_OUTPUT_BYTES` 施加显式限制。搜索默认不设条目上限；设置 `XGOVERNOR_DOCKER_SEARCH_ENTRIES` 后，若匹配数超过上限，会以截断搜索形式报告上限和实际匹配数，可缩小查询范围或调高上限以获取更多结果。产物导出按调用方的导出上限分块读取。部署前请使用内置的协议 5 辅助脚本重建旧版工具镜像或更新部署引导文件。`xg-go` 后端默认启用文件系统快照。网络策略在后端配置中设定，对使用该后端的运行保持固定：离线运行使用 `network_mode: "none"`；启用网络的后端须在宿主机 Docker 网桥上禁用容器间通信。
 
 创建快照时会先停止源容器以使文件系统写入进入静默状态，提交其可写层，并在检查点完成后重启源容器。恢复或重建的容器以全新进程启动，每个恢复出的容器拥有基于不可变快照的独立可写层。在相关引用释放前，请保留本机的源镜像与快照镜像。
 

@@ -25,7 +25,7 @@ use platform_contracts_operation::{
         exec::ExecResult,
         filesystem::{ReadBytesRequest, WriteBytesRequest, WriteMode},
     },
-    OperationError,
+    ExecutionState, OperationError,
 };
 use platform_execution::{
     self as execution, OperationExecutionExt, SnapshotAccess, SnapshotManifest, TurnGate,
@@ -115,6 +115,21 @@ struct JobRecord {
     cancelling: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<PendingSettlement>,
+}
+
+impl JobRecord {
+    fn cancel_status(&self) -> Option<CancelJobStatus> {
+        let state = self
+            .pending
+            .as_ref()
+            .filter(|pending| !pending.cleanup_pending)
+            .map_or(&self.state, |pending| &pending.state);
+        match state {
+            JobState::Completed(_) => Some(CancelJobStatus::Completed),
+            JobState::Failed(_) => Some(CancelJobStatus::Failed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -738,14 +753,14 @@ impl OwnBackend {
     async fn cancel_inner(&self, job: &str) -> BackendResult<CancelJobResponse> {
         self.job(job)?;
         let r = self.0.store.update("job", job, |r: &mut JobRecord| {
-            if !matches!(r.state, JobState::Completed(_) | JobState::Failed(_)) {
+            if r.cancel_status().is_none() {
                 r.cancelling = true;
             }
         })?;
-        if matches!(r.state, JobState::Completed(_) | JobState::Failed(_)) {
+        if let Some(status) = r.cancel_status() {
             return Ok(CancelJobResponse {
                 job_id: job.into(),
-                status: CancelJobStatus::Stopped,
+                status,
             });
         }
         if r.agent {
@@ -1415,6 +1430,7 @@ impl ExecutionBackend for OwnBackend {
                         },
                     )
                     .await;
+                    let cancelling = result.is_err() && worker.job(&job_id).is_ok_and(|job| job.cancelling);
                     let cleanup = backend.finish_turn(&job_id).await;
                     if let (Err(cleanup_error), Err(command_error)) = (&cleanup, &result) {
                         let failure = failure_with_output(
@@ -1428,62 +1444,55 @@ impl ExecutionBackend for OwnBackend {
                         worker.settle_job(&mut guard, job_id, failure, true);
                         return;
                     }
-                    let cancelling = worker.job(&job_id).is_ok_and(|job| job.cancelling);
-                    let state = if cancelling {
-                        let message = match &result {
-                            Err(error @ OperationError::ExecutionInterrupted { .. }) => {
-                                format!("command cancelled: {error}")
-                            }
-                            _ => "command cancelled".into(),
-                        };
-                        failure_with_output(
-                            failed("cancelled", &message, BTreeMap::new()),
-                            command_partial(&result),
-                        )
-                    } else {
-                        match result {
-                            Ok(result) if !result.timed_out && result.exit_code.is_some() => {
-                                JobState::Completed(JobCompleted {
-                                    trace: None,
-                                    output: format!(
-                                        "{}{}",
-                                        String::from_utf8_lossy(&result.stdout),
-                                        String::from_utf8_lossy(&result.stderr)
-                                    ),
-                                    usage: BTreeMap::new(),
-                                    exit_code: result.exit_code.map(i64::from),
-                                    truncated: false,
-                                    outcome: None,
-                                })
-                            }
-                            result => {
-                                let failure = match &result {
-                                    Ok(ExecResult { timed_out: true, exit_code, .. })
-                                    | Err(OperationError::ExecutionInterrupted {
-                                        timed_out: Some(true), exit_code, ..
-                                    }) => {
-                                        let limit = request.context.call.timeout_ms
-                                            .map(|ms| format!(" after {ms} ms"))
-                                            .unwrap_or_default();
-                                        failed(
-                                            "deadline_exceeded",
-                                            &format!("command timed out{limit} (exit_code={exit_code:?})"),
-                                            BTreeMap::new(),
-                                        )
-                                    }
-                                    Ok(_) => failed(
-                                        "execution_failed",
-                                        "command exited without a reported exit code",
+                    // The supervisor may observe foreground exit before a late stop request.
+                    let state = match result {
+                        Ok(result) if !result.timed_out && result.exit_code.is_some() => {
+                            JobState::Completed(JobCompleted {
+                                trace: None,
+                                output: format!(
+                                    "{}{}",
+                                    String::from_utf8_lossy(&result.stdout),
+                                    String::from_utf8_lossy(&result.stderr)
+                                ),
+                                usage: BTreeMap::new(),
+                                exit_code: result.exit_code.map(i64::from),
+                                truncated: false,
+                                outcome: None,
+                            })
+                        }
+                        result => {
+                            let failure = match &result {
+                                Ok(ExecResult { timed_out: true, exit_code, .. })
+                                | Err(OperationError::ExecutionInterrupted {
+                                    timed_out: Some(true), exit_code, ..
+                                }) => {
+                                    let limit = request.context.call.timeout_ms
+                                        .map(|ms| format!(" after {ms} ms"))
+                                        .unwrap_or_default();
+                                    failed(
+                                        "deadline_exceeded",
+                                        &format!("command timed out{limit} (exit_code={exit_code:?})"),
                                         BTreeMap::new(),
-                                    ),
-                                    Err(error) => failed(
-                                        "execution_failed",
-                                        &error.to_string(),
-                                        BTreeMap::new(),
-                                    ),
-                                };
-                                failure_with_output(failure, command_partial(&result))
-                            }
+                                    )
+                                }
+                                Err(error @ OperationError::ExecutionInterrupted {
+                                    state: ExecutionState::StopConfirmed | ExecutionState::NotStarted,
+                                    ..
+                                }) if cancelling => {
+                                    failed("cancelled", &error.to_string(), BTreeMap::new())
+                                }
+                                Ok(_) => failed(
+                                    "execution_failed",
+                                    "command exited without a reported exit code",
+                                    BTreeMap::new(),
+                                ),
+                                Err(error) => failed(
+                                    "execution_failed",
+                                    &error.to_string(),
+                                    BTreeMap::new(),
+                                ),
+                            };
+                            failure_with_output(failure, command_partial(&result))
                         }
                     };
                     worker.settle_job(&mut guard, job_id, state, cleanup.is_err());
@@ -1888,6 +1897,12 @@ mod tests {
             backend.0.store.put("job", job, &record).unwrap();
             let mut guard = backend.branch_lock(job).lock_owned().await;
             backend.settle_job(&mut guard, job.into(), state.clone(), cleanup_pending);
+            if !cleanup_pending {
+                assert_eq!(
+                    backend.cancel_inner(job).await.unwrap().status,
+                    CancelJobStatus::Completed
+                );
+            }
             assert_eq!(backend.wait_job(context.clone(), job).await.unwrap(), state);
             assert!(matches!(backend.job(job).unwrap().state, JobState::Running));
         }
@@ -1903,6 +1918,12 @@ mod tests {
             let record = backend.job(job).unwrap();
             assert_eq!(record.state, pending.state);
             assert!(record.pending.is_none());
+            let expected = if job == "agent" {
+                CancelJobStatus::Completed
+            } else {
+                CancelJobStatus::Failed
+            };
+            assert_eq!(backend.cancel_inner(job).await.unwrap().status, expected);
         }
         drop(backend);
         std::fs::remove_file(path).unwrap();

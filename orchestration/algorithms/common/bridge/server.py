@@ -97,8 +97,13 @@ class LifecycleServer:
                 ).start()
                 return None
             elif method=='plugin.cancel':
-                value=self.registry.cancel(params['run_id'],params['reason'])
-                if params['run_id'] in self.executors: self.executors[params['run_id']].cancel(params['reason'])
+                if params['plugin_id'] != self.registry.manifest.plugin_id:
+                    raise ProtocolError('plugin_id does not match the plugin manifest')
+                with self._send_lock:
+                    value = self.registry.cancel(params['run_id'], params['reason'])
+                executor = self.executors.get(params['run_id'])
+                if executor is not None and value['status'] == 'cancelling':
+                    executor.cancel(params['reason'])
             elif method=='plugin.shutdown':
                 for executor in self.executors.values(): executor.cancel('plugin shutdown')
                 value=self.registry.close(); self.running=False

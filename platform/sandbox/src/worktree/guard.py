@@ -23,7 +23,7 @@ def main():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         with open(receipt, "x", encoding="ascii") as result:
-            json.dump([None, False], result)
+            json.dump([None, False, False], result)
         return
     signal.signal(signal.SIGTERM, cancel)
     parent = os.getppid()
@@ -37,7 +37,7 @@ def main():
         stream.write(data)
         stream.flush()
 
-    code, timed_out = run_command(
+    code, timed_out, stopped = run_command(
         command, None, env, int(timeout_ms), int(grace_ms),
         lambda: stopping or os.path.exists(stop), output,
         # No writer may outlive the exclusive branch lock.
@@ -53,7 +53,7 @@ def main():
         raise ChildProcessError("worktree command cleanup unconfirmed")
 
     with open(receipt, "x", encoding="ascii") as result:
-        json.dump([code, timed_out], result)
+        json.dump([code, timed_out, stopped], result)
 
 
 if __name__ == "__main__":

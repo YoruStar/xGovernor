@@ -436,7 +436,7 @@ pub async fn reconcile_interrupted_usage(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(worker.usage),
         Err(error) => return Err(error.into()),
     }
-    worker.reconcile_turn_receipts().await?;
+    worker.reconcile_receipts(true).await?;
     worker.collect_job_usage(true).await?;
     worker.check_usage_completeness().await?;
     Ok(worker.usage)
@@ -625,21 +625,25 @@ impl<'a> Worker<'a> {
         // Record new resource identities in the same journal update that removes
         // the completed operation, before any reply is visible to the algorithm.
         if let Ok(value) = &result {
-            if let Some(id) = value["state_id"].as_str() {
-                self.resources.states.insert(id.into());
-            }
-            if let Some(id) = value["branch_id"].as_str() {
-                self.resources.branches.insert(id.into());
-            }
-            if let Some(id) = value["job_id"].as_str() {
-                self.resources.jobs.entry(id.into()).or_insert(false);
-                if method == "host.agent_turn" {
-                    self.resources.turn_jobs.insert(id.into());
-                }
-            }
+            self.track_receipt(method, value);
         }
         self.persist().await?;
         result.map_err(Into::into)
+    }
+
+    fn track_receipt(&mut self, method: &str, value: &Value) {
+        if let Some(id) = value["state_id"].as_str() {
+            self.resources.states.insert(id.into());
+        }
+        if let Some(id) = value["branch_id"].as_str() {
+            self.resources.branches.insert(id.into());
+        }
+        if let Some(id) = value["job_id"].as_str() {
+            self.resources.jobs.entry(id.into()).or_insert(false);
+            if method == "host.agent_turn" {
+                self.resources.turn_jobs.insert(id.into());
+            }
+        }
     }
 
     async fn finish_reclamation(&self, outcome: Result<Value>) -> Result<RunReclaimed> {
@@ -661,7 +665,7 @@ impl<'a> Worker<'a> {
     }
 
     async fn cleanup(&mut self) -> CleanupStatus {
-        let _ = self.reconcile_turn_receipts().await;
+        let _ = self.reconcile_receipts(false).await;
         let _ = self.collect_job_usage(false).await;
         let request = ReclaimRunRequest {
             context: self.mutation("reclaim"),
@@ -675,7 +679,7 @@ impl<'a> Worker<'a> {
                 backend.reclaim_run(request),
             )
             .await;
-        let _ = self.reconcile_turn_receipts().await;
+        let _ = self.reconcile_receipts(true).await;
         let _ = self.collect_job_usage(false).await;
         let _ = self.check_usage_completeness().await;
         match self.finish_reclamation(outcome).await {
@@ -1034,10 +1038,20 @@ impl<'a> Worker<'a> {
                         let cancelled: CancelResult = serde_json::from_value(value["result"].clone())?;
                         if cancelled.run_id != self.run_id { return Err("cancel receipt run mismatch".into()); }
                     } else if value.get("method").is_some() && value.get("id").is_some() {
+                        // A queued request may repeat an unresolved mutation. After plugin.cancel
+                        // only drain lifecycle receipts and notifications, without replying to RPCs.
+                        if stop.is_some() {
+                            continue;
+                        }
                         let id = value["id"].clone();
                         let run_id = self.run_id.clone();
+                        let manager = self.manager;
                         let response = tokio::select! {
-                            cancelled = wait_for_user_cancel(self.manager, &run_id), if stop.is_none() => {
+                            biased;
+                            result = platform_execution::PERMISSION_BROKER.scope(
+                                Some(permission_broker.clone()), self.dispatch(&value)
+                            ) => result,
+                            cancelled = wait_for_user_cancel(manager, &run_id) => {
                                 cancelled?;
                                 let reason = "user_cancelled";
                                 stop = Some(Instant::now());
@@ -1045,16 +1059,6 @@ impl<'a> Worker<'a> {
                                 send(input, json!({"jsonrpc":"2.0","id":"manager-cancel","method":"plugin.cancel","params":CancelParams {plugin_id:self.context().plugin_id,run_id,reason:reason.into()}})).await?;
                                 continue;
                             }
-                            _ = async {
-                                if let Some(since) = stop {
-                                    tokio::time::sleep_until((since + CANCELLATION_GRACE).into()).await;
-                                }
-                            }, if stop.is_some() => {
-                                return Ok(ExecutionOutcome::Cancelled);
-                            }
-                            result = platform_execution::PERMISSION_BROKER.scope(
-                                Some(permission_broker.clone()), self.dispatch(&value)
-                            ) => result,
                         };
                         let envelope = match response {
                             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -1382,37 +1386,35 @@ mod jobs {
     use super::*;
 
     impl Worker<'_> {
-        pub(super) async fn reconcile_turn_receipts(&mut self) -> Result<()> {
+        pub(super) async fn reconcile_receipts(&mut self, turns_only: bool) -> Result<()> {
             let pending: Vec<_> = self
                 .resources
                 .operations
-                .values()
-                .filter(|operation| operation.method == "host.agent_turn")
-                .cloned()
+                .iter()
+                .filter(|(_, op)| !turns_only || op.method == "host.agent_turn")
+                .map(|(key, op)| (key.clone(), op.clone()))
                 .collect();
-            for operation in pending {
-                let key = operation.idempotency_key.clone();
-                let mut context = self.context();
-                context.timeout_ms = Some(CALL_MS);
+            for (key, operation) in pending {
+                let method = operation.method.clone();
                 let resolution = tokio::time::timeout(
                     Duration::from_millis(CALL_MS),
-                    self.backend.reconcile(context, operation),
+                    self.backend.reconcile(self.context(), operation),
                 )
                 .await;
                 match resolution {
-                    Ok(Ok(OperationResolution::Succeeded(MutationResult::AgentTurn(receipt)))) => {
-                        self.resources
-                            .jobs
-                            .entry(receipt.job_id.clone())
-                            .or_insert(false);
-                        self.resources.turn_jobs.insert(receipt.job_id);
+                    Ok(Ok(OperationResolution::Succeeded(receipt))) => {
+                        let value = serde_json::to_value(receipt)?;
+                        if value["method"] != method {
+                            continue;
+                        }
+                        self.track_receipt(&method, &value["result"]);
                     }
-                    Ok(Ok(OperationResolution::Rejected { .. })) => {}
+                    Ok(Ok(
+                        OperationResolution::Rejected { .. } | OperationResolution::NotStarted,
+                    )) => {}
                     _ => continue,
                 }
-                self.resources
-                    .operations
-                    .remove(&format!("host.agent_turn:{key}"));
+                self.resources.operations.remove(&key);
                 self.persist().await?;
             }
             Ok(())
@@ -1842,6 +1844,8 @@ mod tests {
     struct TestBackend {
         pending_timeout: Option<u64>,
         pending_root: Option<Arc<tokio::sync::Notify>>,
+        pending_write: Option<tokio::sync::Notify>,
+        reconciled: Mutex<Vec<OperationIdentity>>,
         turn_recovery: Option<TurnRecovery>,
         expected_role_options: Option<Value>,
         lease: Option<LeaseRenewals>,
@@ -2017,6 +2021,9 @@ mod tests {
         async fn file_read(&self, request: FileReadRequest) -> BackendResult<FileContent> {
             use base64::{engine::general_purpose::STANDARD, Engine};
             assert!(self.large_payloads);
+            if self.pending_write.is_some() {
+                return std::future::pending().await;
+            }
             assert_eq!(request.path, "oracle");
             assert_eq!(request.context.timeout_ms, None);
             Ok(FileContent {
@@ -2025,6 +2032,10 @@ mod tests {
         }
         async fn file_write(&self, request: FileWriteRequest) -> BackendResult<FileWritten> {
             use base64::{engine::general_purpose::STANDARD, Engine};
+            if let Some(started) = &self.pending_write {
+                started.notify_one();
+                return std::future::pending().await;
+            }
             assert!(self.large_payloads);
             assert_eq!(request.path, "oracle");
             assert_eq!(request.context.call.timeout_ms, None);
@@ -2077,6 +2088,7 @@ mod tests {
             _: CallContext,
             operation: OperationIdentity,
         ) -> BackendResult<OperationResolution> {
+            self.reconciled.lock().unwrap().push(operation.clone());
             if let Some(recovery) = &self.turn_recovery {
                 assert_eq!(operation.method, "host.agent_turn");
                 assert_eq!(operation.idempotency_key, "original-turn");
@@ -2474,7 +2486,12 @@ send(method="plugin.completed", params=dict(run_id=params["run_id"], plugin_id=p
         Ok(())
     }
 
-    async fn run_sdk_plugin(root: &Path, goal: String, body: &str) -> Result<(RunManager, String)> {
+    fn sdk_fixture(
+        root: &Path,
+        goal: String,
+        body: &str,
+        backend: &TestBackend,
+    ) -> Result<(RunManager, String, Configuration)> {
         let plugin = root.join("fixture");
         std::fs::create_dir(&plugin)?;
         std::os::unix::fs::symlink(
@@ -2504,10 +2521,6 @@ host = RpcHostCapabilities(transport, **identity, granted=set(params["granted_ca
 branch = host.fork(params["root_state_id"], timeout_ms=None, idempotency_key="fork")["branch_id"]
 "#;
         std::fs::write(plugin.join("__main__.py"), start.to_owned() + body)?;
-        let backend = Arc::new(TestBackend {
-            large_payloads: true,
-            ..Default::default()
-        });
         let runs = root.join("runs");
         let manager = RunManager::open(
             &runs,
@@ -2523,10 +2536,93 @@ branch = host.fork(params["root_state_id"], timeout_ms=None, idempotency_key="fo
             "runs_dir":runs, "algorithms_dir":root,
             "python_executable":std::env::var("XGOVERNOR_TEST_PYTHON").unwrap_or_else(|_| "python3".into()),
         }))?;
+        Ok((manager, id, config))
+    }
+
+    async fn run_sdk_plugin(root: &Path, goal: String, body: &str) -> Result<(RunManager, String)> {
+        let backend = Arc::new(TestBackend {
+            large_payloads: true,
+            ..Default::default()
+        });
+        let (manager, id, config) = sdk_fixture(root, goal, body, &backend)?;
         execute(&manager, &config, backend, &id).await?;
         let done = manager.result_run(ResultRequest { run_id: id.clone() })?;
         assert_eq!(done.run.status, RunStatus::Completed, "{:?}", done.failure);
         Ok((manager, id))
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_reject_a_queued_duplicate_of_an_unresolved_write() -> Result<()>
+    {
+        cancel_with_queued_request("host.file_write").await
+    }
+
+    #[tokio::test]
+    async fn queued_slow_read_does_not_block_the_algorithm_terminal_on_cancel() -> Result<()> {
+        cancel_with_queued_request("host.file_read").await
+    }
+
+    async fn cancel_with_queued_request(method: &str) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let body = r#"
+from xgovernor_sdk.protocol import RunCancelled, request
+send = transport.send
+def enqueue(message):
+    send(message)
+    if message.get("method") == "host.file_write":
+        method = params["goal"]
+        fields = message["params"] if method == "host.file_write" else dict(**identity, branch_id=branch, path="oracle")
+        send(request("queued", method, fields))
+transport.send = enqueue
+try:
+    host.file_write(branch, "file", b"x", timeout_ms=None, idempotency_key="write")
+except RunCancelled as exc:
+    assert exc.operation == dict(run_id=params["run_id"], method="host.file_write", idempotency_key="write")
+    transport.send(notification("plugin.cancelled", {**identity, "sequence":1, "reason":str(exc), "summary":"stopped"}))
+    Path("next-frame.json").write_text(json.dumps(transport.recv()))
+"#;
+        let backend = Arc::new(TestBackend {
+            pending_write: Some(tokio::sync::Notify::new()),
+            large_payloads: true,
+            ..Default::default()
+        });
+        let (manager, id, config) = sdk_fixture(dir.path(), method.into(), body, &backend)?;
+        let execution = execute(&manager, &config, backend.clone(), &id);
+        tokio::pin!(execution);
+        tokio::select! {
+            result = &mut execution => {
+                result?;
+                return Err("algorithm exited before file write".into());
+            }
+            _ = backend.pending_write.as_ref().unwrap().notified() => {}
+        }
+        manager.cancel_run(CancelRequest {
+            run_id: id.clone(),
+            reason: "stop".into(),
+        })?;
+        execution.await?;
+        let page = manager.status_run(StatusRequest {
+            run_id: id.clone(),
+            after_sequence: 0,
+            limit: 100,
+        })?;
+        assert_eq!(page.run.status, RunStatus::Cancelled);
+        assert_eq!(page.run.cleanup, CleanupStatus::Complete);
+        assert!(page.events.iter().any(|event| event.source.source == "algorithm" &&
+            matches!(&event.event, EventPayload::Extension { name, .. } if name == "plugin.cancelled")));
+        let next: Value = serde_json::from_slice(&std::fs::read(
+            manager.run_directory(&id)?.join("next-frame.json"),
+        )?)?;
+        assert_eq!(next["method"], "plugin.shutdown", "{next}");
+        assert_eq!(
+            *backend.reconciled.lock().unwrap(),
+            [OperationIdentity {
+                run_id: id.clone(),
+                method: "host.file_write".into(),
+                idempotency_key: "write".into(),
+            }]
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -3348,7 +3444,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
     #[test]
     fn long_runs_restore_the_projection_at_a_completed_page_boundary() -> Result<()> {
         use orchestration_contract::event::RunEvent;
-        use orchestration_query::{display::Settings, MAX_PAGE_SIZE};
+        use orchestration_query::{display::Settings, follow::Follow, MAX_PAGE_SIZE};
 
         let root = tempfile::tempdir()?;
         let manager = RunManager::open(
@@ -3377,25 +3473,28 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
                     source_sequence: seq,
                 },
                 EventPayload::Score {
-                    node_id: "candidate".into(),
+                    node_id: format!("candidate-{seq}"),
                     evaluation_version: "1".into(),
                     metrics: [("score".into(), seq as f64)].into(),
                 },
             )?;
         }
         let rows = std::fs::read_to_string(events)?;
+        let mut replay = Follow::default();
         for (index, line) in rows.lines().enumerate() {
             let event: RunEvent = serde_json::from_str(line)?;
             assert_eq!(event.sequence, index as u64 + 1);
+            if event.sequence <= size {
+                replay.consume(event);
+            }
         }
         assert_eq!(rows.lines().count() as u64, 2 * size + 1);
         let layout = Settings {
             height: 2,
             width: 12,
         };
-        let state = json!(manager.follow_checkpoint(&id, size + 1, &layout)?.unwrap());
-        assert_eq!(state["cursor"], size);
-        assert_eq!(state["scores"]["candidate"][1], size as f64);
+        let state = manager.follow_checkpoint(&id, size + 1, &layout)?.unwrap();
+        assert_eq!(json!(state), json!(replay));
         Ok(())
     }
 

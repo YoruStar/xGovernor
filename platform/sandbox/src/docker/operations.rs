@@ -386,6 +386,14 @@ impl OperationExec for DockerBackend {
                 stderr,
             ));
         };
+        if value["stopped"]
+            .as_bool()
+            .ok_or_else(|| failure("missing stop result"))?
+        {
+            return Err(crate::exec_control::stopped_command(
+                stdout, stderr, exit_code,
+            ));
+        }
         Ok(ExecResult {
             stdout,
             stderr,

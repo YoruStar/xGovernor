@@ -245,8 +245,13 @@
     return version == null ? "未产出" : `失败，沿用 v${version}`;
   }
 
-  function challengeText(result) {
-    if (!result) return "挑战中";
+  function challengeText(result, status) {
+    if (!result) {
+      if (status === "interrupted") return "运行已中断，未收到挑战结果";
+      if (status === "cancelled") return "运行已取消，未收到挑战结果";
+      if (status === "failed") return "运行失败，未收到挑战结果";
+      return TERMINAL.has(status) ? "未收到挑战结果" : "挑战中";
+    }
     if (result.reason === "author_revision_failed") return "挑战未完成";
     return result.success ? "挑战达成" : "挑战未通过";
   }
@@ -669,8 +674,8 @@
       last_model_error: (atEnd ? record : state).last_model_error ?? null,
       failure: atEnd ? (record.failure || null) : null,
       failureReason: atEnd && status === "failed" ? record.failure?.message ?? run.summary : null,
-      challenge: challenge ? { text: challengeText(challenge.result), success: challenge.result?.success ?? null,
-        incomplete: challenge.result?.reason === "author_revision_failed" } : null,
+      challenge: challenge ? { text: challengeText(challenge.result, status), success: challenge.result?.success ?? null,
+        incomplete: challenge.result ? challenge.result.reason === "author_revision_failed" : TERMINAL.has(status) } : null,
       epochs: state.epochs.length,
     };
   }
@@ -772,7 +777,7 @@
     display, nodeTone, NODE_TEXT, FORMAT, RECORD_FILES, TERMINAL, STATUS_TEXT, CLEANUP_TEXT, STOP_TEXT, STAGE_TEXT, PURPOSE_TEXT, MODE_TEXT,
     UNSUPPORTED_RECORD, readDirectory, fromFiles, normalize, merge, lastSequence, project, projectEvents, layout, selectedPath, nodeScore, primaryScore,
     summarize, describe, narrate, durationText, formatNumber, officialEvaluation, codeSourceText, uctText,
-    failedAuthorRound,
+    failedAuthorRound, challengeText,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Replay = api;

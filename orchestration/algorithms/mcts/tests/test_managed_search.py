@@ -37,6 +37,49 @@ class _RunMockHost(ScriptedHost):
 
 
 class ManagedSearchTests(unittest.TestCase):
+    def test_cancellation_wakes_pending_host_calls_and_emits_one_search_terminal(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from xgovernor_sdk.protocol import RpcErrorCode, RunCancelled
+
+        wire = MockTransport()
+        requests = Queue()
+        wire.send = requests.put
+        events = []
+        interrupted = []
+
+        def prepare(executor):
+            with ThreadPoolExecutor() as pool:
+                write = pool.submit(executor.host.file_write, "branch", "file", b"x",
+                                    timeout_ms=None, idempotency_key="write")
+                read = pool.submit(executor.host.file_read, "branch", "file", timeout_ms=None)
+                interrupted.extend([write.exception(), read.exception()])
+                executor.check()
+
+        strategy = SimpleNamespace(prepare=prepare, _author_init=lambda _: None, oracle_ready=threading.Event())
+        run = RunExecutor(_params(), wire, lambda m, p: events.append((m, p)), strategy=strategy, managed_parameters={})
+        run.thread.start()
+        sent = []
+        try:
+            for _ in range(2):
+                sent.append(requests.get(timeout=5))
+            read = next(req for req in sent if req["method"] == "host.file_read")
+            run.host.peer.dispatch(error(read["id"], RpcErrorCode.CANCELLED, "stop"))
+            run.thread.join(5)
+            self.assertFalse(run.thread.is_alive())
+        finally:
+            for req in sent:
+                run.host.peer.dispatch(error(req["id"], -32603, "closed"))
+        write, read = interrupted
+        self.assertIsInstance(write, RunCancelled)
+        self.assertEqual(write.operation, {"run_id": "r1", "method": "host.file_write", "idempotency_key": "write"})
+        self.assertIsInstance(read, RunCancelled)
+        self.assertIsNone(read.operation)
+        stops = [p["event"]["payload"]["data"]["reason"] for _, p in events
+                 if p.get("event", {}).get("payload", {}).get("name") == "search_stopped"]
+        self.assertEqual(stops, ["user_cancelled"])
+        self.assertEqual(events[-1][0], "plugin.cancelled")
+
     def test_generic_outputs_use_run_directory_even_with_path_like_task_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -15,7 +15,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
-from xgovernor_sdk.protocol import ProtocolError, file_not_found, host_rpc_rejected
+from xgovernor_sdk.protocol import ProtocolError, RunCancelled, file_not_found, host_rpc_rejected
 from xgovernor_tasks.common import interface as task_ops
 from xgovernor_tasks.common.benchmark_util import (
     VerificationError, harvest_triplet, operation_key, stamp_testcases_version, versioned_testcases,
@@ -98,10 +98,6 @@ def _first_failure_line(error: BaseException) -> str:
     message = (error.failure or {}).get("message") if isinstance(error, HostJobFailed) else None
     lines = (message or str(error)).strip().splitlines()
     return lines[0] if lines else type(error).__name__
-
-
-class RunCancelled(Exception):
-    pass
 
 
 def _turn_binding(executor, receipt, node_id, *, attempt=0, author_round=None):

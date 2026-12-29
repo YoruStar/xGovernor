@@ -84,6 +84,17 @@ fn failure(message: impl Into<String>) -> OperationError {
     }
 }
 
+pub(crate) fn stopped_command(stdout: Vec<u8>, stderr: Vec<u8>, exit_code: i32) -> OperationError {
+    OperationError::ExecutionInterrupted {
+        message: "command stopped by its supervisor".into(),
+        stdout,
+        stderr,
+        state: ExecutionState::StopConfirmed,
+        exit_code: Some(crate::process_group::shell_exit_code(exit_code)),
+        timed_out: Some(false),
+    }
+}
+
 pub(crate) fn not_started(message: impl ToString) -> OperationError {
     not_started_with_stderr(message, Vec::new())
 }

@@ -68,12 +68,12 @@ def run(connection, proxy):
             available = True
         if not available or os.path.exists(stop) or select.select([connection], [], [], 0)[0]:
             with open(receipt, "x", encoding="ascii") as result:
-                json.dump([None, False], result)
+                json.dump([None, False, False], result)
             connection.sendall(b"D")
             return
         timeout = int(timeout_ms) / 1000
         deadline = time.monotonic() + timeout
-        timed_out = False
+        timed_out = stopped = False
         try:
             child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                      stdout=stdout, stderr=stderr, start_new_session=True)
@@ -84,7 +84,10 @@ def run(connection, proxy):
             try:
                 while child.poll() is None:
                     timed_out = bool(timeout and time.monotonic() >= deadline)
-                    if timed_out or os.path.exists(stop) or select.select([connection], [], [], 0.03)[0]:
+                    if timed_out:
+                        break
+                    if os.path.exists(stop) or select.select([connection], [], [], 0.03)[0]:
+                        stopped = child.poll() is None
                         break
             finally:
                 grace = time.monotonic() + int(grace_ms) / 1000
@@ -104,7 +107,7 @@ def run(connection, proxy):
                     time.sleep(0.02)
             code = child.wait()
         with open(receipt, "x", encoding="ascii") as result:
-            json.dump([code, timed_out], result)
+            json.dump([code, timed_out, stopped], result)
     connection.sendall(b"D")
 
 

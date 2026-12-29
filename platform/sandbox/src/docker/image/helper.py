@@ -14,7 +14,7 @@ import shutil
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from command_tree import adopt_descendants, run_command
 
-PROTOCOL = 4
+PROTOCOL = 5
 
 
 def search_result(q, entries):
@@ -74,12 +74,12 @@ def execute(q):
 
     cleanup_error = None
     try:
-        code, timed_out = run_command(
+        code, timed_out, stopped = run_command(
             argv, q.get("cwd") or None, env, timeout, q["termination_grace_ms"],
             lambda: False, output, sys.stdin,
         )
     except Exception as error:
-        code, timed_out = None, False
+        code, timed_out, stopped = None, False, False
         cleanup_error = f"Docker command cleanup unconfirmed ({type(error).__name__})"
     truncated = capacity is not None and size > capacity
     if truncated:
@@ -87,7 +87,7 @@ def execute(q):
             f"\n[command output truncated: XGOVERNOR_DOCKER_OUTPUT_BYTES={capacity}, actual={size} bytes]\n".encode()
         )
     return dict(stdout=b64(chunks["stdout"]), stderr=b64(chunks["stderr"]),
-                exit_code=code, timed_out=timed_out, cleanup_error=cleanup_error, truncated=truncated)
+                exit_code=code, timed_out=timed_out, stopped=stopped, cleanup_error=cleanup_error, truncated=truncated)
 
 
 def handle(q):
@@ -166,7 +166,7 @@ def handle(q):
                               termination_grace_ms=q['termination_grace_ms']))
         if result["cleanup_error"]:
             return result
-        if result['timed_out'] or result['exit_code'] not in (0, 1):
+        if result['stopped'] or result['timed_out'] or result['exit_code'] not in (0, 1):
             raise ValueError('grep failed: ' + base64.b64decode(result['stderr']).decode(errors='replace'))
         if result["truncated"]:
             return dict(entries=[], truncated=True,

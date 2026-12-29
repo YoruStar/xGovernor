@@ -186,6 +186,90 @@ async fn worktree_exec_returns_the_exit_code_and_output() {
 }
 
 #[tokio::test]
+async fn cancellation_during_descendant_cleanup_preserves_foreground_exit() {
+    // Only the descendant receives TERM when the supervisor reaps the foreground command.
+    let command = r#"import os, signal, socket, sys
+def cleanup(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(sys.argv[1])
+        s.recv(1)
+signal.signal(signal.SIGTERM, cleanup)
+if os.fork():
+    print("done", flush=True)
+    os._exit(7)
+signal.pause()
+"#;
+    let JobState::Completed(result) = cancel_at_signal(command).await else {
+        panic!("foreground exit was lost during cleanup");
+    };
+    assert_eq!(result.exit_code, Some(7));
+    assert_eq!(result.output, "done\n");
+}
+
+#[tokio::test]
+async fn supervised_stop_is_not_a_natural_exit_even_if_the_command_handles_term() {
+    let command = r#"import signal, socket, sys
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+with socket.socket(socket.AF_UNIX) as s:
+    s.connect(sys.argv[1])
+    s.recv(1)
+"#;
+    let JobState::Failed(result) = cancel_at_signal(command).await else {
+        panic!("stopped command reported completion");
+    };
+    assert_eq!(result.failure.code, "cancelled");
+}
+
+async fn cancel_at_signal(command: &str) -> JobState {
+    let root = TestDirectory::new();
+    let (backend, _, context, state) = worktree_fixture(&root.0).await;
+    let fixture = worktree_compat(&backend, context, state);
+    let branch = backend
+        .fork(fixture.fork_request("fork", &fixture.root_state_id))
+        .await
+        .unwrap();
+    let socket = root.0.join("cleanup");
+    let ready = tokio::net::UnixListener::bind(&socket).unwrap();
+    let job = backend
+        .exec(ExecRequest {
+            context: fixture.mutation("exec"),
+            branch_id: branch.branch_id,
+            argv: vec![
+                "python3".into(),
+                "-c".into(),
+                command.into(),
+                socket.display().to_string(),
+            ],
+            cwd: ".".into(),
+        })
+        .await
+        .unwrap();
+    let (_connection, _) = tokio::time::timeout(
+        std::time::Duration::from_millis(fixture.context.timeout_ms.unwrap()),
+        ready.accept(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let cancel = backend
+        .cancel_job(CancelJobRequest {
+            context: fixture.mutation("cancel"),
+            job_id: job.job_id.clone(),
+            reason: "stop".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancel.status, CancelJobStatus::Cancelling);
+    let result = backend
+        .wait_job(fixture.context, &job.job_id)
+        .await
+        .unwrap();
+    backend.cleanup().await.unwrap();
+    result
+}
+
+#[tokio::test]
 async fn worktree_command_deadline_preserves_partial_output_as_a_failed_job() {
     let root = TestDirectory::new();
     let (backend, _, context, state) = worktree_fixture(&root.0).await;

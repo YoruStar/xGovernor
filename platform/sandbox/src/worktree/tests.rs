@@ -1,7 +1,7 @@
 use super::*;
 use platform_contracts_operation::{
     capability::{
-        exec::ExecRequest,
+        exec::{ExecRequest, ExecResult},
         export::ExportFileRequest,
         filesystem::{
             ReadBytesRequest, TempPathKind, TempPathRequest, WriteBytesRequest, WriteMode,
@@ -970,7 +970,7 @@ async fn stopping_one_command_reaps_its_descendants_and_keeps_the_turn_open() {
         ));
         stop.cancel();
     });
-    assert_eq!(result.unwrap().exit_code, Some(128 + libc::SIGTERM));
+    assert_stopped(result);
     assert_reaped(&worktree);
     let next = tool(backend.exec().exec(shell("test ! -e unexpected")))
         .await
@@ -1047,6 +1047,15 @@ async fn cancelling_exec_waits_for_detached_descendants_before_checkpoint() {
     check_cancellation(&fixture, fixture.provider()).await;
 }
 
+fn assert_stopped(result: std::result::Result<ExecResult, OperationError>) {
+    assert!(matches!(result, Err(OperationError::ExecutionInterrupted {
+        state: ExecutionState::StopConfirmed,
+        exit_code: Some(code),
+        timed_out: Some(false),
+        ..
+    }) if code == 128 + libc::SIGTERM));
+}
+
 async fn check_cancellation(fixture: &Fixture, provider: WorktreeProvider) {
     use crate::execution::OPERATION_CONTEXT;
     use platform_contracts_operation::OperationContext;
@@ -1105,10 +1114,7 @@ async fn check_cancellation(fixture: &Fixture, provider: WorktreeProvider) {
     .unwrap();
     assert_checkpoint_busy(&provider, &instance).await;
     control.cancel_turn("running").await.unwrap();
-    assert_eq!(
-        command.await.unwrap().unwrap().exit_code,
-        Some(128 + libc::SIGTERM)
-    );
+    assert_stopped(command.await.unwrap());
     control.finish_turn("running").await.unwrap();
     assert_reaped(&worktree);
     make_snapshot(&provider, &instance).await;
