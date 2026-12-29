@@ -18,6 +18,7 @@ use platform_contracts_sandbox::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use self::environment::{Baseline, EnvironmentLimits};
 use self::git::Repository;
 use self::ledger::{Ledger, Phase, Record, Resource};
 use crate::OperationAttach;
@@ -160,16 +161,71 @@ impl WorktreeProvider {
 
     /// Return the imported commit, original tracked paths and nested repository roots.
     pub async fn snapshot_checkout(&self, head: String) -> Result<(String, SourceIndex)> {
-        self.with_ledger(move |provider, _| {
+        self.snapshot_checkout_with_environment(
+            head,
+            Vec::new(),
+            EnvironmentLimits::default(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Freeze the selected ignored directories alongside the initial source import.
+    pub async fn snapshot_checkout_with_environment(
+        &self,
+        head: String,
+        paths: Vec<String>,
+        limits: EnvironmentLimits,
+        known_secrets: Vec<String>,
+    ) -> Result<(String, SourceIndex)> {
+        self.with_ledger(move |provider, ledger| {
             let source = &provider.config.source_repository;
+            let state = &provider.config.state_dir;
             let repository = provider.repository();
+            let env = state.join("environment");
+            let existing = is_directory(&env)?;
+            if existing || !paths.is_empty() {
+                if !ledger.list()?.is_empty() {
+                    return Err(conflict(
+                        "cannot freeze environment after creating worktrees or snapshots",
+                    ));
+                }
+                // The source ref commits the capture. A crash before that
+                // point leaves only run-owned staging or an unpublished tree.
+                if existing {
+                    if Baseline::published(state)?.is_some() {
+                        return Err(conflict("environment baseline already frozen"));
+                    }
+                    remove_directory(&env)?;
+                }
+            }
+            let baseline = Baseline::stage(state, source, &paths, limits, &known_secrets)?;
+            let roots = baseline
+                .as_ref()
+                .map(|pending| pending.roots.clone())
+                .unwrap_or_default();
             let id = Id::new_v4();
             let index = provider.config.state_dir.join(format!("{id}.index"));
             repository.import(source, &head)?;
-            let commit = repository.commit(source, &index, &head, git::SnapshotInput::Source);
+            let commit = repository.commit(
+                source,
+                &index,
+                &head,
+                git::SnapshotInput::Source {
+                    roots,
+                    capture_id: id,
+                },
+            );
             git::remove_index(&provider.config.state_dir, &id)?;
             let (commit, source_index) = commit?;
-            repository.publish(SOURCE_REF, &commit)?;
+            if let Some(pending) = baseline {
+                let previous = repository.resolve(SOURCE_REF)?;
+                pending.publish(source, &commit, || {
+                    repository.update_ref(SOURCE_REF, &commit, previous.as_deref())
+                })?;
+            } else {
+                repository.publish(SOURCE_REF, &commit)?;
+            }
             Ok((commit, source_index))
         })
         .await
@@ -460,6 +516,9 @@ impl WorktreeProvider {
             self.repository().publish(&record.git_ref(), &commit)?;
             self.repository()
                 .add_worktree(&self.workspace(record.id), &commit)?;
+            if let Some(baseline) = Baseline::open(&self.config.state_dir)? {
+                baseline.materialize(&self.workspace(record.id))?;
+            }
             ensure_directory(&self.scratch(record.id))?;
             ensure_directory(&self.scratch(record.id).join("tmp"))?;
             ensure_directory(&self.scratch(record.id).join("home"))?;
@@ -517,11 +576,12 @@ impl WorktreeProvider {
                 .as_deref()
                 .ok_or_else(|| conflict("missing worktree commit"))?;
             let index = scratch.join(format!("{}.index", record.id));
+            let baseline = Baseline::open(&self.config.state_dir)?;
             let (commit, _) = self.repository().commit(
                 &self.workspace(branch.id),
                 &index,
                 parent,
-                git::SnapshotInput::Candidate(None),
+                git::SnapshotInput::Candidate(baseline.as_ref().map(|b| &b.roots)),
             )?;
             git::remove_index(&scratch, &record.id)?;
             record.commit = Some(commit.clone());
@@ -622,6 +682,7 @@ fn cleanup(root: &Path, ledger: &Ledger, owner: &str) -> Result<bool> {
     }
     let directory = repository(root).directory;
     let removed = is_directory(&directory)?;
+    remove_directory(&root.join("environment"))?;
     remove_directory(&directory)?;
     Ok(removed)
 }
