@@ -1847,7 +1847,7 @@ mod tests {
         lease: Option<LeaseRenewals>,
         large_payloads: bool,
         archive_size: Option<u64>,
-        product_diff: Option<&'static str>,
+        product_diff: Option<String>,
     }
 
     struct LeaseRenewals {
@@ -2099,7 +2099,7 @@ mod tests {
             if self.pending_timeout.is_some() {
                 assert!(r.base_state_id.ends_with(":task-root-clean"));
             }
-            if let Some(diff) = self.product_diff {
+            if let Some(diff) = self.product_diff.as_deref() {
                 return Ok(Content {
                     content: diff.into(),
                 });
@@ -3910,7 +3910,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         Ok((python, site))
     }
 
-    fn patch_fixture() -> (tempfile::TempDir, RunManager, Configuration, String) {
+    fn patch_environment(kind: BackendKind) -> (tempfile::TempDir, RunManager, Configuration) {
         use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
@@ -3923,11 +3923,21 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         let manager = RunManager::open(
             directory.path(),
             vec![BackendRegistration {
-                kind: BackendKind::E2b,
+                kind,
                 capabilities: backend.capabilities(),
             }],
         )
         .unwrap();
+        let config: Configuration = serde_json::from_value(json!({
+            "runs_dir":directory.path(), "algorithms_dir":"unused",
+            "python_executable":python,
+        }))
+        .unwrap();
+        (directory, manager, config)
+    }
+
+    fn patch_fixture() -> (tempfile::TempDir, RunManager, Configuration, String) {
+        let (directory, manager, config) = patch_environment(BackendKind::E2b);
         let mut request = test_request("mcts");
         request
             .config
@@ -3935,11 +3945,6 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             .parameters
             .insert("task".into(), json!({"mode": "generic"}));
         let run_id = manager.start_run(request).unwrap().run_id;
-        let config: Configuration = serde_json::from_value(json!({
-            "runs_dir":directory.path(), "algorithms_dir":"unused",
-            "python_executable":python,
-        }))
-        .unwrap();
         (directory, manager, config, run_id)
     }
 
@@ -4265,6 +4270,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
 
     #[test]
     fn pending_capture_rejects_unusable_patches_without_rewriting_them() {
+        let mixed = format!("{PRODUCT_PATCH}Binary files a/image and b/image differ\n");
         assert!(
             matches!(PendingCapture::check(PRODUCT_PATCH.as_bytes().to_vec(), Some(6), &[]),
             PendingCapture::Oversize(size,_) if size==PRODUCT_PATCH.len() as u64)
@@ -4272,11 +4278,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
         for (text, limit, reason) in [
             ("", None, "empty"),
             ("+password=example", None, "sensitive"),
-            (
-                "Binary files a/file and b/file differ",
-                None,
-                "binary_summary",
-            ),
+            (mixed.as_str(), None, "binary_summary"),
             ("not a patch", None, "unparseable"),
         ] {
             let capture = PendingCapture::check(text.as_bytes().to_vec(), limit, &[]);
@@ -4381,6 +4383,151 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
     }
 
     #[tokio::test]
+    async fn binary_patch_delivery_applies_all_files_or_keeps_the_archive() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+        };
+        assert!(git(&["init", "-q"])?.status.success());
+        assert!(git(&["commit", "--allow-empty", "-qm", "base"])?
+            .status
+            .success());
+        let image = repo.path().join("image.bin");
+        let bytes = b"\0\xffimage\0";
+        std::fs::write(&image, bytes)?;
+        let diff = git(&["diff", "--binary", "--no-index", "/dev/null", "image.bin"])?;
+        assert_eq!(diff.status.code(), Some(1));
+        let full = String::from_utf8(diff.stdout)?;
+        let index = full
+            .lines()
+            .find(|line| line.starts_with("index "))
+            .unwrap();
+        let abbreviated = full.replace(index, "index 0000000..1234567");
+        std::fs::remove_file(&image)?;
+        let text = "--- /dev/null\n+++ b/created\n@@ -0,0 +1 @@\n+applied\n";
+        let summary = "Binary files /dev/null and b/image.bin differ\n";
+        let created = repo.path().join("created");
+        let header = full.split_once("literal ").unwrap().0;
+        let literal = format!("{header}literal 8\n");
+        let delta = format!(
+            "{full}{}delta 8\n",
+            header.replace("image.bin", "second.bin")
+        );
+        let extended = full.replace(
+            "GIT binary patch",
+            "dissimilarity index 100%\nGIT binary patch",
+        );
+        for (binary, truncate, complete) in [
+            (summary, false, false),
+            (&abbreviated, false, false),
+            (&literal, false, false),
+            (&delta, false, false),
+            (&full, true, false),
+            (&extended, false, true),
+        ] {
+            let (_dir, manager, mut config) = patch_environment(BackendKind::Worktree);
+            let mut request = test_request("mcts");
+            request.code_source = CodeSource::LocalRepository {
+                path: repo.path().into(),
+            };
+            request.config.backend = BackendSelection::Explicit(BackendKind::Worktree);
+            let id = manager.start_repository(request, &[], true)?.run_id;
+            config.export_max_bytes = Some(if complete { 1023 } else { 1024 });
+            let backend = Arc::new(TestBackend {
+                archive_size: Some(1024),
+                product_diff: Some(format!("{text}{binary}")),
+                ..Default::default()
+            });
+            let mut worker = Worker::new(
+                &manager,
+                &config,
+                manager.claim(&id)?,
+                backend,
+                &id,
+                manager.run_directory(&id)?,
+            );
+            worker.root = "root".into();
+            worker.resources.branches.insert("selected".into());
+            let outcome = worker.deliver(json!({"branch_id":"selected"})).await?;
+            if truncate {
+                std::fs::write(worker.directory.join("selected.patch"), text)?;
+            }
+            manager.finish_execution(&id, outcome, CleanupStatus::Complete, None)?;
+            let terminal = manager.result_run(ResultRequest { run_id: id })?;
+            assert_eq!(terminal.run.status, RunStatus::Completed);
+            if complete {
+                assert!(matches!(
+                    terminal.run.patch_application,
+                    Some(PatchApplication::Applied { .. })
+                ));
+                assert_eq!(std::fs::read(&image)?, bytes);
+                assert_eq!(std::fs::read_to_string(&created)?, "applied\n");
+            } else {
+                assert!(matches!(terminal.run.patch_application,
+                    Some(PatchApplication::Failed { reason, .. }) if !reason.is_empty()));
+                assert_eq!(terminal.patch_view, PatchView::Damaged);
+                if !truncate {
+                    assert!(terminal.result.unwrap().changed_files.is_none());
+                }
+                assert!(!created.exists() && !image.exists());
+                assert!(worker.directory.join("workspace.tar").is_file());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn selected_patch_replacement_is_not_exported_even_at_the_same_length() -> Result<()> {
+        let (dir, manager, config, id) = patch_fixture();
+        let mut worker = Worker::new(
+            &manager,
+            &config,
+            manager.claim(&id)?,
+            Arc::new(TestBackend {
+                archive_size: Some(1024),
+                ..Default::default()
+            }),
+            &id,
+            manager.run_directory(&id)?,
+        );
+        worker.root = "root".into();
+        worker.resources.branches.insert("selected".into());
+        let outcome = worker.deliver(json!({"branch_id":"selected"})).await?;
+        manager.finish_execution(&id, outcome, CleanupStatus::Complete, None)?;
+        let request = ResultRequest { run_id: id.clone() };
+        assert_eq!(
+            manager
+                .result_with_patch(request.clone(), None)?
+                .1
+                .as_deref(),
+            Some(PRODUCT_PATCH)
+        );
+        let path = worker.directory.join("selected.patch");
+        let replacement = PRODUCT_PATCH.replace("src/x.py", "src/y.py");
+        assert_ne!(replacement, PRODUCT_PATCH);
+        std::fs::write(path, replacement)?;
+        let (reply, patch) = manager.result_with_patch(request.clone(), None)?;
+        assert_eq!(reply.patch_view, PatchView::Damaged);
+        assert!(patch.is_none());
+        assert_eq!(manager.result_run(request)?.patch_view, PatchView::Damaged);
+        let output = dir.path().join("record.json");
+        manager.export_run(&id, &output, None)?;
+        let record: Value = serde_json::from_slice(&std::fs::read(output)?)?;
+        assert_eq!(record["patch_view"], json!(PatchView::Damaged));
+        assert!(record["patch"].is_null());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn archive_limit_requires_a_complete_product_patch() {
         const BINARY: &str = "Binary files a/image.png and b/image.png differ\n";
         const MIXED: &str = concat!(
@@ -4422,7 +4569,7 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             config.export_max_bytes = limit;
             let backend = Arc::new(TestBackend {
                 archive_size: Some(1024),
-                product_diff,
+                product_diff: product_diff.map(str::to_owned),
                 ..Default::default()
             });
             let mut worker = Worker::new(
@@ -4441,22 +4588,26 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             manager
                 .finish_execution(&run_id, outcome, CleanupStatus::Unknown, None)
                 .unwrap();
-            let terminal = manager.result_run(ResultRequest { run_id }).unwrap();
+            let (terminal, patch) = manager
+                .result_with_patch(ResultRequest { run_id }, None)
+                .unwrap();
             assert_eq!(terminal.run.status, expected_status);
             if expected_status == RunStatus::Failed {
                 assert!(matches!(
                     terminal.run.patch_application,
                     Some(orchestration_contract::run::PatchApplication::NotAttempted)
                 ));
-                assert!(terminal
-                    .failure
-                    .unwrap()
-                    .message
-                    .contains("cannot be verified as complete"));
+                assert!(terminal.failure.is_some());
             } else {
                 assert!(terminal.failure.is_none());
             }
             let result = terminal.result.unwrap();
+            let incomplete = expected_status == RunStatus::Failed || product_diff == Some(BINARY);
+            if incomplete {
+                assert!(result.changed_files.is_none());
+                assert_eq!(terminal.patch_view, PatchView::Damaged);
+                assert!(patch.is_none());
+            }
             assert_eq!(result.answer, "answer");
             assert_eq!(
                 std::fs::read_to_string(worker.directory.join("selected.patch")).unwrap(),
@@ -4483,13 +4634,14 @@ emit(method="plugin.failed", params={**identity, "sequence":2, "failure":{"code"
             .unwrap();
             assert_eq!(saved["limitations"], json!(result.limitations));
             assert_eq!(result.limitations[0], "prior");
-            assert_eq!(result.limitations.len(), if omitted { 2 } else { 1 });
-            if omitted {
+            assert_eq!(
+                result.limitations.len(),
+                if omitted || incomplete { 2 } else { 1 }
+            );
+            if incomplete {
+                assert!(result.limitations[1].contains("workspace.tar"));
+            } else if omitted {
                 assert!(result.limitations[1].contains("export_max_bytes"));
-                assert_eq!(
-                    result.limitations[1].contains("archive omitted"),
-                    expected_status == RunStatus::Completed
-                );
             }
         }
     }

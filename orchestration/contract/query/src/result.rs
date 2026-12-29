@@ -1,9 +1,10 @@
 use crate::follow::{patch_line, patch_message};
 use crate::RunClient;
 use orchestration_contract::run::*;
+use std::path::Path;
 
-fn retrieval(client: &impl RunClient, id: &str) -> String {
-    match client.local_runs_dir() {
+fn retrieval(runs_dir: Option<&Path>, id: &str) -> String {
+    match runs_dir {
         Some(_) => format!("xg-go result {id}"),
         _ => format!("run_result {}", serde_json::json!({"run_id":id})),
     }
@@ -17,7 +18,7 @@ pub(crate) fn unavailable(
 ) -> String {
     format!(
         "{status:?} · Run {id}\nResult unavailable: {error}\nRetry: {}",
-        retrieval(client, id)
+        retrieval(client.local_runs_dir(), id)
     )
 }
 
@@ -27,16 +28,16 @@ pub async fn query(
 ) -> Result<(ResultResponse, String), RunError> {
     let mut reply = client.result(request).await?;
     reply.run = crate::summary(&reply.run, reply.failure.as_ref());
-    let display = handoff(&reply, client);
+    let display = handoff(&reply, client.local_runs_dir());
     Ok((reply, display))
 }
 
-fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
+fn handoff(reply: &ResultResponse, runs_dir: Option<&Path>) -> String {
     let run = &reply.run;
     let id = &run.run_id;
     let status = run.status;
     let reason = &run.summary;
-    let directory = client.local_runs_dir().map(|dir| dir.join(id));
+    let directory = runs_dir.map(|dir| dir.join(id));
     let mut patch = patch_line(run, &reply.patch_view, directory.as_deref());
     match (&run.patch_application, &reply.patch_view) {
         (Some(fact), PatchView::Damaged) => {
@@ -51,6 +52,21 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
             patch = "Application not attempted.".into();
         }
         _ => {}
+    }
+    if reply.patch_view == PatchView::Damaged
+        && reply.result.as_ref().is_some_and(|result| {
+            result.artifacts.iter().any(|a| {
+                a.artifact_id == "workspace.tar"
+                    && a.kind == "workspace"
+                    && a.media_type == "application/x-tar"
+            })
+        })
+    {
+        let archive = directory
+            .as_deref()
+            .unwrap_or(Path::new(""))
+            .join("workspace.tar");
+        patch.push_str(&format!(" Workspace archive: {}", archive.display()));
     }
     let cursor = reply.next_sequence;
     let mut lines = vec![match status {
@@ -140,7 +156,7 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
     }
     lines.push(format!(
         "Run: {id}\nGet the result: {}",
-        retrieval(client, id)
+        retrieval(runs_dir, id)
     ));
     let answer = result.map(|r| r.answer.as_str());
     if (status == RunStatus::Completed && reply.failure.is_none())
@@ -150,4 +166,20 @@ fn handoff(reply: &ResultResponse, client: &impl RunClient) -> String {
         lines.push(format!("\nSelected agent's final answer:\n{answer}"));
     }
     lines.join("\n")
+}
+
+#[test]
+fn damaged_patch_points_to_the_registered_workspace_without_auto_apply() {
+    let mut reply: ResultResponse = serde_json::from_value(serde_json::json!({
+        "run":{"run_id":"r","status":"completed","summary":"done","cleanup":"complete",
+            "patch_application":{"status":"not_attempted"}},
+        "goal":"fix", "next_sequence":1, "patch_view":{"status":"damaged"},
+        "result":{"summary":"done","answer":"","stop_reason":"completed","limitations":[],
+            "artifacts":[{"artifact_id":"workspace.tar","kind":"workspace","media_type":"application/x-tar"}]}
+    })).unwrap();
+    let runs = Some(Path::new("/runs"));
+    assert!(handoff(&reply, runs).contains("/runs/r/workspace.tar"));
+    assert!(handoff(&reply, None).contains("workspace.tar"));
+    reply.result.as_mut().unwrap().artifacts.clear();
+    assert!(!handoff(&reply, runs).contains("workspace.tar"));
 }
